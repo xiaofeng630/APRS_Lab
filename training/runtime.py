@@ -6,6 +6,7 @@ from copy import deepcopy
 
 from configs.paths import ROOT, image_path
 LORA_200_CONFIGS = ("train_action_200", "train_spatial_200")
+EXP001_CONFIG = "exp001_qwen3vl2b_hos_lora_r64"
 
 
 def setup_local_runtime():

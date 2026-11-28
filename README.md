@@ -11,12 +11,13 @@ APRS_Lab/
 ├── models/                    VLM 客户端、双图推理、动作校验
 ├── data_builder/              HOS 转换、正式教师生成及续传
 ├── training/                  BF16、NF4 独立入口和共享 Qwen 模板
-├── configs/                   四套训练配置及数据路径
+├── configs/                   训练配置及数据路径
 ├── datasets/
 │   ├── raw/hos-sft/           HOS 原始局部图、全景及标注
 │   ├── action_sft/            完整动作划分、EgoSphere 及 Action-200 恢复索引
 │   └── spatial_sft/           Spatial-200、样本清单及教师生成记录
 ├── outputs/
+│   ├── training/              本机训练产物及正式实验注册表
 │   ├── spatial_supervision/   早期教师监督记录
 │   └── provenance/            本机校验与迁移记录
 ├── reports/                   历史基座评估汇总与最终试训报告
@@ -70,3 +71,37 @@ python -m training.train_lora --config train_spatial_200
 需要单独导出 Action-200 时，运行 `python -m data_builder.action_control <空目录>`。
 
 继续同一阶段可传 `--resume` 指向完整 Checkpoint。两步试训模式为 `smoke`，数据与标签掩码审计入口为 `python -m training.audit`。历史基座评估和试训报告见 `reports/`，迁移范围见 [MIGRATION.md](MIGRATION.md)。
+
+### EXP001 正式 BF16 LoRA
+
+在项目根目录执行。EXP001 使用完整 HOS Action-SFT 的 Train 和 Val，保留 Test 供后续评估。预检和试训使用下面的命令。
+
+```bash
+conda activate qwen_vl
+exp_config=exp001_qwen3vl2b_hos_lora_r64
+python -m training.train_lora prepare --config "$exp_config"
+python -m training.audit --config "$exp_config"
+python -m training.train_lora smoke --config "$exp_config"
+```
+
+启动正式训练。另开终端查看日志时，在项目根目录设置同一个 `exp_dir`。
+
+```bash
+exp_dir=outputs/training/EXP001_qwen3vl2b_hos_lora_r64
+python -m training.train_lora train --config "$exp_config"
+# 首次运行的实时日志
+tail -n 100 -F "$exp_dir/logs/attempt-0001.log"
+```
+
+若运行中断，选择已有的最新完整 Checkpoint。每个 Epoch 结束后预期保存到第 270、540、810 步。
+
+```bash
+find "$exp_dir/checkpoints" -mindepth 2 -maxdepth 2 -type d -name 'checkpoint-*' | sort -V
+# 以下以首次运行的第一个 Epoch Checkpoint 为例
+python -m training.train_lora train --config "$exp_config" \
+  --resume "$exp_dir/checkpoints/attempt-0001/checkpoint-270"
+# 首次续训的实时日志
+tail -n 100 -F "$exp_dir/logs/attempt-0002.log"
+```
+
+每次续训创建一个新的尝试目录，保留已有 Checkpoint 和日志。正式训练成功后，从 `$exp_dir/final_adapter/` 加载 LoRA Adapter 和配套的 Processor、Tokenizer。配置、数据指纹、指标及本次预检结果见 [EXP001 实验说明](RESEARCH.md)。

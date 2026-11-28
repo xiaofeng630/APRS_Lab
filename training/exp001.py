@@ -1,0 +1,262 @@
+"""Local records and immutable output locations for the EXP001 BF16 LoRA run."""
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import traceback
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from fcntl import LOCK_EX, LOCK_NB, flock
+from hashlib import file_digest
+from importlib.metadata import version
+from pathlib import Path
+from time import perf_counter
+
+import torch
+import yaml
+
+from configs.paths import CONVERSION_DIR, RAW_ROOT, ROOT
+from data_builder.prepare import read_jsonl
+
+EXPERIMENT_ID = "EXP001"
+VERSIONS = ("llamafactory", "torch", "transformers", "accelerate", "peft", "datasets", "bitsandbytes")
+SPLIT_SIZES = {"train": 2160, "val": 287, "test": 321}
+CHECKPOINT_FILES = ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth",
+                    "adapter_config.json", "adapter_model.safetensors")
+ADAPTER_FILES = {"adapter_config.json", "adapter_model.safetensors", "preprocessor_config.json",
+                 "tokenizer_config.json", "tokenizer.json"}
+METRIC_FILES = {"trainer_state.json", "trainer_log.jsonl", "all_results.json", "train_results.json",
+                "eval_results.json"}
+
+
+def sha256(path):
+    with path.open("rb") as file:
+        return file_digest(file, "sha256").hexdigest()
+
+
+def write_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(value, indent=2) + "\n")
+    temporary.replace(path)
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def dataset_manifest(directory):
+    registry = directory / "dataset_info.json"
+    split_report = directory / "split_report.json"
+    report = json.loads(split_report.read_text())
+    manifest = {"dataset_dir": str(directory), "split_seed": report["seed"],
+                "raw_image_root": str(RAW_ROOT), "egosphere_root": str(CONVERSION_DIR),
+                "source_manifest": str(CONVERSION_DIR / "sft.jsonl"),
+                "source_sha256": report["source_sha256"], "dataset_info_sha256": sha256(registry),
+                "split_report_sha256": sha256(split_report), "splits": {}}
+    registrations = json.loads(registry.read_text())
+    for split, count in SPLIT_SIZES.items():
+        path = directory / f"hos_{split}.jsonl"
+        if (registrations[f"hos_{split}"]["file_name"] != path.name
+                or report["splits"][split]["samples"] != count or len(read_jsonl(path)) != count):
+            raise ValueError(f"Unexpected EXP001 dataset registration or size: {path}")
+        manifest["splits"][split] = {**report["splits"][split], "path": str(path), "sha256": sha256(path)}
+    return manifest
+
+
+def complete_checkpoint(path):
+    if not all((path / name).is_file() and (path / name).stat().st_size for name in CHECKPOINT_FILES):
+        return False
+    try:
+        step = json.loads((path / "trainer_state.json").read_text())["global_step"]
+    except (ValueError, KeyError):
+        return False
+    return path.name == f"checkpoint-{step}"
+
+
+def update_registry(root, status):
+    with (root.parent / ".registry.lock").open("a") as lock:
+        flock(lock, LOCK_EX)
+        path = root.parent / "registry.json"
+        entries = json.loads(path.read_text()) if path.exists() else {}
+        if status == "prepared" and EXPERIMENT_ID in entries:
+            return entries[EXPERIMENT_ID]["status"]
+        entries[EXPERIMENT_ID] = {"path": str(root.relative_to(ROOT)), "status": status,
+                                  "updated_at": timestamp()}
+        write_json(path, entries)
+    return status
+
+
+def prepare(config):
+    root = Path(config["output_dir"])
+    dataset_manifest(Path(config["dataset_dir"]))
+    root.parent.mkdir(parents=True, exist_ok=True)
+    status = update_registry(root, "prepared")
+    print(f"{EXPERIMENT_ID} registry status: {status}", flush=True)
+
+
+@contextmanager
+def capture_log(path):
+    # Capture trainer progress bars, library loggers and native stderr as well as print().
+    path.touch(exist_ok=False)
+    with os.fdopen(os.dup(1), "wb") as stdout:
+        original_stderr = os.dup(2)
+        try:
+            with subprocess.Popen(["tee", "-a", "--", str(path)], stdin=subprocess.PIPE, stdout=stdout) as tee:
+                sys.stdout.flush()
+                sys.stderr.flush()
+                os.dup2(tee.stdin.fileno(), 1)
+                os.dup2(tee.stdin.fileno(), 2)
+                try:
+                    yield
+                finally:
+                    sys.stdout.flush()
+                    sys.stderr.flush()
+                    os.dup2(stdout.fileno(), 1)
+                    os.dup2(original_stderr, 2)
+        finally:
+            os.close(original_stderr)
+
+
+def model_record(config):
+    path = Path(config["model_name_or_path"]).resolve(strict=True)
+    files = sorted([*path.glob("*.safetensors"), *path.glob("*.json"), *path.glob("*.txt")])
+    if not any(file.suffix == ".safetensors" for file in files):
+        raise ValueError(f"Missing local safetensors weights: {path}")
+    return {"path": str(path), "revision": config.get("model_revision"),
+            "sha256": {file.name: sha256(file) for file in files}}
+
+
+def verify_saved_adapter(config, output):
+    from peft import PeftModel, get_peft_model_state_dict
+    from safetensors.torch import load_file
+    from transformers import AutoModelForImageTextToText, AutoProcessor
+
+    processor = AutoProcessor.from_pretrained(output, local_files_only=True)
+    if processor.tokenizer.convert_tokens_to_ids("<|image_pad|>") != 151655:
+        raise RuntimeError("The saved processor did not reload the Qwen3-VL tokenizer.")
+    torch.cuda.empty_cache()
+    base = AutoModelForImageTextToText.from_pretrained(
+        config["model_name_or_path"], dtype=torch.bfloat16, device_map={"": torch.cuda.current_device()},
+        attn_implementation=config["flash_attn"], local_files_only=True,
+    )
+    model = PeftModel.from_pretrained(base, output, local_files_only=True)
+    loaded = get_peft_model_state_dict(model)
+    saved = load_file(output / "adapter_model.safetensors")
+    if loaded.keys() != saved.keys() or not all(torch.equal(loaded[key].cpu(), value) for key, value in saved.items()):
+        raise RuntimeError("The reloaded LoRA tensors differ from the saved adapter.")
+    return {"adapter_reload_verified": True, "processor_reload_verified": True, "reloaded_lora_tensors": len(loaded)}
+
+
+def save_results(root, output, attempt, config):
+    metrics = root / "metrics" / attempt
+    metrics.mkdir()
+    for file in output.iterdir():
+        if file.name in METRIC_FILES or file.suffix == ".png":
+            shutil.copy2(file, metrics / file.name)
+    required = ADAPTER_FILES | {"train_results.json", "eval_results.json"}
+    if not all((output / name).is_file() for name in required):
+        raise RuntimeError(f"Missing final adapter, processor, tokenizer or metrics in {output}")
+    steps = SPLIT_SIZES["train"] // (config["per_device_train_batch_size"] * config["gradient_accumulation_steps"])
+    for epoch in range(1, int(config["num_train_epochs"]) + 1):
+        checkpoints = (root / "checkpoints").glob(f"attempt-*/checkpoint-{epoch * steps}")
+        if not any(complete_checkpoint(checkpoint) for checkpoint in checkpoints):
+            raise RuntimeError(f"Missing a complete Checkpoint for epoch {epoch}.")
+    staging = root / "checkpoints" / f"{attempt}-adapter"
+    staging.mkdir()
+    for file in output.iterdir():
+        if file.is_file() and file.name not in METRIC_FILES and file.suffix != ".png":
+            shutil.copy2(file, staging / file.name)
+    staging.rename(root / "final_adapter")
+
+
+def interrupt(signum, frame):
+    raise SystemExit(f"Training interrupted by signal {signum}.")
+
+
+def run_formal(config, resume, checks, train):
+    signal.signal(signal.SIGTERM, interrupt)
+    root = Path(config["output_dir"])
+    root.parent.mkdir(parents=True, exist_ok=True)
+    with (root.parent / ".exp001.lock").open("a") as lock:
+        flock(lock, LOCK_EX | LOCK_NB)
+        if resume:
+            if (root / "final_adapter").exists():
+                raise ValueError("EXP001 already has a final adapter.")
+            checkpoint = resume.resolve(strict=True)
+            relative = checkpoint.relative_to(root / "checkpoints")
+            if (len(relative.parts) != 2 or not relative.parts[0].startswith("attempt-")
+                    or not complete_checkpoint(checkpoint)):
+                raise ValueError(f"Incomplete EXP001 checkpoint: {checkpoint}")
+            metadata = json.loads((root / "metadata.json").read_text())
+            if metadata["status"] == "completed":
+                raise ValueError("EXP001 is already complete.")
+        else:
+            if root.exists():
+                raise FileExistsError(f"EXP001 already exists. Supply --resume with its complete checkpoint: {root}")
+            root.mkdir()
+            for name in ("logs", "checkpoints", "metrics", "evaluation"):
+                (root / name).mkdir()
+            metadata = {"experiment_id": EXPERIMENT_ID, "training_method": "BF16 LoRA", "attempts": []}
+
+        existing = sorted((root / "checkpoints").glob("attempt-[0-9][0-9][0-9][0-9]"))
+        attempt = f"attempt-{len(existing) + 1:04d}"
+        output = root / "checkpoints" / attempt
+        output.mkdir()
+        effective = {**config, "output_dir": str(output)}
+        if resume:
+            effective["resume_from_checkpoint"] = str(checkpoint)
+        else:
+            (root / "config.yaml").write_text(yaml.safe_dump(effective, sort_keys=False))
+
+        log = root / "logs" / f"{attempt}.log"
+        (log.with_suffix(".yaml")).write_text(yaml.safe_dump(effective, sort_keys=False))
+        record = {"attempt": attempt, "start_time": timestamp(), "status": "running",
+                  "resume_from_checkpoint": effective.get("resume_from_checkpoint")}
+        metadata["attempts"].append(record)
+        started = perf_counter()
+        with capture_log(log):
+            try:
+                metadata["status"] = "running"
+                update_registry(root, "running")
+                record["git_commit"] = subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+                revisions = {"versions": {name: version(name) for name in VERSIONS},
+                             "base_model": model_record(config)}
+                manifest = dataset_manifest(Path(config["dataset_dir"]))
+                if resume:
+                    saved = yaml.safe_load((root / "config.yaml").read_text())
+                    if ({**saved, "output_dir": str(root)} != config
+                            or json.loads((root / "dataset_manifest.json").read_text()) != manifest
+                    or any(metadata.get(key) != value for key, value in revisions.items())):
+                        raise ValueError("EXP001 resume requires the original config, data, model and dependencies.")
+                else:
+                    metadata.update(revisions, git_commit=record["git_commit"])
+                    write_json(root / "dataset_manifest.json", manifest)
+                if not torch.cuda.is_available():
+                    raise RuntimeError("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
+                gpu = torch.cuda.get_device_properties(0)
+                record["gpu"] = {"name": gpu.name, "total_memory_bytes": gpu.total_memory}
+                torch.cuda.reset_peak_memory_stats()
+                write_json(root / "metadata.json", metadata)
+                train(effective, callbacks=[checks])
+                record["trainable_parameters"] = checks.trainable
+                save_results(root, output, attempt, config)
+                record["status"] = "completed"
+            except BaseException as error:
+                record.update(status="failed", error=f"{type(error).__name__}: {error}")
+                traceback.print_exc()
+                raise
+            finally:
+                record.update(end_time=timestamp(), wall_seconds=round(perf_counter() - started, 3))
+                if "gpu" in record:
+                    record.update(peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                                  peak_reserved_bytes=torch.cuda.max_memory_reserved())
+                metrics = root / "metrics" / attempt
+                metrics.mkdir(exist_ok=True)
+                write_json(metrics / "resources.json", record)
+                metadata["status"] = record["status"]
+                write_json(root / "metadata.json", metadata)
+                update_registry(root, record["status"])

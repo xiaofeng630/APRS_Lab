@@ -1,5 +1,17 @@
 # 研究记录
 
+## EXP001 · 完整 HOS Action-SFT 的 BF16 LoRA
+
+- 基座为本地 Qwen3-VL-2B-Instruct。BF16 无量化，LoRA Rank/Alpha 均为 64，Dropout 0.05，仅训练语言模型的 `q_proj`、`k_proj`、`v_proj`、`o_proj`、`gate_proj`、`up_proj`、`down_proj`。实测有 69,730,304 个可训练参数，占模型参数的 3.17%。视觉编码器和多模态连接层冻结，启用 Gradient Checkpointing。
+- 3 Epoch，学习率 1e-4，AdamW、余弦调度、3% Warmup，训练和验证的单卡批大小均为 1，梯度累积 8，两个 Seed 均为 42。沿用 `aprs_qwen3_vl` 模板、65,536–737,280 像素预算和 2,048 Token 截止长度。
+- 审计核对了 2,768 条样本的 5,536 个图片引用、RGB/EgoSphere 顺序、动作 JSON、场景划分及全部监督后缀。Train、Val、Test 分别为 2,160、287、321 条，序列长度分别为 1,445–1,474、1,445–1,471、1,445–1,475 Token，所有动作及结束 Token 完整保留。每条样本的 RGB 和 EgoSphere 分别展开为 660 和 512 个视觉 Token。
+- 当前主机的 RTX 5060 Ti 16GB 完成了两步试训。训练 Loss 为 1.6951、0.9104，16 条试训验证样本的 Loss 为 0.7891。196 个 LoRA B 张量更新，PyTorch 峰值分配 7.87 GiB、峰值保留 10.68 GiB。保存的 392 个 LoRA 张量逐一通过重载比对，Processor 和 Tokenizer 同时通过重载检查。从第 1 步 Checkpoint 成功恢复并完成第 2 步。RTX 4060 Ti 16GB 尚无实测结果。试训及续训报告保存在本机 `reports/exp001/`。
+- 旧完整 HOS LoRA 存档位于项目外 `../APRS_Lab_archive/APRS_SFT/runs/lora/`。适配器配置和训练参数记录为 BF16 LoRA、Rank 16、Alpha 32、Dropout 0、相同七类投影层、3 Epoch、学习率 1e-4、批大小 2、梯度累积 4、两个 Seed 42。最终 Adapter 和第 270、540、810 步 Checkpoint 均在存档中。
+
+正式训练从 `prepared` 状态开始，注册表位于 `outputs/training/registry.json`。正式目录的 `config.yaml` 保存首次运行完整配置，`logs/attempt-*.yaml` 记录对应尝试所用配置，`metadata.json` 记录基座文件 SHA-256、依赖、Git 提交、GPU、时间和状态。数据来源、划分及清单 SHA-256 写入 `dataset_manifest.json`。首个尝试会创建 `evaluation/`，供后续评估使用。
+
+每个 Epoch 的可恢复 Checkpoint 包含 Adapter、优化器、调度器、随机数和 Trainer 状态。续训使用同一基座、依赖、配置和数据清单，写入新尝试目录。在续训中查看完整 Loss 历史时，以 `metrics/attempt-*/trainer_state.json` 的 `log_history` 为准。训练完成后同目录还会生成 Loss 曲线和训练、验证汇总。每次尝试的耗时和显存写入 `resources.json`。失败现场和日志保留在原位置。如果第一次尝试在产生 Checkpoint 前失败，先将失败目录另行存档，再从头启动。
+
 ## 已完成
 
 - 海康 HM-TD5537T-7/W 可见光 RGB 和 PTZ 接入已用于闭环采集。投影将局部图像及有效区转换为 ERP，EgoSphere 累计覆盖和历史动作，训练格式以首帧水平角为中心。来源为 APRS_1 原有相机、投影和 EgoSphere 文档及迁移的逐步实机记录。
@@ -19,4 +31,4 @@
 2. 检查半圈动作在不同初始朝向和覆盖阶段的分布，使用连续轨迹辨别标签频率、后端格式和历史图分布对反复掉头的影响。
 3. 按固定场景切分检查教师空间描述的图像依据，以及描述和专家动作的一致性，再决定是否扩展正式教师样本。
 
-本文中的实验数字来自迁移前记录。
+历史章节中的实验数字来自迁移前记录。

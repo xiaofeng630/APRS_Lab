@@ -17,7 +17,7 @@ from transformers import TrainerCallback
 
 from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
-from .runtime import load_config, register_template
+from .runtime import EXP001_CONFIG, load_config, register_template
 
 SPATIAL_TARGET = re.compile(
     r"<reasoning>\n(?P<reasoning>.+?)\n</reasoning>\n\n<answer>\n(?P<action>[^\n]+)\n</answer>",
@@ -33,7 +33,7 @@ def inspect_parameters(model):
 
 
 class TrainingChecks(TrainerCallback):
-    def __init__(self, smoke, inspect_base, config):
+    def __init__(self, smoke, inspect_base, config, *, exp001=False):
         self.smoke = smoke
         self.inspect_base = inspect_base
         self.cutoff_len = config["cutoff_len"]
@@ -43,11 +43,24 @@ class TrainingChecks(TrainerCallback):
         self.sequence_lengths = set()
         self.visual_tokens = set()
         self.losses = []
+        self.exp001 = exp001
+        self.config = config
 
     def on_train_begin(self, args, state, control, model, processing_class, **kwargs):
         parameters = inspect_parameters(model)
         self.base_report = self.inspect_base(model)
         self.trainable = sum(param.numel() for param in parameters.values())
+        if self.exp001:
+            lora = model.peft_config["default"]
+            targets = Counter(name.split(".lora_")[0].rsplit(".", 1)[-1] for name in parameters)
+            expected = {name: 2 * model.config.text_config.num_hidden_layers
+                        for name in self.config["lora_target"].split(",")}
+            if (targets != expected or lora.r != self.config["lora_rank"]
+                    or lora.lora_alpha != self.config["lora_alpha"]
+                    or lora.lora_dropout != self.config["lora_dropout"] or not model.is_gradient_checkpointing):
+                raise RuntimeError("EXP001 model does not match the expected LoRA or checkpointing settings.")
+            self.base_report.update(total_parameters=sum(param.numel() for param in model.parameters()),
+                                    trainable_tensors_by_target=targets, gradient_checkpointing=True)
         print(f"Verified {self.trainable:,} trainable language LoRA parameters. Base: {self.base_report}",
               flush=True)
         if not self.smoke:
@@ -134,38 +147,63 @@ class TrainingChecks(TrainerCallback):
         }
         train_losses = [log["loss"] for log in self.losses if "loss" in log]
         eval_losses = [log["eval_loss"] for log in self.losses if "eval_loss" in log]
+        grads = [log.get("grad_norm", 0) for log in self.losses if "loss" in log]
         if (not self.changed or set(self.actions) != {"move", "stop"}
                 or len(train_losses) != self.final_step - self.start_step
                 or bool(eval_losses) != self.expect_eval
-                or not all(math.isfinite(loss) and loss > 0 for loss in train_losses + eval_losses)):
+                or not all(math.isfinite(value) and value > 0 for value in train_losses + eval_losses + grads)):
             raise RuntimeError(f"Smoke checks failed: {report}")
+        if self.exp001:
+            from .exp001 import verify_saved_adapter
+
+            report.update(verify_saved_adapter(self.config, Path(output_dir)))
         (Path(output_dir) / "smoke_report.json").write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report, indent=2), flush=True)
 
 
 def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     parser = argparse.ArgumentParser(description="Run SFT or a two-step smoke test.")
-    parser.add_argument("mode", choices=("train", "smoke"), nargs="?", default="train")
+    modes = ("train", "smoke", "prepare") if EXP001_CONFIG in extra_configs else ("train", "smoke")
+    parser.add_argument("mode", choices=modes, nargs="?", default="train")
     if extra_configs:
         parser.add_argument("--config", choices=(default_config, *extra_configs), default=default_config)
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
-    config = load_config(getattr(args, "config", default_config))
+    name = getattr(args, "config", default_config)
+    exp001 = name == EXP001_CONFIG
+    config = load_config(name)
+    if args.mode == "prepare":
+        if not exp001 or args.output_dir or args.resume:
+            parser.error("prepare requires the EXP001 config and no output or resume override")
+        from .exp001 import prepare
+
+        prepare(config)
+        return
+    if exp001 and args.mode == "train" and args.output_dir:
+        parser.error("EXP001 formal runs use the fixed experiment directory")
     if "LOCAL_RANK" not in os.environ:
         # LLaMA-Factory expects the distributed launcher even on a single GPU.
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
         os.execv(sys.executable, [sys.executable, "-m", "torch.distributed.run",
                                 "--standalone", "--nproc_per_node=1",
                                 "--module", entrypoint, *sys.argv[1:]])
-    if not torch.cuda.is_available():
-        raise SystemExit("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
-    torch.cuda.reset_peak_memory_stats()
     started_at = perf_counter()
     from llamafactory.train.tuner import run_exp
 
     register_template()
     smoke = args.mode == "smoke"
+    if exp001 and not smoke:
+        from .exp001 import run_formal
+
+        if os.environ.get("WORLD_SIZE") != "1":
+            parser.error("EXP001 uses one GPU")
+        run_formal(config, args.resume, TrainingChecks(False, inspect_base, config, exp001=True), run_exp)
+        return
+    if not torch.cuda.is_available():
+        raise SystemExit("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
+    torch.cuda.reset_peak_memory_stats()
+    formal_dir = Path(load_config(EXP001_CONFIG)["output_dir"]).resolve()
     if smoke:
         output = Path(config["output_dir"])
         config.update(output_dir=str(output.with_name(f"{output.name}-smoke")),
@@ -176,15 +214,22 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
             config.update(eval_strategy="steps", eval_steps=2)
     if args.output_dir:
         config["output_dir"] = str(args.output_dir.resolve())
+    output = Path(config["output_dir"]).resolve()
+    if output.is_relative_to(formal_dir) or formal_dir.is_relative_to(output):
+        parser.error("EXP001 formal outputs are reserved for the formal training mode")
+    if exp001 and output.exists() and any(output.iterdir()):
+        parser.error("EXP001 smoke runs require a separate empty output directory")
     if args.resume:
         checkpoint = args.resume.resolve()
+        if checkpoint.is_relative_to(formal_dir):
+            parser.error("EXP001 formal checkpoints can only resume the formal experiment")
         if not all((checkpoint / name).is_file() for name in
                    ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth", "adapter_model.safetensors")):
             parser.error(f"incomplete checkpoint: {checkpoint}")
         config["resume_from_checkpoint"] = str(checkpoint)
     elif Path(config["output_dir"]).exists() and any(Path(config["output_dir"]).iterdir()):
         parser.error("output already contains files; use --resume or choose an empty --output-dir")
-    checks = TrainingChecks(smoke, inspect_base, config)
+    checks = TrainingChecks(smoke, inspect_base, config, exp001=exp001)
     if config["dataset"] == CONTROL_NAME:
         with TemporaryDirectory(prefix="aprs-action-200-") as directory:
             restore_control(Path(directory), Path(config["dataset_dir"]) / "hos_train.jsonl")
