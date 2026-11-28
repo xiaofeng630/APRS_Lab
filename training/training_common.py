@@ -9,11 +9,13 @@ import sys
 from collections import Counter
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import torch
 from transformers import TrainerCallback
 
+from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
 from .runtime import load_config, register_template
 
@@ -183,6 +185,11 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     elif Path(config["output_dir"]).exists() and any(Path(config["output_dir"]).iterdir()):
         parser.error("output already contains files; use --resume or choose an empty --output-dir")
     checks = TrainingChecks(smoke, inspect_base, config)
-    run_exp(config, callbacks=[checks])
+    if config["dataset"] == CONTROL_NAME:
+        with TemporaryDirectory(prefix="aprs-action-200-") as directory:
+            restore_control(Path(directory), Path(config["dataset_dir"]) / "hos_train.jsonl")
+            run_exp({**config, "dataset_dir": directory, "media_dir": directory}, callbacks=[checks])
+    else:
+        run_exp(config, callbacks=[checks])
     if smoke:
         checks.write_report(config["output_dir"], started_at)

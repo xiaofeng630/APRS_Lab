@@ -13,7 +13,7 @@ from PIL import Image
 
 from models.actions import parse_action, yaw_error
 
-from configs.paths import ROOT, RAW_ROOT, image_path
+from configs.paths import CONVERSION_DIR, ROOT, RAW_ROOT, image_path
 from models.prompts import SYSTEM
 
 
@@ -175,4 +175,7 @@ if __name__ == "__main__":
     output = args.output.resolve()
     if output.exists() and any(output.iterdir()):
         parser.error("use an empty output directory")
-    prepare((args.source or args.raw / "sft_dataset").resolve(), args.raw.resolve(), output)
+    source = args.source or args.raw / "sft_dataset"
+    if args.source is None and not source.is_dir():
+        source = CONVERSION_DIR
+    prepare(source.resolve(), args.raw.resolve(), output)

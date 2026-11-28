@@ -12,7 +12,7 @@ import numpy as np
 from PIL import Image
 import requests
 
-from configs.paths import ROOT
+from configs.paths import ACTION_CONTROL_INDEX, SPATIAL_DIR
 from .actions import parse_action as parse_label
 from .client import _connection, _discover_model, _image_part, _pose, _redact, _session
 from .prompts import SYSTEM as SYSTEM_PROMPT
@@ -25,10 +25,9 @@ MAX_TOKENS = 64
 ACTION_MODEL = "APRS-Action-200"
 SPATIAL_MODEL = "APRS-Spatial-200"
 DATASETS = {
-    ACTION_MODEL: "action_only_sft_200/action_only_train.jsonl",
-    SPATIAL_MODEL: "spatial_reasoning_sft_200/spatial_reasoning_train.jsonl",
+    ACTION_MODEL: ACTION_CONTROL_INDEX,
+    SPATIAL_MODEL: SPATIAL_DIR / "hos_train_spatial.jsonl",
 }
-DATASET_DIR = ROOT / "datasets/sft/sft_200"
 REASONING_BLOCK = re.compile(r"\s*<reasoning>(.*?)</reasoning>", re.DOTALL)
 ANSWER_BLOCK = re.compile(r"\s*<answer>(.*?)</answer>\s*", re.DOTALL)
 LOG = logging.getLogger(__name__)
@@ -40,7 +39,12 @@ def load_system_prompt(model: str) -> str:
         return SYSTEM_PROMPT
     if model not in DATASETS:
         raise ValueError(f"未知 SFT 模型：{model}")
-    path = DATASET_DIR / DATASETS[model]
+    path = DATASETS[model]
+    if model == ACTION_MODEL:
+        prompt = json.loads(path.read_text(encoding="utf-8"))["system"]
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise ValueError(f"{path} 包含空的或无效的 System Prompt")
+        return prompt
     prompts = set()
     with path.open(encoding="utf-8") as source:
         for line in source:

@@ -18,7 +18,7 @@ freeze_language_model: false
 gradient_checkpointing: true
 use_reentrant_gc: false
 
-dataset_dir: datasets/sft/sft_200/spatial_reasoning_sft_200
+dataset_dir: datasets/spatial_sft
 dataset: spatial_reasoning_train
 cutoff_len: 2048
 train_on_prompt: false

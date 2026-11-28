@@ -11,7 +11,7 @@
 
 - 固定种子抽取的 24 条验证样本上，BF16 基座动作合法率 100%，Move/Stop 准确率 62.5%，严格动作匹配率 4.2%。来源为 reports/lora/baseline_metrics.json。
 - 旧 runs/diagnosis/summary.json 记录的 287 条验证样本上，BF16 基座与第 810 步适配器的严格动作匹配率分别为 5.2% 和 42.5%。适配器有效 Move 中有 111/190 为 180° 掉头，全量训练集的专家 Move 为 270/1,393。前者是验证集上的预测，后者是训练标签。离线输入来自专家轨迹，实机连续动作会改变下一步看到的图和记忆。
-- Spatial-200 的一份实机存档记录了 8 个搜索步骤、7 次执行动作、4 次重访，最后覆盖 9.82%，运行因中断终止。来源为 datasets/search_trajectories/current_actor_sft_live/20261128T024828_640265Z/summary.json。现有记录不足以比较两组 200 样本模型的闭环成功率。
+- Spatial-200 的一份实机存档记录了 8 个搜索步骤、7 次执行动作、4 次重访，最后覆盖 9.82%，运行因中断终止。来源为 datasets/spatial_sft/provenance/search_trajectories/current_actor_sft_live/20261128T024828_640265Z/summary.json。现有记录不足以比较两组 200 样本模型的闭环成功率。
 
 ## 下一阶段
 

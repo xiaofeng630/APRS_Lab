@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from hashlib import sha256
 import json
 import math
+import os
 from pathlib import Path
 import random
 import re
@@ -19,15 +20,14 @@ import cv2
 from tokenizers import Tokenizer
 
 from models.client import _redact, _session
-from configs.paths import ROOT, TRAIN_FILE, TOKENIZER_FILE, LEGACY_TRAIN_FILE, image_path
+from configs.paths import DATASETS, SPATIAL_DIR, TRAIN_FILE, TOKENIZER_FILE, LEGACY_TRAIN_FILE, image_path
 from .teacher import (
-    ACTION_ONLY_SUFFIX, EGO_LEGEND, FIXED_CAMERA, MAX_ATTEMPTS_PER_SAMPLE, accumulate, action_system,
+    EGO_LEGEND, FIXED_CAMERA, MAX_ATTEMPTS_PER_SAMPLE, accumulate,
     atomic_write, call_teacher, final_analysis, image_paths, json_line, lock_directory, read_attempts,
     read_samples, remote_connection, save_raw, teacher_request, training_row, write_attempt,
 )
 
 
-DATASET_DIR = ROOT / "outputs/spatial_reasoning_sft"
 INITIAL_COUNT = 200
 SEED = 42
 MODEL = "qwen4-max"
@@ -56,7 +56,6 @@ referring instruction solely as the description of what to find.
 PROMPT_HASH = sha256(PROMPT.encode()).hexdigest()
 FORMAT_VERSION = 1
 SPATIAL_FILE = "hos_train_spatial.jsonl"
-CONTROL_FILE = "hos_train_action_only.jsonl"
 PHASES = ("first", "middle", "pre_stop", "terminal")
 
 
@@ -224,7 +223,8 @@ class Dataset:
             self.plan = json.loads(self.plan_path.read_text(encoding="utf-8"))
             saved_identity = {field: self.plan.get(field) for field in self.identity}
             source = saved_identity["source"]
-            if (isinstance(source, dict) and source.get("manifest") == str(LEGACY_TRAIN_FILE)
+            relocated_manifests = {str(LEGACY_TRAIN_FILE), str(DATASETS / "sft/hos_train.jsonl")}
+            if (isinstance(source, dict) and source.get("manifest") in relocated_manifests
                     and train_file == TRAIN_FILE):
                 saved_identity["source"] = {**source, "manifest": str(train_file)}
             if saved_identity != self.identity:
@@ -337,12 +337,6 @@ class Dataset:
         return {**training_row(self.samples[sample_id], list(map(Path, entry["images"])), record["analysis"]),
                 "sample_id": sample_id}
 
-    def action_row(self, entry):
-        sample_id = entry["sample_id"]
-        source = self.samples[sample_id].row
-        return {**source, "images": entry["images"], "sample_id": sample_id,
-                "system": action_system(source["system"]) + ACTION_ONLY_SUFFIX}
-
     def export_spatial(self, completed):
         path = self.directory / SPATIAL_FILE
         rows = {entry["sample_id"]: self.spatial_row(entry, self.latest(entry["sample_id"]))
@@ -373,16 +367,15 @@ class Dataset:
         atomic_write(directory / "teacher_prompt.txt", PROMPT)
         train = {"file_name": SPATIAL_FILE, "formatting": "sharegpt",
                  "columns": {"messages": "conversations", "system": "system", "images": "images"}}
-        registry = {"hos_train": train, "hos_train_action_only": {**train, "file_name": CONTROL_FILE}}
+        registry = {"spatial_reasoning_train": train, "hos_train": train}
         val = self.train_file.with_name("hos_val.jsonl")
         if val.is_file():
-            registry["hos_val"] = {**train, "file_name": str(val)}
+            registry["hos_val"] = {**train, "file_name": os.path.relpath(val, directory)}
         atomic_write(directory / "dataset_info.json", json.dumps(registry, indent=2) + "\n")
 
         entries = self.plan["samples"]
         completed = [entry for entry in entries if self.completed(entry["sample_id"])]
         self.export_spatial(completed)
-        atomic_write(directory / CONTROL_FILE, "".join(json_line(self.action_row(entry)) for entry in entries))
         records = [attempt["record"] for attempt in self.attempts]
         for attempt in self.attempts:
             save_raw(directory, attempt)
@@ -561,9 +554,9 @@ class Dataset:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset-dir", type=Path, default=DATASET_DIR, help="Persistent formal dataset directory")
+    parser.add_argument("--dataset-dir", type=Path, default=SPATIAL_DIR, help="Persistent formal dataset directory")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("prepare", help="Save the fixed initial 200 IDs and the corresponding Action-only rows")
+    commands.add_parser("prepare", help="Save the fixed initial 200 IDs and their input fingerprints")
     generate = commands.add_parser("generate", help="Generate or resume up to the saved cumulative target")
     generate.add_argument("--api-config", type=Path)
     generate.add_argument("--base-url")

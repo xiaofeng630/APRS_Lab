@@ -13,21 +13,19 @@ APRS_Lab/
 ├── training/                  BF16、NF4 独立入口和共享 Qwen 模板
 ├── configs/                   四套训练配置及数据路径
 ├── datasets/
-│   ├── raw/hos-sft/           原始图像、全景、标注及逐步轨迹
-│   ├── sft/                   HOS 划分、两组 200 样本及历史配对快照
-│   ├── archives/              按来源保留的压缩包及源清单
-│   └── search_trajectories/   实机轨迹、图像、动作及响应
+│   ├── raw/hos-sft/           HOS 原始局部图、全景及标注
+│   ├── action_sft/            完整动作划分、EgoSphere 及 Action-200 恢复索引
+│   └── spatial_sft/           Spatial-200、样本清单及教师生成记录
 ├── outputs/
-│   ├── spatial_reasoning_sft/  正式选样、生成状态、尝试、原始响应和导出
-│   ├── spatial_supervision/    早期教师监督数据及记录
-│   └── provenance/            校验、来源、迁移及清理清单
+│   ├── spatial_supervision/   早期教师监督记录
+│   └── provenance/            本机校验与迁移记录
 ├── reports/                   历史基座评估汇总与最终试训报告
 ├── requirements-overlay.txt   LLaMA-Factory 锁定依赖
 ├── RESEARCH.md
 └── MIGRATION.md
 ```
 
-数据、逐条响应、权重、凭据、运行产物及 `reports/` 中的实验报告留在本机。项目外的 APRS_Lab_archive 保存旧适配器和 Checkpoint。
+本机的 `datasets/README.md` 记录数据来源、格式、划分和完整性检查。数据、逐条响应、权重、凭据、运行产物及 `reports/` 中的实验报告留在本机。项目外的 APRS_Lab_archive 保存旧适配器和 Checkpoint。
 
 ## 环境
 
@@ -54,13 +52,13 @@ python -m data_builder.spatial --help
 python -m data_builder.spatial generate --help
 ```
 
-`data_builder.prepare` 从原始轨迹构建场景隔离的 ShareGPT 清单，默认输出到空的 `outputs/prepare/`。原始数据和迁移的训练划分保持只读使用。
+`data_builder.prepare` 从 `datasets/action_sft/sft_dataset/` 的轨迹构建场景隔离的 ShareGPT 清单，默认输出到空的 `outputs/prepare/`。可用 `--source` 指定另一份已转换的轨迹。
 
-`data_builder.spatial` 通过 `prepare` 固定初始样本和输入指纹，`generate` 调用教师或接续未完成样本，`extend` 扩展累计目标，`replace-failed` 留痕替换已达到失败上限的样本。默认指向 `outputs/spatial_reasoning_sft/`，该目录带有迁移的 v3 正式记录。新一轮独立生成可通过 `--dataset-dir` 指定新目录。使用远程教师时，配置 HTTPS 地址和 `DASHSCOPE_API_KEY`，也可在 `generate` 子命令传入 `--api-config`。一次生成由目录锁保护，续传校验来源清单、Prompt 哈希、输入图片和尝试日志。Action-only 和 Spatial Reasoning 的动作沿用同一条专家标注。
+`data_builder.spatial` 通过 `prepare` 固定初始样本和输入指纹，`generate` 调用教师或接续未完成样本，`extend` 扩展累计目标，`replace-failed` 留痕替换已达到失败上限的样本。默认使用 `datasets/spatial_sft/` 中的 v3 正式记录。新一轮独立生成可通过 `--dataset-dir` 指定新目录。使用远程教师时，配置 HTTPS 地址和 `DASHSCOPE_API_KEY`，也可在 `generate` 子命令传入 `--api-config`。续传校验来源清单、Prompt 哈希、输入图片和尝试日志。Action-200 和 Spatial-200 的动作沿用同一条专家标注。
 
 ## 微调
 
-以下为后续运行入口。既有注册表从 `datasets/sft/` 载入数据。训练使用同一 Qwen3-VL 聊天模板和 65,536–737,280 像素预算，结果写到 `outputs/training/`。
+完整动作训练和 Spatial-200 分别读取 `datasets/action_sft/` 与 `datasets/spatial_sft/` 的注册表。Action-200 入口使用完整动作训练集和固定索引在临时目录恢复对照数据。训练使用同一 Qwen3-VL 聊天模板和 65,536–737,280 像素预算，结果写到 `outputs/training/`。
 
 ```bash
 python -m training.train_lora
@@ -68,5 +66,7 @@ python -m training.train_qlora
 python -m training.train_lora --config train_action_200
 python -m training.train_lora --config train_spatial_200
 ```
+
+需要单独导出 Action-200 时，运行 `python -m data_builder.action_control <空目录>`。
 
 继续同一阶段可传 `--resume` 指向完整 Checkpoint。两步试训模式为 `smoke`，数据与标签掩码审计入口为 `python -m training.audit`。历史基座评估和试训报告见 `reports/`，迁移范围见 [MIGRATION.md](MIGRATION.md)。

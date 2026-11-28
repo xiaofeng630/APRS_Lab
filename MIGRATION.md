@@ -2,6 +2,8 @@
 
 APRS_Lab 来自 APRS_1 与 APRS_SFT 当前工作目录，官方 APRS 保持原状。APRS_SFT 当前工作副本中已调整的 BF16 全量和 Spatial-200 批次参数随配置迁移。训练数据、图像预算和依赖版本沿用来源。旧适配器及训练 Checkpoint 按来源复制到外部归档。
 
+本文记录最初合并时的范围和校验结果。整理后的本机数据布局和恢复方式见 `datasets/README.md`。
+
 ## 保留范围
 
 - 相机控制、RGB 采集、ERP 投影、EgoSphere 历史记忆和覆盖，以及共享 VLM API 客户端、连续动作和 Spatial Reasoning 回复解析。
