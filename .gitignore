@@ -1,0 +1,71 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+
+# Models and checkpoints
+/weights/
+checkpoints/
+checkpoint-*/
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.gguf
+
+# Datasets
+data/
+datasets/
+*.jsonl
+*.arrow
+*.parquet
+
+# Training outputs
+outputs/
+/reports/
+runs/
+logs/
+wandb/
+experiments/
+raw_responses/
+attempts/
+*.log
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/.aws/
+
+# IDE
+.idea/
+.vscode/
+
+# System
+.DS_Store
+*.tmp
+*.temp
+
+# Local dependencies and caches
+.deps/
+.cache/
+
+# Local datasets, archive files, and credentials
+*.zip
+*.7z
+*.rar
+*.tar
+*.tar.gz
+*.tgz
+*.gz
+*.bz2
+*.xz
+*.zst
+configs/*.local.json

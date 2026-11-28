@@ -1,0 +1,82 @@
+"""Project-local Qwen SFT template and configuration."""
+
+import os
+import sys
+from copy import deepcopy
+
+from configs.paths import ROOT, image_path
+LORA_200_CONFIGS = ("train_action_200", "train_spatial_200")
+
+
+def setup_local_runtime():
+    # Set this before importing torch, Transformers or LLaMA-Factory.
+    deps = str(ROOT / ".deps")
+    if deps not in sys.path:
+        sys.path.insert(0, deps)
+    pythonpath = os.environ.get("PYTHONPATH", "").split(os.pathsep)
+    roots = [deps, str(ROOT)]
+    os.environ["PYTHONPATH"] = os.pathsep.join([*roots, *(p for p in pythonpath if p and p not in roots)])
+    defaults = {
+        "HF_HOME": str(ROOT / ".cache/huggingface"),
+        "MPLCONFIGDIR": str(ROOT / ".cache/matplotlib"),
+        "HF_HUB_OFFLINE": "1",
+        "HF_DATASETS_OFFLINE": "1",
+        "TOKENIZERS_PARALLELISM": "false",
+        "OMP_NUM_THREADS": "2",
+    }
+    for name, value in defaults.items():
+        os.environ.setdefault(name, value)
+
+
+def load_config(name):
+    import yaml
+
+    config = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
+    for field in ("dataset_dir", "output_dir"):
+        config[field] = str(ROOT / config[field])
+    return config
+
+
+def register_template():
+    from llamafactory.data.converter import DATASET_CONVERTERS, SharegptDatasetConverter
+    from llamafactory.data.formatter import StringFormatter
+    from llamafactory.data.template import TEMPLATES
+
+    class APRSSharegptConverter(SharegptDatasetConverter):
+        def _find_medias(self, medias):
+            if self.dataset_attr.load_from == "file":
+                if isinstance(medias, str):
+                    medias = str(image_path(medias))
+                elif isinstance(medias, list):
+                    medias = [str(image_path(item)) if isinstance(item, str) else item for item in medias]
+            return super()._find_medias(medias)
+
+    DATASET_CONVERTERS["sharegpt"] = APRSSharegptConverter
+    template = deepcopy(TEMPLATES["qwen3_vl_nothink"])
+    # Preserve the complete assistant response and its end-of-turn token.
+    template.format_assistant = StringFormatter(slots=["{{content}}<|im_end|>"])
+    TEMPLATES["aprs_qwen3_vl"] = template
+
+
+def check_bf16_base(model):
+    import torch
+
+    if getattr(model, "is_quantized", False) or getattr(model, "quantization_method", None) is not None:
+        raise RuntimeError("Expected an unquantized BF16 base model.")
+    frozen_dtypes = {param.dtype for param in model.parameters()
+                     if not param.requires_grad and param.is_floating_point()}
+    if frozen_dtypes != {torch.bfloat16}:
+        raise RuntimeError(f"Expected BF16 frozen weights, got {frozen_dtypes}.")
+
+
+def inference_args(config, *, adapter=None):
+    from llamafactory.hparams import get_infer_args
+
+    keys = ("model_name_or_path", "template", "image_max_pixels", "image_min_pixels", "flash_attn",
+            "stage", "finetuning_type", "quantization_method", "quantization_bit",
+            "quantization_type", "double_quantization")
+    options = {key: config[key] for key in keys if key in config}
+    options.update(infer_dtype="bfloat16", do_sample=False, max_new_tokens=64)
+    if adapter:
+        options["adapter_name_or_path"] = str(adapter.resolve(strict=True))
+    return get_infer_args(options)
