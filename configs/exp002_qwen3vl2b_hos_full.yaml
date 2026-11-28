@@ -1,0 +1,45 @@
+model_name_or_path: /home/xiaofeng/models/Qwen3-VL-2B-Instruct
+template: aprs_qwen3_vl
+image_max_pixels: 737280
+image_min_pixels: 65536
+flash_attn: sdpa
+
+stage: sft
+do_train: true
+do_eval: true
+finetuning_type: full
+freeze_vision_tower: false
+freeze_multi_modal_projector: false
+freeze_language_model: false
+gradient_checkpointing: true
+use_reentrant_gc: false
+gradient_checkpointing_kwargs:
+  use_reentrant: false
+
+dataset_dir: datasets/action_sft
+dataset: hos_train
+eval_dataset: hos_val
+cutoff_len: 2048
+train_on_prompt: false
+packing: false
+preprocessing_num_workers: 2
+
+output_dir: outputs/training/EXP002_qwen3vl2b_hos_full
+logging_steps: 10
+eval_strategy: epoch
+save_strategy: epoch
+save_total_limit: null
+save_only_model: false
+plot_loss: true
+report_to: none
+per_device_train_batch_size: 1
+per_device_eval_batch_size: 1
+global_batch_size: 8
+learning_rate: 1.0e-5
+num_train_epochs: 3.0
+lr_scheduler_type: cosine
+warmup_ratio: 0.03
+optim: adamw_torch
+bf16: true
+seed: 42
+data_seed: 42

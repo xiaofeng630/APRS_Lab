@@ -61,7 +61,7 @@ def dataset_manifest(directory):
         path = directory / f"hos_{split}.jsonl"
         if (registrations[f"hos_{split}"]["file_name"] != path.name
                 or report["splits"][split]["samples"] != count or len(read_jsonl(path)) != count):
-            raise ValueError(f"Unexpected EXP001 dataset registration or size: {path}")
+            raise ValueError(f"Unexpected HOS dataset registration or size: {path}")
         manifest["splits"][split] = {**report["splits"][split], "path": str(path), "sha256": sha256(path)}
     return manifest
 
@@ -76,14 +76,14 @@ def complete_checkpoint(path):
     return path.name == f"checkpoint-{step}"
 
 
-def update_registry(root, status):
+def update_registry(root, status, *, experiment_id=EXPERIMENT_ID):
     with (root.parent / ".registry.lock").open("a") as lock:
         flock(lock, LOCK_EX)
         path = root.parent / "registry.json"
         entries = json.loads(path.read_text()) if path.exists() else {}
-        if status == "prepared" and EXPERIMENT_ID in entries:
-            return entries[EXPERIMENT_ID]["status"]
-        entries[EXPERIMENT_ID] = {"path": str(root.relative_to(ROOT)), "status": status,
+        if status == "prepared" and experiment_id in entries:
+            return entries[experiment_id]["status"]
+        entries[experiment_id] = {"path": str(root.relative_to(ROOT)), "status": status,
                                   "updated_at": timestamp()}
         write_json(path, entries)
     return status

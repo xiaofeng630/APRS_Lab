@@ -105,3 +105,62 @@ tail -n 100 -F "$exp_dir/logs/attempt-0002.log"
 ```
 
 每次续训创建一个新的尝试目录，保留已有 Checkpoint 和日志。正式训练成功后，从 `$exp_dir/final_adapter/` 加载 LoRA Adapter 和配套的 Processor、Tokenizer。配置、数据指纹、指标及本次预检结果见 [EXP001 实验说明](RESEARCH.md)。
+
+### EXP002 完整 HOS 全参微调
+
+在同一台服务器用 1、2、4 或 8 张 GPU 从原始 Qwen3-VL-2B-Instruct 训练。视觉编码器、视觉连接层和语言模型全部参与训练。使用 BF16、无量化、AdamW、学习率 `1e-5`、3 Epoch、Gradient Checkpointing，两个 Seed 均为 42。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。Train/Val/Test 分别为 2,160、287、321 条，Test 留给后续评估。
+
+入口只需启动一次，由它调用 torchrun。以下四条正式训练命令选择其中一条。默认策略为双卡 ZeRO-3，关闭 CPU Offload。单卡微批次默认 1，全局批次默认 8，梯度累积按 `全局批次 ÷ (GPU 数 × 单卡批次)` 计算并检查整除。用 `--gpus`、`--batch-size` 和 `--global-batch-size` 可调整。改变卡数时同步调整 `CUDA_VISIBLE_DEVICES`。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+
+CUDA_VISIBLE_DEVICES=0 python -m training.train_full train --strategy single --gpus 1
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy ddp --gpus 2
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero2 --gpus 2
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero3 --gpus 2
+```
+
+#### 服务器预检和 Smoke Test
+
+```bash
+# 仅检查配置、版本和编译工具，可在无 GPU 的环境运行
+python -m training.train_full plan --strategy zero3 --gpus 2
+CUDA_VISIBLE_DEVICES= python -m unittest discover -s tests
+
+# 以下三条在双卡服务器运行
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full preflight --strategy zero3 --gpus 2
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full smoke --strategy zero3 --gpus 2
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full smoke --strategy zero3 --gpus 2 \
+  --resume outputs/training/EXP002_qwen3vl2b_hos_full-smoke/zero3-2gpu/checkpoints/attempt-0001/checkpoint-1
+```
+
+`preflight` 检查每张卡的 CUDA、原生 BF16、空闲及总显存、NCCL all-reduce 和 DeepSpeed 导入及算子兼容信息。默认 Smoke 使用原始 Train、Val 各 16 条，执行两次优化器更新并保存两次 Checkpoint。它检查全局批次、前向 Loss、反向梯度范数和三类组件的 FP32 参数更新，记录逐卡 PyTorch 峰值显存及训练吞吐量，并在 CPU 重载导出的完整模型和 Processor 后执行一次前向。续训命令从第 1 步恢复并完成第 2 步。切换服务器验证策略时，给预检、试训和续训传相同的策略及卡数，并使用对应的试训子目录。试训报告位于 `outputs/training/EXP002_qwen3vl2b_hos_full-smoke/<策略>-<卡数>gpu/metrics/`。
+
+本机离线环境中缺少 **`deepspeed` 和 `hjson`**。已发现 PyTorch 2.13.0（CUDA 13.0 构建）、NCCL 包 `nvidia-nccl-cu13` 2.29.7、Ninja 1.13.2、`einops`、`msgpack`、`py-cpuinfo` 和 `psutil`。本机未发现 `nvcc`。在服务器的环境中准备适配其 PyTorch、驱动和 CUDA 的 DeepSpeed 包及 `hjson`，然后用 `ds_report` 和预检确认。当前配置使用 PyTorch AdamW 且关闭 Offload，无需主动构建 DeepSpeed FusedAdam 或 CPUAdam。若服务器选用 FusedAdam 等 CUDA 扩展，可能需要现场 JIT 编译并准备匹配的 CUDA Toolkit、`nvcc`、C++ 编译器和 Ninja，或者预先携带按该环境构建的 wheel。 [DeepSpeed 依赖](https://github.com/deepspeedai/DeepSpeed/blob/master/requirements/requirements.txt) · [DeepSpeed 安装与算子构建](https://www.deepspeed.ai/tutorials/advanced-install/)
+
+本地验证仅使用 CPU。服务器上要实际核对 NCCL 通信、各策略能否完成优化器更新、实际显存及吞吐量、DeepSpeed 分片的保存及恢复，以及汇聚后的模型重载。使用哪种策略运行正式训练，就先用该策略完成对应的 Smoke 和续训。
+
+#### 正式 Checkpoint、续训和导出
+
+```bash
+exp_dir=outputs/training/EXP002_qwen3vl2b_hos_full
+find "$exp_dir/checkpoints" -mindepth 2 -maxdepth 2 -type d -name 'checkpoint-*' | sort -V
+
+# 双卡 ZeRO-3 示例，替换为最新的完整 Checkpoint
+CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero3 --gpus 2 \
+  --resume "$exp_dir/checkpoints/attempt-0001/checkpoint-270"
+
+# 在另一个终端、从项目根目录查看首次训练日志
+tail -n 100 -F outputs/training/EXP002_qwen3vl2b_hos_full/logs/attempt-0001.log
+
+# 可选。在 CPU 上把指定 Checkpoint 已聚合的权重导出到一个新目录
+CUDA_VISIBLE_DEVICES= python -m training.train_full export \
+  --checkpoint "$exp_dir/checkpoints/attempt-0001/checkpoint-810" \
+  --output-dir outputs/training/EXP002_export_step810
+```
+
+默认每个 Epoch 结束保存一次（270、540、810 步）。续训使用原卡数、策略、批量、数据、模型和依赖版本，再开一个 `attempt-*`，保留之前的 Checkpoint 和失败现场。统一日志在 `logs/attempt-*.log`，各 rank 的 stdout/stderr 在对应的 `attempt-*-ranks/`。配置、依赖及 GPU 记录、模型指纹、数据清单指纹和 Loss 曲线存于实验目录，`metrics/attempt-*/distributed.json` 提供逐卡峰值及吞吐量。正式运行的状态写入 `outputs/training/registry.json`。失败前已产生的分片和日志留在原处。
+
+ZeRO-3 启用 Trainer 保存时的 16-bit 权重汇聚，所有 rank 参与保存。完整 Checkpoint 同时包含 DeepSpeed 分片训练状态和 Transformers 权重，需要为这两份数据预留磁盘。训练结束后，启动进程在 CPU 上重载完整模型和 Processor，并运行一次文本前向。验证通过后，标准 safetensors 和配套配置发布到 `outputs/training/EXP002_qwen3vl2b_hos_full/final_model/`，可用 `AutoModelForImageTextToText.from_pretrained` 和 `AutoProcessor.from_pretrained` 直接加载。上面的 CPU 导出命令适合单独取出某个 Epoch 的完整模型。 [Transformers 4.57 DeepSpeed 集成](https://huggingface.co/docs/transformers/v4.57.0/deepspeed)
