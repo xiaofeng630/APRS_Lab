@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APRS 轨迹标注</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <h1>APRS 轨迹标注</h1>
+      <p id="progress">正在读取训练集…</p>
+    </header>
+    <p id="message" role="status"></p>
+    <section id="task" hidden aria-label="当前任务">
+      <div class="task">
+        <p id="instruction"></p>
+        <dl class="metrics">
+          <div><dt>初始 yaw / pitch</dt><dd id="initial"></dd></div>
+          <div><dt>当前 yaw / pitch</dt><dd id="current"></dd></div>
+          <div><dt>搜索步数</dt><dd id="moves"></dd></div>
+          <div><dt>累计覆盖率</dt><dd id="coverage"></dd></div>
+          <div id="visibility-stat" hidden><dt>目标框可见比例</dt><dd id="visibility"></dd></div>
+        </dl>
+      </div>
+      <div id="views" class="views">
+        <section class="panel">
+          <div class="panel-heading">
+            <h2>交互式标注全景图</h2>
+            <span id="mode">盲搜</span>
+          </div>
+          <div id="panorama" class="frame panorama"></div>
+          <p class="hint" id="hint">点击图中任意位置移动。青色轮廓表示当前视野。</p>
+          <fieldset id="options">
+            <legend>显示辅助</legend>
+            <label><input type="checkbox" name="panorama">完整原始全景图</label>
+            <label><input type="checkbox" name="target">目标真值框与中心</label>
+            <label><input type="checkbox" name="grid_trail">经纬网格与移动轨迹</label>
+            <label><input type="checkbox" name="visibility">目标框可见比例</label>
+          </fieldset>
+        </section>
+        <aside class="observations" aria-label="当前观测">
+          <section class="panel">
+            <div class="panel-heading"><h2>当前视角 RGB</h2></div>
+            <div id="rgb" class="frame rgb"></div>
+          </section>
+          <section class="panel">
+            <div class="panel-heading"><h2>历史 EgoSphere</h2></div>
+            <div id="egosphere" class="frame egosphere"></div>
+          </section>
+        </aside>
+      </div>
+      <footer class="actions">
+        <button type="button" data-operation="undo">撤销上一步</button>
+        <button type="button" data-operation="reset">重置当前任务</button>
+        <button type="button" data-operation="stop" class="stop">确认找到（STOP）</button>
+        <button type="button" data-operation="save" class="primary">保存并进入下一条</button>
+        <button type="button" data-operation="skip">跳过当前任务</button>
+      </footer>
+    </section>
+  </main>
+</body>
+</html>

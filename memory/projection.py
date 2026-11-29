@@ -1,4 +1,4 @@
-"""用针孔相机把一个 RGB Observation 反向采样到 ERP 画布。"""
+"""针孔相机与 ERP 画布之间的采样。"""
 
 import math
 from numbers import Integral
@@ -7,6 +7,23 @@ import cv2
 import numpy as np
 
 from camera.hikvision import Observation
+
+
+def erp_to_perspective(panorama, yaw, pitch, width, height, hfov, vfov):
+    """采样左缘为 -180° 的 APRS 全景图，返回 RGB 及源像素坐标。"""
+    src_h, src_w = panorama.shape[:2]
+    x = (2 * (np.arange(width) + 0.5) / width - 1) * math.tan(math.radians(hfov / 2))
+    y = (2 * (np.arange(height)[:, None] + 0.5) / height - 1) * math.tan(math.radians(vfov / 2))
+    yaw, pitch = map(math.radians, (yaw, pitch))
+    forward = math.cos(pitch) + y * math.sin(pitch)
+    up = math.sin(pitch) - y * math.cos(pitch)
+    lon = yaw + np.arctan2(x, forward)
+    lat = np.arctan2(up, np.hypot(x, forward))
+
+    map_x = ((lon / math.tau + 0.5) * src_w - 0.5).astype(np.float32)
+    map_y = np.clip((0.5 - lat / np.pi) * src_h - 0.5, 0, src_h - 1).astype(np.float32)
+    rgb = cv2.remap(panorama, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    return rgb, map_x, map_y
 
 
 def perspective_to_erp(

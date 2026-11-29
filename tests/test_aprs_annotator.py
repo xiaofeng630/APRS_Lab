@@ -1,0 +1,117 @@
+"""Regression checks for click quantization and resumable annotation labels."""
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+from PIL import Image
+
+from tools.aprs_annotator.geometry import ERP_SIZE, RGB_SIZE, move_to, pose
+from tools.aprs_annotator.session import Session, StaleView
+
+
+class ClickTests(unittest.TestCase):
+    def test_wrap_both_axes_and_clip_to_integer_at_poles(self):
+        current = pose(179.4, -4.7)
+        desired, action, after = move_to(current, 1 / 360, 50 / 180)
+        self.assertEqual(desired, pose(-179, 40))
+        self.assertEqual(action, {"action": "move", "delta_theta": 2, "delta_phi": 45})
+        self.assertAlmostEqual(after["yaw_deg"], -178.6)
+        self.assertAlmostEqual(after["pitch_deg"], 40.3)
+        _, action, after = move_to(pose(0, 89.6), 1, 0)
+        self.assertEqual(action, {"action": "move", "delta_theta": 180, "delta_phi": 0})
+        self.assertEqual(after, pose(-180, 89.6))
+        _, action, after = move_to(pose(-179.4, -89.4), 359 / 360, 1)
+        self.assertEqual(action, {"action": "move", "delta_theta": -2, "delta_phi": 0})
+        self.assertAlmostEqual(after["yaw_deg"], 178.6)
+        self.assertEqual(after["pitch_deg"], -89.4)
+        with self.assertRaises(ValueError):
+            move_to(current, float("nan"), 0.5)
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dataset, self.output = Path(tmp.name) / "dataset", Path(tmp.name) / "output"
+        (self.dataset / "data").mkdir(parents=True)
+        self.output.mkdir()
+        image = np.zeros((64, 128, 3), dtype=np.uint8)
+        image[:, :, 0] = np.arange(128) + 64
+        image[:, :, 1] = np.arange(64)[:, None] + 64
+        Image.fromarray(image).save(self.dataset / "scene.png")
+        row = {"Img_W": 128, "Img_H": 64, "Pt_Theta": 179.4, "Pt_Phi": -4.7,
+               "Box_X": 124.0, "Box_Y": 27.0, "Box_W": 8.0, "Box_H": 10.0,
+               "Box_Theta": 180.0, "Box_Phi": 0.0, "Description": "Find the object",
+               "image_path": "scene.png"}
+        pq.write_table(pa.Table.from_pylist([row, {**row, "Pt_Phi": None}, row]),
+                       self.dataset / "data/train.parquet")
+        self.session = Session(self.dataset, self.output)
+        self.state = self.session.state()
+
+    def apply(self, operation, **details):
+        self.state = self.session.apply({"operation": operation, "revision": self.state["revision"], **details})
+        return self.state
+
+    def test_move_undo_restart_stop_and_advance(self):
+        self.assertEqual(self.state["initial"], pose(179.4, -4.7))
+        self.assertTrue(all(not enabled for enabled in self.state["display"].values()))
+        self.assertIsNone(self.state["box_visibility"])
+        initial_revision = self.state["revision"]
+        initial_memory = self.session.image("egosphere", initial_revision)
+        initial_rgb = self.session.image("rgb", initial_revision)
+        coverage = self.state["coverage"]
+        self.apply("move", u=1 / 360, v=50 / 180)
+        self.assertGreater(self.state["coverage"], coverage)
+        self.assertNotEqual(self.session.image("rgb", self.state["revision"]), initial_rgb)
+        with self.assertRaises(StaleView):
+            self.session.apply({"operation": "stop", "revision": initial_revision})
+        self.apply("display", name="panorama", enabled=True)
+        self.apply("display", name="target", enabled=True)
+        self.apply("display", name="visibility", enabled=True)
+        self.assertIsNotNone(self.state["box_visibility"])
+        self.assertEqual(self.session.doc["steps"][0]["observation_index"], 0)
+        self.assertEqual(self.session.doc["steps"][0]["result_observation_index"], 1)
+        self.assertEqual(self.session.doc["steps"][0]["before"], self.state["initial"])
+        self.assertEqual(self.session.doc["steps"][0]["after"], self.state["current"])
+
+        previous_pose = self.state["current"]
+        self.session = Session(self.dataset, self.output)
+        self.state = self.session.state()
+        self.assertEqual(self.state["current"], previous_pose)
+        self.assertEqual(self.state["moves"], 1)
+        self.assertTrue(all(not enabled for enabled in self.state["display"].values()))
+        self.apply("undo")
+        self.assertEqual(self.state["current"], self.state["initial"])
+        self.assertEqual(self.state["coverage"], coverage)
+        self.assertEqual(self.session.image("egosphere", self.state["revision"]), initial_memory)
+        self.assertEqual(self.session.image("rgb", self.state["revision"]), initial_rgb)
+        self.assertEqual(len(list(self.session.directory.glob("frames/*.png"))), 2)
+        self.apply("reset")
+        self.assertEqual(self.session.doc["assistance_first_enabled_at_step"],
+                         {"panorama": 1, "target": 1, "visibility": 1})
+
+        self.apply("stop")
+        self.assertTrue(self.state["stopped"])
+        stop, = self.session.doc["steps"]
+        self.assertEqual(stop["action"], {"action": "stop"})
+        self.assertEqual(stop["observation_index"], stop["result_observation_index"])
+        self.assertEqual(stop["before"], stop["after"])
+        self.apply("undo")
+        self.assertFalse(self.state["stopped"])
+        self.apply("stop")
+
+        frames = self.session.directory / "frames"
+        for name, size in (("000000_rgb.png", RGB_SIZE), ("000000_egosphere.png", ERP_SIZE)):
+            with Image.open(frames / name) as image:
+                self.assertEqual(image.size, size)
+        self.apply("save")
+        self.assertEqual(self.state["row"], 1)
+        self.assertIn("Pt_Phi", self.state["problem"])
+        self.apply("skip")
+        self.assertEqual(self.state["row"], 2)
+        self.session = Session(self.dataset, self.output)
+        self.assertEqual(self.session.state()["row"], 2)

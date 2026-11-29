@@ -1,0 +1,142 @@
+"use strict";
+
+const byId = (id) => document.getElementById(id);
+const buttons = [...document.querySelectorAll("[data-operation]")];
+const options = [...document.querySelectorAll("#options input")];
+const views = ["panorama", "rgb", "egosphere"];
+const descriptions = ["交互式标注全景图", "当前视角 RGB", "历史 EgoSphere"];
+let state;
+let pending = false;
+let viewReady = false;
+
+function message(text, error = false) {
+  const element = byId("message");
+  element.textContent = text;
+  element.classList.toggle("error", error);
+}
+
+function angle(value) {
+  return value === null ? "—" : `${Number(value.toFixed(6))}°`;
+}
+
+function orientation(value) {
+  return value ? `${angle(value.yaw_deg)} / ${angle(value.pitch_deg)}` : "—";
+}
+
+const pct = (value) => value === null ? "—" : `${(100 * value).toFixed(2)}%`;
+
+function updateControls() {
+  if (!state || state.done) return;
+  const canAnnotate = !pending && viewReady && !state.problem;
+  for (const button of buttons) {
+    switch (button.dataset.operation) {
+      case "skip": button.disabled = pending; break;
+      case "undo":
+      case "save": button.disabled = !canAnnotate || !state.actions; break;
+      case "stop": button.disabled = !canAnnotate || state.stopped; break;
+      default: button.disabled = !canAnnotate;
+    }
+  }
+  byId("options").disabled = !canAnnotate;
+  byId("panorama").firstElementChild?.setAttribute("aria-disabled", String(!canAnnotate || state.stopped));
+}
+
+async function show(next) {
+  viewReady = false;
+  state = next;
+  byId("task").hidden = next.done;
+  if (next.done) {
+    byId("progress").textContent = `已处理全部 ${next.total} 条训练样本`;
+    return;
+  }
+  byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
+  byId("instruction").textContent = next.instruction ?? "—";
+  byId("initial").textContent = orientation(next.initial);
+  byId("current").textContent = orientation(next.current);
+  byId("moves").textContent = next.moves;
+  byId("coverage").textContent = pct(next.coverage);
+  byId("visibility").textContent = pct(next.box_visibility);
+  byId("visibility-stat").hidden = !next.display.visibility;
+  byId("mode").textContent = next.display.panorama ? "完整全景" : "盲搜";
+  byId("hint").textContent = next.stopped ? "已记录 STOP。可保存轨迹或撤销确认。"
+    : "点击图中任意位置移动。青色轮廓表示当前视野。";
+  byId("views").hidden = Boolean(next.problem);
+  for (const option of options) option.checked = next.display[option.name];
+  updateControls();
+  if (next.problem) {
+    message(`当前任务无法加载：${next.problem}。可跳过此行。`, true);
+    return;
+  }
+  if (next.current) {
+    const images = views.map((kind, index) => {
+      const img = new Image();
+      img.alt = descriptions[index];
+      img.draggable = false;
+      img.src = `/view/${kind}?rev=${next.revision}`;
+      return img;
+    });
+    await Promise.all(images.map((img) => img.decode()));
+    images.forEach((img, index) => byId(views[index]).replaceChildren(img));
+    viewReady = true;
+  }
+}
+
+async function readState(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error);
+  return data;
+}
+
+async function run(operation, details = {}) {
+  if (pending) return;
+  pending = true;
+  updateControls();
+  message(operation ? "正在更新…" : "正在读取进度…");
+  try {
+    const next = operation ? await readState("/api/operation", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({revision: state.revision, operation, ...details}),
+    }) : await readState("/api/state");
+    message(operation === "save" ? "轨迹已保存。" : operation === "skip" ? "已跳过该任务。" : "");
+    await show(next);
+  } catch (error) {
+    const reason = error instanceof DOMException ? "画面加载失败" : error.message;
+    message(reason, true);
+    if (operation) {
+      try {
+        await show(await readState("/api/state"));
+      } catch {
+        message(`${reason}。请刷新页面恢复标注。`, true);
+      }
+    }
+  } finally {
+    pending = false;
+    updateControls();
+  }
+}
+
+byId("panorama").addEventListener("click", (event) => {
+  if (!viewReady || pending || state.stopped || event.target.tagName !== "IMG") return;
+  const rect = event.target.getBoundingClientRect();
+  const normalize = (value) => Math.max(0, Math.min(1, value));
+  run("move", {
+    u: normalize((event.clientX - rect.left) / rect.width),
+    v: normalize((event.clientY - rect.top) / rect.height),
+  });
+});
+
+for (const option of options) {
+  option.addEventListener("change", () => run("display", {name: option.name, enabled: option.checked}));
+}
+
+for (const button of buttons) {
+  button.addEventListener("click", () => {
+    const operation = button.dataset.operation;
+    if (operation === "reset" && state.actions && !window.confirm("清空当前任务的动作并回到初始视角？")) return;
+    run(operation);
+  });
+}
+
+run();

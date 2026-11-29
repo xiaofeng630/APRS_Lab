@@ -6,11 +6,11 @@ import random
 import shutil
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pyarrow.parquet as pq
 from PIL import Image
 
+from memory.projection import erp_to_perspective
 
 DATASET = Path("/home/xiaofeng/datasets/APRS_dataset")
 OUTPUT = Path(__file__).resolve().parents[1] / "outputs/tests/aprs_projection"
@@ -44,22 +44,7 @@ def sample_rows():
 
 
 def render_view(panorama, yaw, pitch):
-    """Sample ERP rays using the inverse of memory.projection's camera rotation."""
-    src_h, src_w = panorama.shape[:2]
-    x = (2 * (np.arange(WIDTH) + 0.5) / WIDTH - 1) * math.tan(math.radians(HFOV / 2))
-    y = (2 * (np.arange(HEIGHT)[:, None] + 0.5) / HEIGHT - 1) * math.tan(math.radians(VFOV / 2))
-    yaw, pitch = map(math.radians, (yaw, pitch))
-    forward = math.cos(pitch) + y * math.sin(pitch)
-    up = math.sin(pitch) - y * math.cos(pitch)
-    lon = yaw + np.arctan2(x, forward)
-    lat = np.arctan2(up, np.hypot(x, forward))
-
-    # APRS puts yaw -180° at the left edge, and pitch increases upward.
-    # As in memory.projection, arrays sample pixel centers at half-pixel ERP offsets.
-    map_x = ((lon / (2 * np.pi) + 0.5) * src_w - 0.5).astype(np.float32)
-    map_y = np.clip((0.5 - lat / np.pi) * src_h - 0.5, 0, src_h - 1).astype(np.float32)
-    rgb = cv2.remap(panorama, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
-    return rgb, map_x, map_y
+    return erp_to_perspective(panorama, yaw, pitch, WIDTH, HEIGHT, HFOV, VFOV)
 
 
 def verify_target_center(row, map_x, map_y):
