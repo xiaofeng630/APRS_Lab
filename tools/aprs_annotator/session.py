@@ -26,6 +26,8 @@ from .geometry import (
 
 DATASET = Path("/home/xiaofeng/datasets/APRS_dataset")
 OUTPUT = Path(__file__).resolve().parents[2] / "datasets/manual_annotations/aprs"
+CACHE = Path(__file__).resolve().parents[2] / ".cache/aprs_annotator"
+TRANSLATIONS = CACHE / "descriptions.zh-CN.json"
 DISPLAY_OPTIONS = ("panorama", "target", "grid_trail", "visibility")
 
 
@@ -63,6 +65,15 @@ def write_json(path, doc):
     atomic_write(path, (json.dumps(doc, ensure_ascii=False, allow_nan=False, indent=2) + "\n").encode())
 
 
+def load_translations(path):
+    if not path.exists():
+        return {}
+    translations = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(translations, dict) or any(not isinstance(value, str) for value in translations.values()):
+        raise ValueError(f"中文译文缓存必须是英文原文到中文译文的 JSON 对象：{path}")
+    return translations
+
+
 def png(rgb):
     ok, encoded = cv2.imencode(".png", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), [cv2.IMWRITE_PNG_COMPRESSION, 1])
     if not ok:
@@ -75,8 +86,9 @@ class StaleView(ValueError):
 
 
 class Session:
-    def __init__(self, dataset, output):
+    def __init__(self, dataset, output, translations=None):
         self.dataset, self.output = dataset.resolve(), output.resolve()
+        self.translations = translations or {}
         # Keep output independent even when paths are customized via the CLI.
         if self.output.is_relative_to(self.dataset):
             raise SystemExit("标注目录必须位于原始数据集之外")
@@ -192,6 +204,7 @@ class Session:
         doc = self.doc
         current = doc["observations"][-1] if doc["observations"] else None
         result.update(row=self.index, instruction=doc["instruction"], initial=doc["initial_orientation"],
+                      instruction_zh=self.translations.get(doc["instruction"]),
                       current=current["orientation"] if current else None, stopped=self.stopped,
                       moves=max(0, len(doc["observations"]) - 1), actions=len(doc["steps"]),
                       coverage=current["coverage"] if current else None, display=self.display.copy(),

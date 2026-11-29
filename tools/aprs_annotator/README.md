@@ -13,6 +13,22 @@ python -m tools.aprs_annotator
 
 在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。工具使用环境中已有的 NumPy、OpenCV、Pillow、PyArrow 和 Python 标准库。默认读取 `/home/xiaofeng/datasets/APRS_dataset/data/train.parquet`，根据 `image_path` 读取全景图。可用 `--dataset`、`--output`、`--port` 调整数据集根目录、标注目录和本地端口。同一个输出目录同时只允许一个服务写入。
 
+## 英文原文与中文译文
+
+任务区同时显示英文原文和简体中文译文。网页启动时读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，可用 `--translations` 指定其他缓存。译文只用于界面，轨迹和 SFT 仍使用原始 `Description`。
+
+首次准备缓存时，在已激活 `qwen_vl` 的项目根目录运行以下命令。安装和下载只写入项目的 Git 忽略目录。翻译在本机 CPU 批量生成，支持断点续跑，标注期间可以离线使用。 [Argos Translate](https://github.com/argosopentech/argos-translate) · [官方英中模型索引](https://github.com/argosopentech/argospm-index/blob/main/index.json)
+
+```bash
+mkdir -p .cache/aprs_annotator
+curl -fL https://argos-net.com/v1/translate-en_zh-1_9.argosmodel \
+  -o .cache/aprs_annotator/translate-en_zh-1_9.argosmodel
+python -m pip install --target .deps/aprs-translate --no-deps ctranslate2==4.6.0
+PYTHONPATH=.deps/aprs-translate python -m tools.aprs_annotator.translate_descriptions
+```
+
+缓存的键是完整英文原文，值是中文译文。遇到术语误译，可直接修正对应值后重启服务。再次生成时会保留现有非空译文。
+
 ## 标注流程
 
 1. 读目标描述，在全景图点击下一个视角中心。默认只有已观测像素显示原图。青色准星和轮廓表示当前相机中心和视野，黑色区域也可点选。

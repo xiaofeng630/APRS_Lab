@@ -9,7 +9,15 @@ from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
-from .session import DATASET, OUTPUT, Session, StaleView, output_lock
+from .session import (
+    DATASET,
+    OUTPUT,
+    TRANSLATIONS,
+    Session,
+    StaleView,
+    load_translations,
+    output_lock,
+)
 
 STATIC = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -87,12 +95,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DATASET)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--translations", type=Path, default=TRANSLATIONS, help="本地中文译文 JSON")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     if args.output.resolve().is_relative_to(args.dataset.resolve()):
         parser.error("标注目录必须位于原始数据集之外")
+    translations = load_translations(args.translations)
+    if not translations:
+        print(f"未找到中文译文。可按 README 生成缓存：{args.translations}", flush=True)
     with output_lock(args.output), ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.session = Session(args.dataset, args.output)
+        server.session = Session(args.dataset, args.output, translations)
         server.session_lock = Lock()
         print(f"APRS 标注工具 http://127.0.0.1:{server.server_port}", flush=True)
         try:

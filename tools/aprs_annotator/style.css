@@ -20,7 +20,10 @@ h2 { font-size: .98rem; font-weight: 650; }
 #progress, dt, .hint { color: var(--muted); font-size: .87rem; }
 #message { min-height: 1.65rem; margin: 8px 0 4px; color: var(--accent); font-size: .9rem; }
 #message.error { color: #ff9cb1; }
-#instruction { font-size: 1.15rem; font-weight: 650; overflow-wrap: anywhere; }
+.instructions { display: grid; gap: 5px; }
+.instructions p { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: baseline; gap: 12px; }
+.instruction-label { color: var(--muted); font-size: .84rem; }
+#instruction, #instruction-zh { font-size: 1.1rem; font-weight: 650; overflow-wrap: anywhere; }
 .metrics { display: flex; gap: 10px 28px; flex-wrap: wrap; margin: 10px 0 16px; }
 dd { font-variant-numeric: tabular-nums; line-height: 1.55; }
 .views { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 12px; align-items: start; }

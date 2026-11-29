@@ -16,7 +16,10 @@
     <p id="message" role="status"></p>
     <section id="task" hidden aria-label="当前任务">
       <div class="task">
-        <p id="instruction"></p>
+        <div class="instructions" aria-label="目标描述">
+          <p><span class="instruction-label">英文原文</span><span id="instruction" lang="en"></span></p>
+          <p><span class="instruction-label">中文译文</span><span id="instruction-zh" lang="zh-CN"></span></p>
+        </div>
         <dl class="metrics">
           <div><dt>初始 yaw / pitch</dt><dd id="initial"></dd></div>
           <div><dt>当前 yaw / pitch</dt><dd id="current"></dd></div>

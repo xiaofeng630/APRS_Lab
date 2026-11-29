@@ -51,6 +51,7 @@ async function show(next) {
   }
   byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
   byId("instruction").textContent = next.instruction ?? "—";
+  byId("instruction-zh").textContent = next.instruction_zh || "暂无中文译文";
   byId("initial").textContent = orientation(next.initial);
   byId("current").textContent = orientation(next.current);
   byId("moves").textContent = next.moves;

@@ -10,7 +10,12 @@ import pyarrow.parquet as pq
 from PIL import Image
 
 from tools.aprs_annotator.geometry import ERP_SIZE, RGB_SIZE, move_to, pose
-from tools.aprs_annotator.session import Session, StaleView
+from tools.aprs_annotator.session import (
+    Session,
+    StaleView,
+    load_translations,
+    write_json,
+)
 
 
 class ClickTests(unittest.TestCase):
@@ -55,6 +60,19 @@ class SessionTests(unittest.TestCase):
     def apply(self, operation, **details):
         self.state = self.session.apply({"operation": operation, "revision": self.state["revision"], **details})
         return self.state
+
+    def test_bilingual_display_for_existing_draft(self):
+        self.assertIsNone(self.state["instruction_zh"])
+        original = self.state["instruction"]
+        path = self.output / "descriptions.zh-CN.json"
+        write_json(path, {original: "找到该物体"})
+        self.session = Session(self.dataset, self.output, load_translations(path))
+        self.state = self.session.state()
+        self.assertEqual(self.state["instruction"], original)
+        self.assertEqual(self.state["instruction_zh"], "找到该物体")
+        self.apply("stop")
+        self.assertEqual(self.session.doc["instruction"], original)
+        self.assertNotIn("instruction_zh", self.session.doc)
 
     def test_move_undo_restart_stop_and_advance(self):
         self.assertEqual(self.state["initial"], pose(179.4, -4.7))
