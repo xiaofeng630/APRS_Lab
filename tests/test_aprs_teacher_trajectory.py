@@ -10,7 +10,6 @@ from pathlib import Path
 import random
 import shutil
 
-import cv2
 import numpy as np
 import pyarrow.parquet as pq
 from PIL import Image
@@ -28,8 +27,10 @@ from tests.test_aprs_projection import DATASET, HFOV, VFOV, WIDTH, HEIGHT, SEED,
 MODEL = "qwen4-max"
 OUTPUT = ROOT / "outputs/tests/aprs_teacher_trajectory"
 PROMPT = Path(__file__).with_name("aprs_teacher_step_prompt.txt")
-SAMPLE_COUNT = 3
-MAX_MOVES = 20
+# Zero-based Parquet rows verified against the previous run's metadata.json files.
+PREVIOUS_ROWS = (1756, 2374, 6818)
+SAMPLE_COUNT = len(PREVIOUS_ROWS)
+MAX_MOVES = 6
 REVISIT_DEG = 5
 MEMORY_SIZE = (1024, 512)
 
@@ -40,23 +41,6 @@ def write_json(path, value):
 
 def observation(rgb, yaw, pitch, step):
     return Observation(rgb, yaw, pitch, 1.0, HFOV, VFOV, WIDTH, HEIGHT, "", step)
-
-
-def mark_panorama(panorama):
-    width = min(panorama.width, 1920)
-    height = round(panorama.height * width / panorama.width)
-    rgb = np.array(panorama.resize((width, height), Image.Resampling.LANCZOS))
-    for yaw in range(-180, 180, 30):
-        x = round((yaw + 180) * width / 360)
-        cv2.line(rgb, (x, 0), (x, height - 1), (175, 175, 175), 1)
-        cv2.putText(rgb, f"{yaw:+d}", (x + 3, height // 2 - 5),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-    for pitch in range(-60, 61, 30):
-        y = round((90 - pitch) * height / 180)
-        cv2.line(rgb, (0, y), (width - 1, y), (175, 175, 175), 1)
-        cv2.putText(rgb, f"{pitch:+d}", (width // 2 + 5, y + 15),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-    return rgb
 
 
 def response_text(payload):
@@ -116,6 +100,9 @@ def sample_rows():
                 selected.append((index, row, box, witness))
                 seen.add(path)
                 if len(selected) == SAMPLE_COUNT:
+                    indices = tuple(sample[0] for sample in selected)
+                    if indices != PREVIOUS_ROWS:
+                        raise ValueError(f"Expected prior Parquet rows {PREVIOUS_ROWS}, got {indices}")
                     return selected, exclusions
                 continue
         exclusions.append({"parquet_row_index": index, "image_path": path, "reason": reason})
@@ -163,8 +150,6 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
             shutil.copyfile(source, directory / "panorama.jpg")
         else:
             panorama.save(directory / "panorama.jpg", quality=95)
-        grid_file = directory / "panorama_grid.png"
-        grid_part = save_input_image(grid_file, mark_panorama(panorama))
         pixels = np.asarray(panorama)
         initial_yaw, initial_pitch = row["Pt_Theta"], row["Pt_Phi"]
         yaw, pitch = initial_yaw, initial_pitch
@@ -194,7 +179,7 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                 memory_part = save_input_image(folder / "egosphere.png", memory.render())
                 print(f"{tag} step {step:02d} yaw/pitch={yaw:+.2f}/{pitch:+.2f}° "
                       f"box={state['box_visible_fraction']:.2%} full={fully} "
-                      f"revisit={state['revisit']}", flush=True)
+                      f"coverage={memory.coverage:.2%} revisit={state['revisit']}", flush=True)
                 if fully:
                     state.update(action={"action": "stop"}, action_source="geometry")
                     write_json(folder / "action.json", state["action"])
@@ -202,7 +187,6 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                 elif result["moves"] == MAX_MOVES:
                     result["status"] = "move_limit"
                 else:
-                    (folder / "panorama_grid.png").hardlink_to(grid_file)
                     prompt = template.format(
                         action_rules=f"{FIXED_CAMERA} {MOVE_RULE} {YAW_RULE}",
                         instruction=row["Description"], initial_yaw=initial_yaw, initial_pitch=initial_pitch,
@@ -211,7 +195,7 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                     )
                     (folder / "prompt.txt").write_text(prompt, encoding="utf-8")
                     body = {"model": MODEL, "input": [{"role": "user", "content": [
-                        {"type": "input_text", "text": prompt}, current_part, memory_part, grid_part,
+                        {"type": "input_text", "text": prompt}, current_part, memory_part,
                     ]}], "enable_thinking": True, "reasoning": {"summary": "auto"}}
                     api = {"model": MODEL, "requested": True, "usage": None, "elapsed_seconds": None}
                     state["api"] = api
@@ -274,6 +258,8 @@ def summarize(output, results, exclusions):
             **{key: value for key, value in result.items() if key != "steps"},
             "box_visible_fractions": [frame["box_visible_fraction"] for frame in frames],
             "box_fully_visible_by_step": [frame["box_fully_visible"] for frame in frames],
+            "memory_coverage_by_step": [frame["memory_coverage"] for frame in frames],
+            "final_memory_coverage": frames[-1]["memory_coverage"] if frames else None,
             "stop_yaw_pitch_deg": [frames[-1]["yaw_deg"], frames[-1]["pitch_deg"]]
             if result["status"] == "stopped" else None,
             "revisits": sum(frame["revisit"] for frame in frames),
@@ -281,17 +267,20 @@ def summarize(output, results, exclusions):
             "api_seconds": elapsed, "usage": task_usage,
         })
     successes = sum(r["status"] == "stopped" for r in rows)
+    final_coverages = [r["final_memory_coverage"] for r in rows if r["final_memory_coverage"] is not None]
     summary = {"model": MODEL, "seed": SEED, "max_moves": MAX_MOVES,
                "camera": {"hfov_deg": HFOV, "vfov_deg": VFOV, "width": WIDTH, "height": HEIGHT},
                "successes": successes, "success_rate": successes / len(rows),
                "excluded_candidates": len(exclusions), "exclusion_reasons": Counter(r["reason"] for r in exclusions),
                "moves": sum(r["moves"] for r in rows), "revisits": sum(r["revisits"] for r in rows),
                "immediate_backtracks": sum(r["immediate_backtracks"] for r in rows),
+               "mean_final_memory_coverage": sum(final_coverages) / len(final_coverages) if final_coverages else None,
                "api_seconds": round(api_seconds, 3), "usage": usage, "tasks": rows}
     write_json(output / "summary.json", summary)
     lines = [
         "# APRS 教师闭环搜索实验", "",
-        f"固定种子 {SEED}，模型 {MODEL}。几何停止 {successes}/{len(rows)}，"
+        f"复用上一轮标注行号 {list(PREVIOUS_ROWS)}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
+        f"几何停止 {successes}/{len(rows)}，"
         f"共执行 {summary['moves']} 次移动，重复视角 {summary['revisits']} 次，"
         f"即时往返 {summary['immediate_backtracks']} 次。",
         f"共 {usage['requests']} 次请求，累计 API 耗时 {summary['api_seconds']:.3f} 秒。"
@@ -300,7 +289,7 @@ def summarize(output, results, exclusions):
         "可见比例使用当前视野 Mask，按 ERP 采样。采样可能遗漏窄边，因此比例为 100% 时仍需检查连续包含。"
         "STOP 只衡量几何完整取景。"
         "重复视角按 yaw 和 pitch 分别在 5° 内统计。"
-        "教师同时收到带网格的完整全景图，本报告统计有全景参考时的闭环表现。", "",
+        "教师图像输入仅含当前 RGB 和截至当前观测的 EgoSphere。", "",
         f"从固定顺序筛选时跳过 {len(exclusions)} 条候选。"
         f"原因汇总 {dict(summary['exclusion_reasons'])}。"
         " [筛选明细](sampling.json)", "",
@@ -308,12 +297,14 @@ def summarize(output, results, exclusions):
     for r in rows:
         fractions = " → ".join(f"{value:.1%}" + ("（完整）" if full else "（未完整）" if value >= .9995 else "")
                                for value, full in zip(r["box_visible_fractions"], r["box_fully_visible_by_step"]))
+        coverage = " → ".join(f"{value:.2%}" for value in r["memory_coverage_by_step"])
         lines.extend([
             f"## {r['task']:02d} · {r['instruction']}", "",
             f"- 状态 `{r['status']}`，执行移动 {r['moves']} 次，"
             f"STOP 的 yaw/pitch {r['stop_yaw_pitch_deg']}。",
             f"- 按步可见比例 {fractions or '无'}。重复视角 {r['revisits']} 次，"
             f"即时往返 {r['immediate_backtracks']} 次。",
+            f"- EgoSphere 按步累计覆盖率 {coverage or '无'}。",
             f"- 请求 {r['usage']['requests']} 次，累计耗时 {r['api_seconds']:.3f} 秒，"
             f"接口 token 统计 {dict(r['usage'])}。",
             f"- [轨迹和逐步状态]({r['directory']}/trajectory.json)", "",
