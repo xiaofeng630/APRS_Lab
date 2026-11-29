@@ -28,7 +28,8 @@ DATASET = Path("/home/xiaofeng/datasets/APRS_dataset")
 OUTPUT = Path(__file__).resolve().parents[2] / "datasets/manual_annotations/aprs"
 CACHE = Path(__file__).resolve().parents[2] / ".cache/aprs_annotator"
 TRANSLATIONS = CACHE / "descriptions.zh-CN.json"
-DISPLAY_OPTIONS = ("panorama", "target", "grid_trail", "visibility")
+ASSISTANCE_OPTIONS = ("panorama", "target", "visibility", "target_view")
+DISPLAY_OPTIONS = (*ASSISTANCE_OPTIONS, "grid_trail")
 
 
 @contextmanager
@@ -108,6 +109,7 @@ class Session:
     def advance(self):
         self.doc = None
         self.scene = None
+        self.target_preview = None
         self.problem = None
         self.display = dict.fromkeys(DISPLAY_OPTIONS, False)
         self.revision = uuid4().hex
@@ -124,13 +126,14 @@ class Session:
                     "camera": {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": RGB_SIZE,
                                "egosphere_size": ERP_SIZE, "egosphere_center": "initial_yaw",
                                "pitch_bounds_deg": [-90, 90]},
-                    "assistance_first_enabled_at_step": {"panorama": None, "target": None, "visibility": None},
+                    "assistance_first_enabled_at_step": dict.fromkeys(ASSISTANCE_OPTIONS),
                     "observations": [], "steps": [],
                 }
                 return
             doc = json.loads(path.read_text())
             self.clean_frames(doc)
             if doc["status"] == "draft":
+                doc["assistance_first_enabled_at_step"].setdefault("target_view", None)
                 self.doc = doc
                 return
             self.index += 1
@@ -221,6 +224,12 @@ class Session:
         current = doc["observations"][-1]
         if kind == "panorama":
             return png(self.scene.preview(current["orientation"], doc["steps"], self.display))
+        if kind == "target_view":
+            if not self.display["target_view"]:
+                raise ValueError("请先打开目标参考视角")
+            if self.target_preview is None:
+                self.target_preview = png(self.scene.render_rgb(doc["target_orientation"]))
+            return self.target_preview
         return (self.directory / current[kind]).read_bytes()
 
     def apply(self, request):

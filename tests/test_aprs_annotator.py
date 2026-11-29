@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -74,6 +75,36 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.session.doc["instruction"], original)
         self.assertNotIn("instruction_zh", self.session.doc)
 
+    def test_target_reference_is_logged_without_adding_an_observation(self):
+        # Older drafts have no target_view key in their assistance record.
+        path = self.session.directory / "trajectory.json"
+        self.session.doc["assistance_first_enabled_at_step"].pop("target_view")
+        write_json(path, self.session.doc)
+        self.session = Session(self.dataset, self.output)
+        self.state = self.session.state()
+        self.assertFalse(self.state["display"]["target_view"])
+        with self.assertRaises(ValueError):
+            self.session.image("target_view", self.state["revision"])
+
+        self.apply("move", u=1 / 360, v=50 / 180)
+        observations = list(self.session.doc["observations"])
+        current = self.session.image("rgb", self.state["revision"])
+        self.apply("display", name="target_view", enabled=True)
+        reference = self.session.image("target_view", self.state["revision"])
+        self.assertNotEqual(reference, current)
+        with Image.open(BytesIO(reference)) as image:
+            self.assertEqual(image.size, RGB_SIZE)
+            # The fixture's green channel increases with source latitude rows.
+            self.assertAlmostEqual(image.getpixel((960, 540))[1], 96, delta=1)
+        self.assertEqual(self.session.doc["observations"], observations)
+        self.assertEqual(self.session.image("rgb", self.state["revision"]), current)
+        self.assertEqual(self.session.doc["assistance_first_enabled_at_step"]["target_view"], 1)
+        self.apply("reset")
+        self.assertFalse(self.state["display"]["target_view"])
+        self.apply("display", name="target_view", enabled=True)
+        self.assertEqual(self.session.doc["assistance_first_enabled_at_step"]["target_view"], 1)
+        self.assertEqual(self.session.image("target_view", self.state["revision"]), reference)
+
     def test_move_undo_restart_stop_and_advance(self):
         self.assertEqual(self.state["initial"], pose(179.4, -4.7))
         self.assertTrue(all(not enabled for enabled in self.state["display"].values()))
@@ -110,7 +141,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(list(self.session.directory.glob("frames/*.png"))), 2)
         self.apply("reset")
         self.assertEqual(self.session.doc["assistance_first_enabled_at_step"],
-                         {"panorama": 1, "target": 1, "visibility": 1})
+                         {"panorama": 1, "target": 1, "visibility": 1, "target_view": None})
 
         self.apply("stop")
         self.assertTrue(self.state["stopped"])

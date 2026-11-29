@@ -76,9 +76,14 @@ class Scene:
         self.memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
         self.seen = np.zeros(ERP_SIZE[::-1], dtype=bool)
 
-    def observe(self, orientation, index):
+    def render_rgb(self, orientation):
         yaw, pitch = orientation["yaw_deg"], orientation["pitch_deg"]
         rgb, _, _ = erp_to_perspective(self.panorama, yaw, pitch, *RGB_SIZE, HFOV, VFOV)
+        return rgb
+
+    def observe(self, orientation, index):
+        yaw, pitch = orientation["yaw_deg"], orientation["pitch_deg"]
+        rgb = self.render_rgb(orientation)
         view = Observation(rgb, yaw, pitch, 1.0, HFOV, VFOV, *RGB_SIZE, "", index)
         self.memory.update(view)
         # Project in the original panorama frame as well for pixel-aligned blind search.

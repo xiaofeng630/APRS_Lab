@@ -30,7 +30,7 @@ dd { font-variant-numeric: tabular-nums; line-height: 1.55; }
 .observations { display: grid; gap: 12px; }
 .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .panel-heading { padding: 9px 12px; }
-#mode { color: var(--accent); font-size: .85rem; }
+#mode, .reference-note { color: var(--accent); font-size: .85rem; }
 .frame { background: #000; width: 100%; }
 .frame img { display: block; width: 100%; height: 100%; }
 .panorama, .egosphere { aspect-ratio: 2; }

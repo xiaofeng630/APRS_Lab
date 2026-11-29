@@ -3,8 +3,12 @@
 const byId = (id) => document.getElementById(id);
 const buttons = [...document.querySelectorAll("[data-operation]")];
 const options = [...document.querySelectorAll("#options input")];
-const views = ["panorama", "rgb", "egosphere"];
-const descriptions = ["交互式标注全景图", "当前视角 RGB", "历史 EgoSphere"];
+const views = {
+  panorama: "交互式标注全景图",
+  rgb: "当前视角 RGB",
+  target_view: "目标参考视角",
+  egosphere: "历史 EgoSphere",
+};
 let state;
 let pending = false;
 let viewReady = false;
@@ -62,6 +66,11 @@ async function show(next) {
   byId("hint").textContent = next.stopped ? "已记录 STOP。可保存轨迹或撤销确认。"
     : "点击图中任意位置移动。青色轮廓表示当前视野。";
   byId("views").hidden = Boolean(next.problem);
+  const targetPanel = byId("target-view-panel");
+  if (!next.display.target_view) {
+    targetPanel.hidden = true;
+    byId("target_view").replaceChildren();
+  }
   for (const option of options) option.checked = next.display[option.name];
   updateControls();
   if (next.problem) {
@@ -69,15 +78,18 @@ async function show(next) {
     return;
   }
   if (next.current) {
-    const images = views.map((kind, index) => {
-      const img = new Image();
-      img.alt = descriptions[index];
-      img.draggable = false;
-      img.src = `/view/${kind}?rev=${next.revision}`;
-      return img;
-    });
-    await Promise.all(images.map((img) => img.decode()));
-    images.forEach((img, index) => byId(views[index]).replaceChildren(img));
+    const images = Object.entries(views)
+      .filter(([kind]) => kind !== "target_view" || next.display.target_view)
+      .map(([kind, description]) => {
+        const img = new Image();
+        img.alt = description;
+        img.draggable = false;
+        img.src = `/view/${kind}?rev=${next.revision}`;
+        return [kind, img];
+      });
+    await Promise.all(images.map(([, img]) => img.decode()));
+    images.forEach(([kind, img]) => byId(kind).replaceChildren(img));
+    targetPanel.hidden = !next.display.target_view;
     viewReady = true;
   }
 }

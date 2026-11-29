@@ -40,6 +40,7 @@
             <legend>显示辅助</legend>
             <label><input type="checkbox" name="panorama">完整原始全景图</label>
             <label><input type="checkbox" name="target">目标真值框与中心</label>
+            <label><input type="checkbox" name="target_view">目标参考视角</label>
             <label><input type="checkbox" name="grid_trail">经纬网格与移动轨迹</label>
             <label><input type="checkbox" name="visibility">目标框可见比例</label>
           </fieldset>
@@ -48,6 +49,10 @@
           <section class="panel">
             <div class="panel-heading"><h2>当前视角 RGB</h2></div>
             <div id="rgb" class="frame rgb"></div>
+          </section>
+          <section class="panel" id="target-view-panel" hidden>
+            <div class="panel-heading"><h2>目标参考视角</h2><span class="reference-note">目标真值中心</span></div>
+            <div id="target_view" class="frame rgb"></div>
           </section>
           <section class="panel">
             <div class="panel-heading"><h2>历史 EgoSphere</h2></div>

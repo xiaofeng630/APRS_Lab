@@ -24,7 +24,7 @@ STATIC = {
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
-IMAGES = {"/view/panorama": "panorama", "/view/rgb": "rgb", "/view/egosphere": "egosphere"}
+IMAGES = {f"/view/{kind}": kind for kind in ("panorama", "rgb", "egosphere", "target_view")}
 
 
 class Handler(BaseHTTPRequestHandler):
