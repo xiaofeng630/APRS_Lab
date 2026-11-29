@@ -12,6 +12,14 @@
 
 每个 Epoch 的可恢复 Checkpoint 包含 Adapter、优化器、调度器、随机数和 Trainer 状态。续训使用同一基座、依赖、配置和数据清单，写入新尝试目录。在续训中查看完整 Loss 历史时，以 `metrics/attempt-*/trainer_state.json` 的 `log_history` 为准。训练完成后同目录还会生成 Loss 曲线和训练、验证汇总。每次尝试的耗时和显存写入 `resources.json`。失败现场和日志保留在原位置。如果第一次尝试在产生 Checkpoint 前失败，先将失败目录另行存档，再从头启动。
 
+## EXP002 · 完整 HOS Action-SFT 的 BF16 全参微调
+
+- Qwen3-VL-2B-Instruct 的视觉编码器、视觉连接层和语言模型全部训练。使用 BF16、SDPA、梯度检查点、学习率 `1e-5`、余弦调度和 3% Warmup。默认双卡 ZeRO-3，每卡批次 1、全局批次 8、梯度累积 4。默认 3 Epoch 共 810 次更新，6 Epoch 共 1,620 次。数据、Prompt、模板、双图顺序、像素范围及 2,048 Token 截止长度沿用 EXP001。
+- 双 RTX 3090 24 GB 已通过双卡 NCCL All-Reduce、原生 BF16 和 ZeRO-3 试训。实测环境为 Python 3.13.5、PyTorch 2.8.0+cu128、TorchVision 0.23.0+cu128、TorchAudio 2.8.0+cu128、CUDA Toolkit 12.8、NCCL 2.27.3、DeepSpeed 0.20.1、Transformers 4.57.6、Accelerate 1.11.0 和 LLaMA-Factory 0.9.5。DeepSpeed 0.20.1 缺少兼容算子诊断字段，改为可选读取后预检通过。TorchAudio 换成相同 CUDA 构建后，LLaMA-Factory 导入恢复。
+- 双 3090 的 `adamw_torch` 在首个更新因 foreach 临时分配额外约 3.73 GiB 而 OOM。改用 PyTorch 原生 `adamw_torch_fused` 和 `expandable_segments:True` 后，两次优化器更新和验证集评估成功。每卡 PyTorch 峰值 allocated 约 21.52 GiB、reserved 约 23.19 GiB。Train、Val、Test 分别为 2,160、287、321 条，路径映射后 5,536 个图像引用全部有效。
+- 实测单个完整 DeepSpeed Checkpoint 约 28 GB，推理用 BF16 模型约 4 GB。正式训练默认每 Epoch 评估，训练期间关闭 Checkpoint。Smoke 默认两次更新、一次验证。最终由 Trainer 保存聚合权重，经 CPU 重载和前向验证后发布至 `final_model/`。完整 Checkpoint 和恢复为可选流程。
+- 本地 CPU 验证覆盖配置、保存策略、模拟运行及续训、模型分片重载和前向。双 RTX 5090 32 GB 仍需验证驱动和 CUDA 架构、NCCL、ZeRO-3 两步更新、实际显存和吞吐量、最终模型导出及选用的 Checkpoint 恢复流程。服务器命令见 [EXP002 部署说明](README.md#exp002-完整-hos-全参微调)。
+
 ## 已完成
 
 - 海康 HM-TD5537T-7/W 可见光 RGB 和 PTZ 接入已用于闭环采集。投影将局部图像及有效区转换为 ERP，EgoSphere 累计覆盖和历史动作，训练格式以首帧水平角为中心。来源为 APRS_1 原有相机、投影和 EgoSphere 文档及迁移的逐步实机记录。

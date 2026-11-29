@@ -12,9 +12,10 @@ from time import perf_counter
 import yaml
 from safetensors import safe_open
 
-from configs.paths import ROOT
+from configs.paths import ROOT, image_path
 from .exp001 import (METRIC_FILES, SPLIT_SIZES, VERSIONS, capture_log, dataset_manifest, model_record,
-                     timestamp, update_registry, write_json)
+                     read_jsonl, timestamp, update_registry, write_json)
+from .train_full import dependency_report
 
 EXPERIMENT_ID = "EXP002"
 FULL_VERSIONS = (*[name for name in VERSIONS if name != "bitsandbytes"], "safetensors")
@@ -39,7 +40,7 @@ def model_files(directory):
     if (not weights or any(Path(name).name != name or not name.endswith(".safetensors") for name in weights)
             or not files_present(directory, weights)):
         raise ValueError(f"Missing consolidated safetensors weights: {directory}")
-    # Read only shard headers here. Smoke also reloads the entire model with Transformers.
+    # Read only shard headers. Publication also reloads the entire model with Transformers.
     tensors = {}
     for name in weights:
         with safe_open(directory / name, framework="pt") as shard:
@@ -80,14 +81,11 @@ def checkpoint_step(checkpoint, plan):
     return step
 
 
-def publish_model(source, destination, *, staging=None):
+def publish_model(source, destination):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(f"Model destination already exists: {destination}")
     files = model_files(source)
-    if staging is None:
-        staging = Path(mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
-    else:
-        staging.mkdir()
+    staging = Path(mkdtemp(prefix=f".{destination.name}-", dir=destination.parent))
     for name in sorted(files):
         shutil.copy2(source / name, staging / name)
     # Same-filesystem publication. Another nonempty destination cannot be replaced by rename.
@@ -126,9 +124,80 @@ def verify_reload(directory):
         raise RuntimeError("Reloaded model produced non-finite logits.")
 
 
+def publish_final(source, destination):
+    files = model_files(source)
+    staging = source / "model-export"
+    staging.mkdir()
+    needs_bf16 = False
+    for name in files:
+        if name.endswith(".safetensors"):
+            with safe_open(source / name, framework="pt") as shard:
+                needs_bf16 |= any(shard.get_slice(key).get_dtype() in {"F16", "F32", "F64"}
+                                  for key in shard.keys())
+    for name in files:
+        if not needs_bf16:
+            (staging / name).hardlink_to(source / name)
+        elif name in PROCESSOR_FILES:
+            shutil.copy2(source / name, staging / name)
+    if needs_bf16:
+        # Mixed-precision Trainer paths can save FP32 parameters, e.g. single GPU and DDP.
+        import torch
+        from transformers import AutoModelForImageTextToText
+
+        model, info = AutoModelForImageTextToText.from_pretrained(
+            source, device_map="cpu", dtype=torch.bfloat16, local_files_only=True, output_loading_info=True,
+        )
+        if any(info.values()):
+            raise RuntimeError(f"Saved model did not load cleanly for BF16 export: {info}")
+        model.save_pretrained(staging)
+        del model
+    model_files(staging)
+    verify_reload(staging)
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(f"Model destination already exists: {destination}")
+    staging.rename(destination)
+    for name in files:
+        (source / name).unlink()
+
+
+def check_dataset_images(directory):
+    manifest = dataset_manifest(directory)
+    counts = {}
+    for split, entry in manifest["splits"].items():
+        counts[split] = 0
+        for row in read_jsonl(Path(entry["path"])):
+            for name in row["images"]:
+                path = image_path(name)
+                if not path.is_file():
+                    raise ValueError(f"Missing {split} image: {name} maps to {path}")
+                counts[split] += 1
+    return counts
+
+
 def steps_per_epoch(plan):
     target = plan["global_batch_size"]
     return (SPLIT_SIZES["train"] + target - 1) // target
+
+
+def validate_saving(config, plan, *, smoke, resume):
+    strategy = config["save_strategy"]
+    supported = ("no", "steps") if smoke else ("no", "epoch")
+    if strategy not in supported:
+        raise ValueError(f"Unsupported save_strategy={strategy!r}; expected one of {supported}.")
+    if config["save_only_model"] != (strategy == "no"):
+        raise ValueError("Use save_only_model=true with save_strategy=no, or false for resumable checkpoints.")
+    if smoke and strategy == "steps" and config.get("save_steps") != 1:
+        raise ValueError("Resumable smoke runs require save_steps=1.")
+    if resume and strategy == "no":
+        raise ValueError("--resume requires --save-checkpoints and a complete checkpoint.")
+    if config.get("load_best_model_at_end") or config.get("save_total_limit") is not None:
+        raise ValueError("EXP002 requires load_best_model_at_end=false and save_total_limit=null.")
+    if not config.get("save_safetensors", True):
+        raise ValueError("EXP002 requires save_safetensors=true.")
+    if plan["strategy"] == "zero3" and not config["deepspeed"]["zero_optimization"].get(
+        "stage3_gather_16bit_weights_on_model_save"
+    ):
+        raise ValueError("ZeRO-3 requires stage3_gather_16bit_weights_on_model_save=true for final export.")
 
 
 def require_checkpoints(root, plan, expected_steps):
@@ -147,6 +216,9 @@ def require_checkpoints(root, plan, expected_steps):
 def manage_run(root, config, plan, *, smoke, resume, launch):
     # The launcher alone owns this metadata. torchrun ranks receive a read-only config snapshot.
     meta_path = root / "metadata.json"
+    validate_saving(config, plan, smoke=smoke, resume=resume)
+    epochs = 1 if smoke else int(config["num_train_epochs"])
+    steps = 2 if smoke else steps_per_epoch(plan) * epochs
     if resume:
         resume = resume.resolve(strict=True)
         if (resume.parent.parent != root / "checkpoints" or not resume.parent.name.startswith("attempt-")):
@@ -158,6 +230,8 @@ def manage_run(root, config, plan, *, smoke, resume, launch):
         if metadata["plan"] != plan or {**saved, "output_dir": config["output_dir"]} != config:
             raise ValueError("Resume requires the original strategy, GPU count, batches and training configuration.")
         start_step = checkpoint_step(resume, plan)
+        if start_step >= steps:
+            raise ValueError(f"Checkpoint step {start_step} already reaches the planned {steps} updates.")
         if smoke and start_step != 1:
             raise ValueError("To verify a smoke optimizer update, resume from checkpoint-1.")
     else:
@@ -190,24 +264,27 @@ def manage_run(root, config, plan, *, smoke, resume, launch):
             write_json(meta_path, metadata)
             if not smoke:
                 update_registry(root, "running", experiment_id=EXPERIMENT_ID)
+            print(f"EXP002 {'smoke' if smoke else 'train'}: epochs={epochs}, optimizer_steps={steps}, "
+                  f"start_step={start_step}, save_strategy={config['save_strategy']}, "
+                  f"save_only_model={config['save_only_model']}, optim={config['optim']}", flush=True)
             record["git_commit"] = subprocess.check_output(
                 ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-            packages = (*FULL_VERSIONS, "deepspeed") if plan["strategy"].startswith("zero") else FULL_VERSIONS
-            revisions = {"versions": {name: version(name) for name in packages},
+            runtime = dependency_report()
+            versions = {**runtime["versions"], **{name: version(name) for name in FULL_VERSIONS}}
+            revisions = {"versions": versions,
                          "base_model": model_record(config)}
+            record["runtime"] = runtime
             manifest = dataset_manifest(Path(config["dataset_dir"]))
             if resume:
                 if (json.loads((root / "dataset_manifest.json").read_text()) != manifest
-                        or any(metadata.get(key) != value for key, value in revisions.items())):
+                        or metadata["base_model"] != revisions["base_model"]
+                        or any(versions.get(name) != value for name, value in metadata["versions"].items())):
                     raise ValueError("Resume requires the original data, base model and dependency versions.")
             else:
                 metadata.update(revisions, git_commit=record["git_commit"])
                 write_json(root / "dataset_manifest.json", manifest)
             write_json(meta_path, metadata)
-            expected = (1, 2) if smoke else tuple(
-                steps_per_epoch(plan) * epoch for epoch in range(1, int(config["num_train_epochs"]) + 1)
-            )
-            launch(plan["gpus"], "train", snapshot, report, plan["strategy"], start_step, expected[-1],
+            launch(plan["gpus"], "train", snapshot, report, plan["strategy"], start_step, steps,
                    rank_logs=root / "logs" / f"{attempt}-ranks")
             resources = json.loads(report.read_text())
             record["gpus"] = resources["gpus"]
@@ -216,15 +293,16 @@ def manage_run(root, config, plan, *, smoke, resume, launch):
             record["train_samples_per_second"] = resources["train_samples_per_second"]
             record["cuda_build"] = resources["cuda_build"]
             record["nccl_version"] = resources["nccl_version"]
-            require_checkpoints(root, plan, expected)
+            if config["save_strategy"] != "no":
+                interval = 1 if smoke else steps_per_epoch(plan)
+                require_checkpoints(root, plan, range(interval, steps + 1, interval))
             if not files_present(output, ["train_results.json", "eval_results.json", "trainer_state.json"]):
                 raise RuntimeError(f"Missing training or validation metrics: {output}")
             destination = root / "final_model"
             if smoke:
                 destination.mkdir(exist_ok=True)
                 destination /= attempt
-            verify_reload(output)
-            publish_model(output, destination, staging=output / "model-export")
+            publish_final(output, destination)
             record["final_model"] = str(destination)
             record["transformers_reload_verified"] = True
             record["status"] = "completed"

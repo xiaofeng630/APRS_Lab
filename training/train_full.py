@@ -10,28 +10,69 @@ import sys
 from fcntl import LOCK_EX, LOCK_NB, flock
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from time import perf_counter
 
 from configs.paths import ROOT
 from .runtime import load_config, setup_local_runtime
 
 CONFIG_NAME = "exp002_qwen3vl2b_hos_full"
 STRATEGIES = ("single", "ddp", "zero2", "zero3")
+ALLOCATOR_VARS = ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+RUNTIME_PACKAGES = ("torch", "torchvision", "torchaudio", "transformers", "accelerate", "llamafactory",
+                    "deepspeed", "hjson", "ninja", "py-cpuinfo", "psutil", "einops", "msgpack",
+                    "nvidia-nccl-cu12", "nvidia-nccl-cu13")
 
 
 def dependency_report():
     import torch
 
     versions = {}
-    for name in ("torch", "transformers", "accelerate", "llamafactory", "deepspeed", "hjson", "ninja",
-                 "py-cpuinfo", "psutil", "einops", "msgpack", "nvidia-nccl-cu13"):
+    for name in RUNTIME_PACKAGES:
         try:
             versions[name] = version(name)
         except PackageNotFoundError:
             versions[name] = None
-    return {"versions": versions, "torch_cuda_build": torch.version.cuda,
+    return {"python": sys.version.split()[0], "versions": versions, "torch_cuda_build": torch.version.cuda,
             "nccl_compiled": torch.distributed.is_nccl_available(),
+            "allocator_env": {name: os.environ[name] for name in ALLOCATOR_VARS if name in os.environ},
             "build_tools": {name: shutil.which(name) for name in ("nvcc", "c++", "ninja")}}
+
+
+def configure_allocator():
+    if not any(name in os.environ for name in ALLOCATOR_VARS):
+        os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+
+
+def check_sft_environment():
+    from importlib.metadata import requires
+
+    import torch
+    import torchaudio
+    import torchvision
+    from packaging.requirements import Requirement
+    from packaging.version import Version
+
+    cuda = torch.version.cuda
+    if cuda is None:
+        raise RuntimeError("EXP002 requires a CUDA build of PyTorch.")
+    major, minor = map(int, cuda.split(".")[:2])
+    expected_tag = f"cu{major}{minor}"
+    vision_cuda = torchvision.extension._check_cuda_version()
+    if vision_cuda != major * 1000 + minor * 10:
+        raise RuntimeError(f"TorchVision CUDA build {vision_cuda} does not match PyTorch CUDA {cuda}.")
+    for package in (torchvision, torchaudio):
+        local = Version(package.__version__).local or ""
+        if local.startswith(("cu", "cpu", "rocm")) and local != expected_tag:
+            raise RuntimeError(f"{package.__name__} {package.__version__} must match PyTorch CUDA {cuda}.")
+        for value in requires(package.__name__) or ():
+            requirement = Requirement(value)
+            if (requirement.name == "torch" and (requirement.marker is None or requirement.marker.evaluate())
+                    and not requirement.specifier.contains(torch.__version__, prereleases=True)):
+                raise RuntimeError(f"{package.__name__} requires {requirement}, found torch {torch.__version__}.")
+
+    from llamafactory.train.sft import workflow
+
+    if not callable(workflow.run_sft):
+        raise RuntimeError("LLaMA-Factory SFT workflow is unavailable.")
 
 
 def resolve_training(config, strategy, gpus, micro_batch=None, global_batch=None):
@@ -54,6 +95,32 @@ def resolve_training(config, strategy, gpus, micro_batch=None, global_batch=None
     plan = {"strategy": strategy, "gpus": gpus, "per_device_train_batch_size": micro,
             "global_batch_size": target, "gradient_accumulation_steps": accumulation}
     return config, plan
+
+
+def resolve_options(config, args, plan):
+    config = config.copy()
+    epochs = args.epochs if args.epochs is not None else config["num_train_epochs"]
+    if type(epochs) not in (float, int) or not float(epochs).is_integer() or epochs < 1:
+        raise ValueError("Epoch count must be a positive integer.")
+    config["num_train_epochs"] = float(epochs)
+    if args.save_checkpoints:
+        config.update(save_strategy="epoch", save_only_model=False)
+    if not config.get("do_eval") or (args.mode != "smoke" and config["eval_strategy"] != "epoch"):
+        raise ValueError("EXP002 requires do_eval=true and formal training must evaluate every epoch.")
+    if args.mode != "smoke" and config.get("max_steps", -1) > 0:
+        raise ValueError("Formal training uses num_train_epochs; remove max_steps from the EXP002 YAML.")
+    if args.mode == "smoke":
+        if 2 * plan["global_batch_size"] > 2160:
+            raise ValueError("Two smoke steps exceed the training split size for this global batch.")
+        config.update(max_samples=2 * plan["global_batch_size"], max_steps=2, logging_steps=1,
+                      logging_nan_inf_filter=False, preprocessing_num_workers=1,
+                      plot_loss=False, warmup_ratio=0.0)
+        if config["save_strategy"] == "epoch":
+            config.update(save_strategy="steps", save_steps=1, eval_strategy="steps", eval_steps=2)
+        else:
+            # The SFT workflow still evaluates once after train() when do_eval is true.
+            config["eval_strategy"] = "no"
+    return config
 
 
 def launch(gpus, mode, *arguments, rank_logs=None):
@@ -104,18 +171,32 @@ def run_experiment(root, config, plan, *, smoke, resume):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("plan", "preflight", "train", "smoke", "export"), nargs="?", default="train")
+    parser.add_argument("mode", choices=("plan", "check-env", "preflight", "train", "smoke", "export"),
+                        nargs="?", default="train")
     parser.add_argument("--strategy", choices=STRATEGIES)
     parser.add_argument("--gpus", type=int)
     parser.add_argument("--batch-size", type=int, help="Override the per-GPU training batch size.")
     parser.add_argument("--global-batch-size", type=int)
+    parser.add_argument("--config", type=Path, help="Alternate EXP002 source YAML.")
+    parser.add_argument("--model-path", type=Path, help="Local model directory. Overrides APRS_MODEL_PATH and YAML.")
+    parser.add_argument("--epochs", type=int, help="Number of full epochs for formal training.")
+    parser.add_argument("--run-dir", type=Path, help="Formal experiment directory. Smoke appends -smoke.")
+    parser.add_argument("--save-checkpoints", action="store_true", help="Enable resumable training checkpoints.")
     parser.add_argument("--resume", type=Path)
     parser.add_argument("--checkpoint", type=Path, help="Source checkpoint for CPU export.")
     parser.add_argument("--output-dir", type=Path, help="New destination for CPU export.")
     args = parser.parse_args()
     setup_local_runtime()
-    base = load_config(CONFIG_NAME)
-    root = Path(base["output_dir"]).resolve()
+    configure_allocator()
+    if args.config:
+        import yaml
+
+        base = yaml.safe_load(args.config.read_text())
+        for field in ("dataset_dir", "output_dir"):
+            base[field] = str(ROOT / base[field])
+    else:
+        base = load_config(CONFIG_NAME)
+    root = (args.run_dir or Path(base["output_dir"])).expanduser().resolve()
     smoke_root = root.with_name(root.name + "-smoke")
     if args.mode == "export":
         if not args.checkpoint or not args.output_dir or args.resume:
@@ -128,31 +209,47 @@ def main():
         parser.error("use --resume with train/smoke and --checkpoint/--output-dir with export")
     if "LOCAL_RANK" in os.environ:
         parser.error("run this entrypoint once; it launches torchrun itself")
+    if args.epochs is not None and args.mode not in ("plan", "preflight", "train"):
+        parser.error("--epochs applies to formal training (train, plan or preflight)")
+    model_path = args.model_path or os.getenv("APRS_MODEL_PATH") or base["model_name_or_path"]
+    base["model_name_or_path"] = str(Path(model_path).expanduser().resolve())
     strategy = args.strategy or ("single" if args.gpus == 1 else "zero3")
     gpus = args.gpus if args.gpus is not None else (1 if strategy == "single" else 2)
     try:
         config, plan = resolve_training(base, strategy, gpus, args.batch_size, args.global_batch_size)
+        config = resolve_options(config, args, plan)
+        from .exp002 import steps_per_epoch, validate_saving
+
+        validate_saving(config, plan, smoke=args.mode == "smoke", resume=args.resume)
     except ValueError as error:
         parser.error(str(error))
     if args.mode == "plan":
-        print(json.dumps({"plan": plan, "config": config, **dependency_report()}, indent=2))
+        print(json.dumps({"plan": {**plan, "optimizer_steps": steps_per_epoch(plan) * int(config["num_train_epochs"])},
+                          "config": {**config, "output_dir": str(root)}, **dependency_report()}, indent=2))
         return
+    dependencies = dependency_report()
     if strategy.startswith("zero"):
-        missing = [name for name in ("deepspeed", "hjson") if dependency_report()["versions"][name] is None]
+        missing = [name for name in ("deepspeed", "hjson", "ninja") if dependencies["versions"][name] is None]
         if missing:
             parser.error("DeepSpeed dependencies missing: " + ", ".join(missing) + ". See the EXP002 README.")
-    if args.mode == "preflight":
-        launch(gpus, "preflight", strategy)
+    if args.mode in ("check-env", "preflight"):
+        try:
+            check_sft_environment()
+            print(json.dumps(dependencies, indent=2), flush=True)
+            if args.mode == "preflight":
+                from .exp002 import check_dataset_images
+
+                if not Path(config["model_name_or_path"]).is_dir():
+                    raise ValueError(f"Local model directory does not exist: {config['model_name_or_path']}")
+                print(json.dumps({"image_references": check_dataset_images(Path(config["dataset_dir"]))}),
+                      flush=True)
+                launch(gpus, "preflight", strategy)
+        except (ImportError, OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+            parser.exit(1, f"EXP002: {error}\n")
         return
     smoke = args.mode == "smoke"
     if smoke:
-        if 2 * plan["global_batch_size"] > 2160:
-            parser.error("two smoke steps exceed the training split size for this global batch")
         root = smoke_root / f"{strategy}-{gpus}gpu"
-        config.update(max_samples=2 * plan["global_batch_size"], max_steps=2, logging_steps=1,
-                      logging_nan_inf_filter=False, save_strategy="steps", save_steps=1,
-                      eval_strategy="steps", eval_steps=2, preprocessing_num_workers=1,
-                      plot_loss=False, warmup_ratio=0.0)
     try:
         run_experiment(root, config, plan, smoke=smoke, resume=args.resume)
     except (ValueError, OSError, RuntimeError, subprocess.CalledProcessError) as error:

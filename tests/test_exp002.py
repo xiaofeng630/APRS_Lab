@@ -7,6 +7,7 @@ import unittest
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from training.runtime import EXP001_CONFIG, load_config, setup_local_runtime
@@ -15,14 +16,16 @@ setup_local_runtime()
 
 import torch
 import torch.distributed as dist
+from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
 from configs.paths import ROOT
 from training.exp002 import (MODEL_CONFIG, checkpoint_step, export_checkpoint, manage_run, model_files,
-                            steps_per_epoch, verify_reload)
-from training.full_worker import collective_probe, inspect_full_model, param_size
-from training.train_full import CONFIG_NAME, resolve_training
+                            publish_final, steps_per_epoch, validate_saving, verify_reload)
+from training.full_worker import (check_gpu_architecture, collective_probe, deepspeed_diagnostics,
+                                  inspect_full_model, param_size)
+from training.train_full import CONFIG_NAME, configure_allocator, resolve_options, resolve_training
 
 
 def gloo_worker(rank, file):
@@ -38,7 +41,7 @@ def gloo_worker(rank, file):
 def fake_model(path):
     for name in MODEL_CONFIG:
         (path / name).write_text("{}")
-    save_file({"weight": torch.ones(2)}, path / "model.safetensors")
+    save_file({"weight": torch.ones(2, dtype=torch.bfloat16)}, path / "model.safetensors")
 
 
 def fake_checkpoint(output, plan, step):
@@ -92,6 +95,9 @@ class Exp002Tests(unittest.TestCase):
                             self.assertTrue(zero["stage3_gather_16bit_weights_on_model_save"])
                     _, _, args, finetuning, _ = _parse_train_args({**config, "use_cpu": True, "ddp_backend": None})
                     self.assertEqual(args.learning_rate, 1e-5)
+                    self.assertEqual(args.optim.value, "adamw_torch_fused")
+                    self.assertEqual(args.save_strategy.value, "no")
+                    self.assertTrue(args.save_only_model)
                     self.assertTrue(args.bf16)
                     self.assertEqual(finetuning.finetuning_type, "full")
                     self.assertFalse(finetuning.freeze_vision_tower)
@@ -102,6 +108,43 @@ class Exp002Tests(unittest.TestCase):
             resolve_training(base, "ddp", 3)
         with self.assertRaisesRegex(ValueError, "positive"):
             resolve_training(base, "zero3", 0)
+
+    def test_epochs_saving_and_smoke(self):
+        config, plan = resolve_training(load_config(CONFIG_NAME), "zero3", 2)
+        options = SimpleNamespace(epochs=6, save_checkpoints=False, mode="train")
+        formal = resolve_options(config, options, plan)
+        self.assertEqual(formal["num_train_epochs"] * steps_per_epoch(plan), 1620)
+        self.assertEqual(formal["eval_strategy"], "epoch")
+        with self.assertRaisesRegex(ValueError, "requires --save-checkpoints"):
+            validate_saving(formal, plan, smoke=False, resume=Path("checkpoint-270"))
+        with self.assertRaisesRegex(ValueError, "save_only_model"):
+            validate_saving({**formal, "save_only_model": False}, plan, smoke=False, resume=None)
+        options.epochs, options.mode = None, "smoke"
+        smoke = resolve_options(config, options, plan)
+        self.assertEqual((smoke["max_steps"], smoke["max_samples"]), (2, 16))
+        self.assertEqual((smoke["save_strategy"], smoke["eval_strategy"]), ("no", "no"))
+        self.assertTrue(smoke["do_eval"])
+        options.save_checkpoints = True
+        smoke = resolve_options(config, options, plan)
+        self.assertEqual((smoke["save_strategy"], smoke["save_steps"]), ("steps", 1))
+        self.assertFalse(smoke["save_only_model"])
+
+    def test_allocator_and_preflight_compatibility(self):
+        for env in ({}, {"PYTORCH_ALLOC_CONF": "backend:cudaMallocAsync"},
+                    {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:False"}):
+            with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
+                configure_allocator()
+                self.assertEqual(dict(os.environ), env or {"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"})
+        ds = SimpleNamespace(__version__="0.20.1")
+        with patch("training.full_worker.import_module", return_value=SimpleNamespace(installed_ops={"cpu_adam": False})):
+            self.assertEqual(deepspeed_diagnostics(ds), {"deepspeed": "0.20.1", "installed_ops": {"cpu_adam": False},
+                                                        "compatible_ops": None})
+        with patch("training.full_worker.import_module", side_effect=ImportError):
+            self.assertIsNone(deepspeed_diagnostics(ds)["installed_ops"])
+        check_gpu_architecture("NVIDIA GeForce RTX 3090", (8, 6), "12.6", ["sm_86"])
+        check_gpu_architecture("NVIDIA GeForce RTX 5090", (12, 0), "13.0", ["sm_120"])
+        with self.assertRaisesRegex(RuntimeError, "sm_120"):
+            check_gpu_architecture("NVIDIA GeForce RTX 5090", (12, 0), "12.8", ["sm_86"])
 
     def test_qwen_parameter_inventory_on_meta_device(self):
         base = load_config(CONFIG_NAME)["model_name_or_path"]
@@ -169,13 +212,52 @@ class Exp002Tests(unittest.TestCase):
         model = AutoModelForImageTextToText.from_config(config)
         processor = AutoProcessor.from_pretrained(base, local_files_only=True)
         with TemporaryDirectory() as folder:
-            model.save_pretrained(folder, max_shard_size="10MB")
-            processor.save_pretrained(folder)
-            self.assertIn("model.safetensors.index.json", model_files(Path(folder)))
-            verify_reload(Path(folder))
+            source = Path(folder) / "saved"
+            final = Path(folder) / "final_model"
+            model.save_pretrained(source, max_shard_size="10MB")
+            processor.save_pretrained(source)
+            self.assertIn("model.safetensors.index.json", model_files(source))
+            publish_final(source, final)
+            self.assertFalse(list(source.glob("*.safetensors")))
+            for file in final.glob("*.safetensors"):
+                with safe_open(file, framework="pt") as shard:
+                    self.assertTrue(all(shard.get_slice(key).get_dtype() == "BF16" for key in shard.keys()))
+            verify_reload(final)
+
+    def test_default_runs_publish_without_checkpoints(self):
+        for smoke in (False, True):
+            with self.subTest(smoke=smoke), TemporaryDirectory(dir=ROOT) as folder, patch(
+                "training.exp002.model_record", return_value={"path": "test"}
+            ), patch("training.exp002.verify_reload") as reload:
+                root = Path(folder) / "EXP002"
+                config, plan = resolve_training(load_config(CONFIG_NAME), "zero3", 2)
+                config = resolve_options(
+                    config, SimpleNamespace(epochs=None, save_checkpoints=False, mode="smoke" if smoke else "train"), plan
+                )
+
+                def fake_launch(gpus, mode, snapshot, report, strategy, start, end, *, rank_logs):
+                    self.assertEqual((start, end), (0, 2 if smoke else 810))
+                    output = root / "checkpoints" / "attempt-0001"
+                    fake_model(output)
+                    for name in ("trainer_state.json", "train_results.json", "eval_results.json"):
+                        (output / name).write_text("{}")
+                    report.write_text(json.dumps({"gpus": [], "trainable_parameters": 10,
+                                                  "optimizer_steps": end, "train_samples_per_second": 3.0,
+                                                  "cuda_build": None, "nccl_version": None}))
+
+                manage_run(root, config, plan, smoke=smoke, resume=None, launch=fake_launch)
+                output = root / "checkpoints" / "attempt-0001"
+                reload.assert_called_once_with(output / "model-export")
+                destination = root / "final_model"
+                if smoke:
+                    destination /= "attempt-0001"
+                self.assertTrue((destination / "model.safetensors").is_file())
+                self.assertFalse(list(output.glob("checkpoint-*")))
+                self.assertFalse(list(output.glob("*.safetensors")))
 
     def test_launch_failure_resume_and_publish(self):
         config, plan = resolve_training(load_config(CONFIG_NAME), "ddp", 2)
+        config.update(save_strategy="epoch", save_only_model=False)
         with TemporaryDirectory(dir=ROOT) as directory, patch(
             "training.exp002.model_record", return_value={"path": "test"}
         ), patch("training.exp002.verify_reload") as reload:
@@ -223,7 +305,7 @@ class Exp002Tests(unittest.TestCase):
             self.assertEqual(len(snapshots), 2)
             self.assertTrue((first / "checkpoint-540").is_dir())
             self.assertTrue((root / "final_model/model.safetensors").is_file())
-            reload.assert_called_once_with(root / "checkpoints" / "attempt-0002")
+            reload.assert_called_once_with(root / "checkpoints" / "attempt-0002" / "model-export")
             with self.assertRaises(ValueError):
                 run(first / "checkpoint-270")
 

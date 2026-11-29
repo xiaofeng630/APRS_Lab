@@ -108,59 +108,96 @@ tail -n 100 -F "$exp_dir/logs/attempt-0002.log"
 
 ### EXP002 完整 HOS 全参微调
 
-在同一台服务器用 1、2、4 或 8 张 GPU 从原始 Qwen3-VL-2B-Instruct 训练。视觉编码器、视觉连接层和语言模型全部参与训练。使用 BF16、无量化、AdamW、学习率 `1e-5`、3 Epoch、Gradient Checkpointing，两个 Seed 均为 42。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。Train/Val/Test 分别为 2,160、287、321 条，Test 留给后续评估。
+EXP002 对 Qwen3-VL-2B-Instruct 的视觉编码器、连接层和语言模型做 BF16 全参微调，关闭量化和 Offload。默认双卡 ZeRO-3、单卡 Batch Size 1、Global Batch Size 8、梯度累积 4、学习率 `1e-5`、Cosine Scheduler、Warmup Ratio `0.03`、Gradient Checkpointing 和 SDPA。每轮 270 次优化器更新，默认 3 轮共 810 次，`--epochs 6` 对应 1,620 次。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。
 
-入口只需启动一次，由它调用 torchrun。以下四条正式训练命令选择其中一条。默认策略为双卡 ZeRO-3，关闭 CPU Offload。单卡微批次默认 1，全局批次默认 8，梯度累积按 `全局批次 ÷ (GPU 数 × 单卡批次)` 计算并检查整除。用 `--gpus`、`--batch-size` 和 `--global-batch-size` 可调整。改变卡数时同步调整 `CUDA_VISIBLE_DEVICES`。
+默认优化器为 PyTorch 原生 `adamw_torch_fused`。启动器设置 `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`，可通过预设 `PYTORCH_CUDA_ALLOC_CONF` 或新版别名 `PYTORCH_ALLOC_CONF` 覆盖。启动日志列出有效轮数、总更新次数、续训起始步、保存策略和优化器。
+
+#### 双 RTX 5090 服务器环境
+
+在服务器的持久化盘运行。优先选用供应商已验证的 RTX 5090 驱动和 PyTorch 环境，并激活其中的 Python。RTX 5090 的计算能力为 12.0，需要支持该卡的宿主机驱动，以及支持 `sm_120` 的 PyTorch CUDA 12.8 或更新构建。 [NVIDIA RTX 5090 规格](https://www.nvidia.com/en-us/geforce/graphics-cards/50-series/rtx-5090.html) · [PyTorch Blackwell 支持](https://pytorch.org/blog/pytorch-2-7/)
 
 ```bash
-cd /home/xiaofeng/workspace/APRS_Lab
-conda activate qwen_vl
-
-CUDA_VISIBLE_DEVICES=0 python -m training.train_full train --strategy single --gpus 1
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy ddp --gpus 2
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero2 --gpus 2
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero3 --gpus 2
+nvidia-smi
+cd /root/sj-tmp
+git clone git@github.com:xiaofeng630/APRS_Lab.git
+cd APRS_Lab
 ```
 
-#### 服务器预检和 Smoke Test
+已有匹配的 PyTorch、TorchVision 和 TorchAudio 环境时跳过此段。需要新建环境时，下面是 CUDA 12.8 的一组配对。其他 CUDA 构建按官方配对表选择来自同一 CUDA wheel 索引的三个包。 [PyTorch 版本配对及安装命令](https://pytorch.org/get-started/previous-versions/)
 
 ```bash
-# 仅检查配置、版本和编译工具，可在无 GPU 的环境运行
-python -m training.train_full plan --strategy zero3 --gpus 2
-CUDA_VISIBLE_DEVICES= python -m unittest discover -s tests
-
-# 以下三条在双卡服务器运行
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full preflight --strategy zero3 --gpus 2
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full smoke --strategy zero3 --gpus 2
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full smoke --strategy zero3 --gpus 2 \
-  --resume outputs/training/EXP002_qwen3vl2b_hos_full-smoke/zero3-2gpu/checkpoints/attempt-0001/checkpoint-1
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
+  torch==2.8.0+cu128 torchvision==0.23.0+cu128 torchaudio==2.8.0+cu128
 ```
 
-`preflight` 检查每张卡的 CUDA、原生 BF16、空闲及总显存、NCCL all-reduce 和 DeepSpeed 导入及算子兼容信息。默认 Smoke 使用原始 Train、Val 各 16 条，执行两次优化器更新并保存两次 Checkpoint。它检查全局批次、前向 Loss、反向梯度范数和三类组件的 FP32 参数更新，记录逐卡 PyTorch 峰值显存及训练吞吐量，并在 CPU 重载导出的完整模型和 Processor 后执行一次前向。续训命令从第 1 步恢复并完成第 2 步。切换服务器验证策略时，给预检、试训和续训传相同的策略及卡数，并使用对应的试训子目录。试训报告位于 `outputs/training/EXP002_qwen3vl2b_hos_full-smoke/<策略>-<卡数>gpu/metrics/`。
-
-本机离线环境中缺少 **`deepspeed` 和 `hjson`**。已发现 PyTorch 2.13.0（CUDA 13.0 构建）、NCCL 包 `nvidia-nccl-cu13` 2.29.7、Ninja 1.13.2、`einops`、`msgpack`、`py-cpuinfo` 和 `psutil`。本机未发现 `nvcc`。在服务器的环境中准备适配其 PyTorch、驱动和 CUDA 的 DeepSpeed 包及 `hjson`，然后用 `ds_report` 和预检确认。当前配置使用 PyTorch AdamW 且关闭 Offload，无需主动构建 DeepSpeed FusedAdam 或 CPUAdam。若服务器选用 FusedAdam 等 CUDA 扩展，可能需要现场 JIT 编译并准备匹配的 CUDA Toolkit、`nvcc`、C++ 编译器和 Ninja，或者预先携带按该环境构建的 wheel。 [DeepSpeed 依赖](https://github.com/deepspeedai/DeepSpeed/blob/master/requirements/requirements.txt) · [DeepSpeed 安装与算子构建](https://www.deepspeed.ai/tutorials/advanced-install/)
-
-本地验证仅使用 CPU。服务器上要实际核对 NCCL 通信、各策略能否完成优化器更新、实际显存及吞吐量、DeepSpeed 分片的保存及恢复，以及汇聚后的模型重载。使用哪种策略运行正式训练，就先用该策略完成对应的 Smoke 和续训。
-
-#### 正式 Checkpoint、续训和导出
+按已安装版本生成 pip 约束。遇到依赖冲突时 pip 会报错，已有 PyTorch 组件不会被自动替换。DeepSpeed 示例使用双 3090 验证过的版本，也可采用服务器已验证的版本。安装默认关闭 DeepSpeed 自定义算子的预编译。 [DeepSpeed 安装文档](https://www.deepspeed.ai/tutorials/advanced-install/)
 
 ```bash
-exp_dir=outputs/training/EXP002_qwen3vl2b_hos_full
-find "$exp_dir/checkpoints" -mindepth 2 -maxdepth 2 -type d -name 'checkpoint-*' | sort -V
+exp002_constraints=$(mktemp)
+python - <<'PY' > "$exp002_constraints"
+from importlib.metadata import version
 
-# 双卡 ZeRO-3 示例，替换为最新的完整 Checkpoint
-CUDA_VISIBLE_DEVICES=0,1 python -m training.train_full train --strategy zero3 --gpus 2 \
+for package in ("torch", "torchvision", "torchaudio"):
+    print(f"{package}==={version(package)}")
+PY
+DS_BUILD_OPS=0 python -m pip install -c "$exp002_constraints" -r requirements-overlay.txt \
+  deepspeed==0.20.1 hjson ninja py-cpuinfo psutil einops msgpack modelscope
+python -m pip check
+rm "$exp002_constraints"
+CUDA_VISIBLE_DEVICES= python -m training.train_full check-env --strategy zero3
+```
+
+`check-env` 会导入三个 PyTorch 组件，检查 CUDA 构建和版本声明，并导入完整的 LLaMA-Factory SFT workflow。若 TorchAudio 报 `libcudart.so.13` 缺失，先核对 PyTorch 的 CUDA 构建。对 PyTorch `2.8.0+cu128`，可从同索引安装 `torchaudio==2.8.0+cu128` 后重跑检查。
+
+#### 下载、预检、Smoke Test 和正式训练
+
+```bash
+export APRS_MODEL_PATH=/root/sj-tmp/models/Qwen3-VL-2B-Instruct
+dataset_download=/root/sj-tmp/APRS_Lab_Datasets
+modelscope download --model Qwen/Qwen3-VL-2B-Instruct --local_dir "$APRS_MODEL_PATH"
+modelscope download --dataset xiaofeng630/APRS_Lab_Datasets --local_dir "$dataset_download"
+
+# 新检出目录接入下载的 datasets/ 或解压 datasets.zip。已配置 datasets/ 时跳过此段。
+if [ -f "$dataset_download/datasets/action_sft/dataset_info.json" ]; then
+  ln -s "$dataset_download/datasets" datasets
+elif [ -f "$dataset_download/action_sft/dataset_info.json" ]; then
+  ln -s "$dataset_download" datasets
+else
+  unzip -n "$dataset_download/datasets.zip"
+fi
+export APRS_HOS_ROOT="$PWD/datasets/raw/hos-sft"
+export CUDA_VISIBLE_DEVICES=0,1
+
+python -m training.train_full plan --strategy zero3 --gpus 2 --epochs 3
+python -m training.train_full preflight --strategy zero3 --gpus 2
+python -m training.train_full smoke --strategy zero3 --gpus 2
+python -m training.train_full train --strategy zero3 --gpus 2 --epochs 3
+```
+
+模型路径按 `--model-path`、`APRS_MODEL_PATH`、YAML 的 `model_name_or_path` 顺序解析，`--config` 可指定另一份 EXP002 YAML。旧图像路径在读取时映射到服务器目录。预检核对 Train、Val、Test 的图像引用，预期分别为 4,320、574、642。预检报告 NVIDIA 驱动、PyTorch CUDA 构建及架构、NCCL 和可用的 DeepSpeed 诊断，并实际运行 BF16、Fused AdamW 和 NCCL All-Reduce。
+
+Smoke 默认使用 Train、Val 各 16 条，检查两次优化器更新、三类组件参数变化和验证 Loss。可用 `--strategy single --gpus 1`、`--strategy ddp --gpus 2` 或 `--strategy zero2 --gpus 2` 切换策略，预检、Smoke 和正式训练应使用同一策略及可见卡。梯度累积按 GPU 数和单卡批次计算，要求全局批次可整除。
+
+正式运行每 Epoch 评估，默认用 `save_strategy: "no"` 和 `save_only_model: true`。训练结束时所有 rank 参与 Trainer 保存，ZeRO-3 汇聚 16-bit 权重。启动器校验 safetensors、执行 CPU 重载和文本前向，随后将 BF16 Transformers 模型、Tokenizer 和 Processor 发布到 `outputs/training/EXP002_qwen3vl2b_hos_full/final_model/`，再移除尝试目录内重复的最终权重。Smoke 的产物在 `outputs/training/EXP002_qwen3vl2b_hos_full-smoke/zero3-2gpu/`，模型在 `final_model/attempt-*`。 [Transformers DeepSpeed 集成](https://huggingface.co/docs/transformers/v4.57.0/deepspeed)
+
+`logs/attempt-*.log` 保存汇总日志，`logs/attempt-*-ranks/` 保存各 rank 的日志。`metrics/attempt-*/distributed.json` 保存训练 Loss、验证 Loss、学习率、梯度范数、吞吐量和逐卡峰值显存。实验目录记录配置快照、依赖版本、Git 提交、基座模型和数据集指纹。失败现场会保留。重新开始时可用 `--run-dir outputs/training/EXP002_5090_retry` 指定新目录。
+
+#### 可选的 Checkpoint、续训和 CPU 导出
+
+初次启动时加 `--save-checkpoints`。正式训练每 Epoch 保存完整训练状态，Smoke 则每步保存。续训沿用原模型、数据、依赖、配置、策略和卡数，创建新尝试目录。双 3090 实测完整 DeepSpeed Checkpoint 约 28 GB，最终 BF16 模型约 4 GB。
+
+```bash
+exp_dir=outputs/training/EXP002_5090_checkpoints
+python -m training.train_full train --run-dir "$exp_dir" --epochs 3 --save-checkpoints
+# 首次尝试在第一个 Epoch 后中断时，可从第 270 步恢复。
+python -m training.train_full train --run-dir "$exp_dir" --epochs 3 --save-checkpoints \
   --resume "$exp_dir/checkpoints/attempt-0001/checkpoint-270"
 
-# 在另一个终端、从项目根目录查看首次训练日志
-tail -n 100 -F outputs/training/EXP002_qwen3vl2b_hos_full/logs/attempt-0001.log
-
-# 可选。在 CPU 上把指定 Checkpoint 已聚合的权重导出到一个新目录
-CUDA_VISIBLE_DEVICES= python -m training.train_full export \
-  --checkpoint "$exp_dir/checkpoints/attempt-0001/checkpoint-810" \
-  --output-dir outputs/training/EXP002_export_step810
+CUDA_VISIBLE_DEVICES= python -m training.train_full export --run-dir "$exp_dir" \
+  --checkpoint "$exp_dir/checkpoints/attempt-0001/checkpoint-270" \
+  --output-dir outputs/training/EXP002_export_step270
 ```
 
-默认每个 Epoch 结束保存一次（270、540、810 步）。续训使用原卡数、策略、批量、数据、模型和依赖版本，再开一个 `attempt-*`，保留之前的 Checkpoint 和失败现场。统一日志在 `logs/attempt-*.log`，各 rank 的 stdout/stderr 在对应的 `attempt-*-ranks/`。配置、依赖及 GPU 记录、模型指纹、数据清单指纹和 Loss 曲线存于实验目录，`metrics/attempt-*/distributed.json` 提供逐卡峰值及吞吐量。正式运行的状态写入 `outputs/training/registry.json`。失败前已产生的分片和日志留在原处。
-
-ZeRO-3 启用 Trainer 保存时的 16-bit 权重汇聚，所有 rank 参与保存。完整 Checkpoint 同时包含 DeepSpeed 分片训练状态和 Transformers 权重，需要为这两份数据预留磁盘。训练结束后，启动进程在 CPU 上重载完整模型和 Processor，并运行一次文本前向。验证通过后，标准 safetensors 和配套配置发布到 `outputs/training/EXP002_qwen3vl2b_hos_full/final_model/`，可用 `AutoModelForImageTextToText.from_pretrained` 和 `AutoProcessor.from_pretrained` 直接加载。上面的 CPU 导出命令适合单独取出某个 Epoch 的完整模型。 [Transformers 4.57 DeepSpeed 集成](https://huggingface.co/docs/transformers/v4.57.0/deepspeed)
+双 3090 的 NCCL、BF16、ZeRO-3 两步更新、验证集评估和显存已有实机记录。双 5090 仍需运行预检和 Smoke，核对通信、显存、吞吐量和聚合模型的 CPU 重载。选用 Checkpoint 续训时，也需在目标服务器验证恢复流程。详见 [EXP002 研究记录](RESEARCH.md#exp002--完整-hos-action-sft-的-bf16-全参微调)。

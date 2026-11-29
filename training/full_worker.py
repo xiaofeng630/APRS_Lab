@@ -4,8 +4,10 @@ import argparse
 import json
 import math
 import os
+import subprocess
 import sys
 from datetime import timedelta
+from importlib import import_module
 from pathlib import Path
 from time import perf_counter
 
@@ -36,9 +38,39 @@ def set_device():
         raise RuntimeError(f"Need {world} visible CUDA GPUs and NCCL, found {visible} GPUs.")
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
+    check_gpu_architecture(torch.cuda.get_device_name(local_rank), torch.cuda.get_device_capability(local_rank),
+                           torch.version.cuda, torch.cuda.get_arch_list())
     if not torch.cuda.is_bf16_supported(including_emulation=False):
         raise RuntimeError(f"GPU {local_rank} lacks native BF16 support.")
     return torch.device("cuda", local_rank)
+
+
+def check_gpu_architecture(name, capability, cuda_build, architectures):
+    if "RTX 5090" in name.upper():
+        cuda = tuple(map(int, (cuda_build or "0.0").split(".")[:2]))
+        if capability != (12, 0) or cuda < (12, 8) or "sm_120" not in architectures:
+            raise RuntimeError(f"{name} needs compute capability 12.0 and a PyTorch CUDA 12.8+ build with sm_120. "
+                               f"Found capability {capability}, CUDA {cuda_build}, architectures {architectures}.")
+
+
+def deepspeed_diagnostics(deepspeed):
+    try:
+        info = import_module("deepspeed.git_version_info")
+    except ImportError:
+        info = None
+    return {"deepspeed": getattr(deepspeed, "__version__", None),
+            "installed_ops": getattr(info, "installed_ops", None),
+            "compatible_ops": getattr(info, "compatible_ops", None)}
+
+
+def driver_report():
+    try:
+        return subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,name,driver_version", "--format=csv,noheader"],
+            text=True, stderr=subprocess.STDOUT, timeout=10,
+        ).splitlines()
+    except (OSError, subprocess.SubprocessError) as error:
+        return {"nvidia_smi": str(error)}
 
 
 def gpu_report(device):
@@ -60,13 +92,17 @@ def preflight(device, strategy):
     runtime = {"cuda_build": torch.version.cuda, "nccl": torch.cuda.nccl.version(), "backend": dist.get_backend()}
     if strategy.startswith("zero"):
         import deepspeed
-        from deepspeed.git_version_info import compatible_ops, installed_ops
 
         deepspeed.init_distributed(dist_backend="nccl")
-        runtime.update(deepspeed=deepspeed.__version__, installed_ops=installed_ops, compatible_ops=compatible_ops)
+        runtime.update(deepspeed_diagnostics(deepspeed))
     value = torch.eye(8, dtype=torch.bfloat16, device=device)
     if not torch.equal(value @ value, value):
         raise RuntimeError(f"BF16 probe failed on {device}.")
+    parameter = torch.nn.Parameter(torch.ones(8, device=device))
+    parameter.grad = torch.ones_like(parameter)
+    torch.optim.AdamW([parameter], lr=0.01, fused=True).step()
+    if not torch.isfinite(parameter).all() or torch.equal(parameter, parameter.grad):
+        raise RuntimeError(f"PyTorch Fused AdamW probe failed on {device}.")
     total = collective_probe(device)
     reports = gather_gpus(device)
     if dist.get_rank() == 0:
@@ -162,7 +198,7 @@ class FullChecks(TrainerCallback):
             self.verified_updates.append(state.global_step)
 
     def on_log(self, args, state, control, logs=None, **kwargs):
-        if self.smoke and logs and ("loss" in logs or "eval_loss" in logs):
+        if logs and ("loss" in logs or "eval_loss" in logs):
             self.losses.append({"step": state.global_step, **logs})
 
     def on_train_end(self, args, state, control, **kwargs):
@@ -215,6 +251,8 @@ def run_training(device, strategy, snapshot, report, start_step, end_step):
     if args[2].deepspeed:
         resources["deepspeed_config"] = args[2].hf_deepspeed_config.config
     if dist.get_rank() == 0:
+        resources["driver_gpus"] = driver_report()
+        resources["torch_arch_list"] = torch.cuda.get_arch_list()
         write_json(report, resources)
     dist.destroy_process_group()
 
@@ -232,6 +270,9 @@ def main():
     train.add_argument("start_step", type=int)
     train.add_argument("end_step", type=int)
     args = parser.parse_args()
+    if args.mode == "preflight" and int(os.environ["RANK"]) == 0:
+        print(json.dumps({"driver_gpus": driver_report(), "torch_cuda_build": torch.version.cuda,
+                          "torch_arch_list": torch.cuda.get_arch_list()}), flush=True)
     device = set_device()
     try:
         if args.mode == "preflight":
