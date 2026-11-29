@@ -15,10 +15,16 @@ from PIL import Image
 from camera.hikvision import Observation, Pose
 from evaluation import CHAT_TEMPLATE
 from evaluation.compare import compare
-from evaluation.diagnose_exp002 import (compare_ids, distribution, representative_rows, vllm_run)
+from evaluation.diagnose_exp002 import (
+    compare_ids,
+    distribution,
+    representative_rows,
+    vllm_run,
+)
 from evaluation.live import run as live
 from evaluation.metrics import summarize
-from evaluation.offline import USER_PREFIX, run as offline
+from evaluation.offline import USER_PREFIX
+from evaluation.offline import run as offline
 from models.inference import SYSTEM_PROMPT
 
 

@@ -17,8 +17,14 @@ from configs.paths import ACTION_DIR, ROOT, image_path
 from models.actions import parse_action
 from models.inference import SYSTEM_PROMPT, build_messages
 from training.exp001 import SPLIT_SIZES
-from training.runtime import inference_args, load_config, register_template, setup_local_runtime
+from training.runtime import (
+    inference_args,
+    load_config,
+    register_template,
+    setup_local_runtime,
+)
 from training.train_full import CONFIG_NAME
+
 from . import CHAT_TEMPLATE, add_model_args, inference_settings, write_json
 from .offline import USER_PREFIX
 
@@ -157,6 +163,14 @@ def compare_ids(actual, expected):
             "first_difference": None if actual == expected else first}
 
 
+def expand_images(text, counts):
+    marker = "<|image_pad|>"
+    parts = text.split(marker)
+    if len(parts) != len(counts) + 1:
+        raise ValueError(f"Expected {len(counts)} rendered image placeholders, got {len(parts) - 1}.")
+    return "".join(part + marker * count for part, count in zip(parts, [*counts, 0]))
+
+
 def action_branch(tokenizer, expert):
     # The first unequal token must encode the action value itself in both continuations.
     label = parse_action(expert)["action"]
@@ -179,7 +193,8 @@ def model_metadata(model_dir, base_dir, tokenizer, processor):
     counts, elements = Counter(), Counter()
     for shard in sorted(name for name in files if name.endswith(".safetensors")):
         with safe_open(model_dir / shard, framework="pt") as weights:
-            for key in weights.keys():
+            keys = weights.keys()
+            for key in keys:
                 tensor = weights.get_slice(key)
                 counts[tensor.get_dtype()] += 1
                 elements[tensor.get_dtype()] += prod(tensor.get_shape())
@@ -208,12 +223,15 @@ def model_metadata(model_dir, base_dir, tokenizer, processor):
 def transformers_run(args, selection, destination):
     setup_local_runtime()
     import torch
+    import yaml
     from llamafactory.data import get_template_and_fix_tokenizer
     from llamafactory.data.processor.supervised import SupervisedDatasetProcessor
     from llamafactory.model import load_tokenizer
-    from transformers import AutoModelForImageTextToText, AutoTokenizer, GenerationConfig
-
-    import yaml
+    from transformers import (
+        AutoModelForImageTextToText,
+        AutoTokenizer,
+        GenerationConfig,
+    )
 
     torch.set_num_threads(args.threads)
     source_config = yaml.safe_load(args.training_config.read_text()) if args.training_config else load_config(CONFIG_NAME)
@@ -288,15 +306,8 @@ def transformers_run(args, selection, destination):
                                                              add_generation_prompt=True)
                         for name, jinja in (("repo", repo_template), ("export", export_template))}
 
-            def expand(text):
-                parts = text.split("<|image_pad|>")
-                if len(parts) != len(visual_counts) + 1:
-                    raise ValueError(f"Wrong image placeholders for {sample_key(row)}")
-                return "".join(part + "<|image_pad|>" * count
-                               for part, count in zip(parts, [*visual_counts, 0]))
-
-            variants = {name: tokenizer.encode(expand(text), add_special_tokens=False)
-                        for name, text in rendered.items()}
+            expanded = {name: expand_images(text, visual_counts) for name, text in rendered.items()}
+            variants = {name: tokenizer.encode(text, add_special_tokens=False) for name, text in expanded.items()}
             index, branch = action_branch(tokenizer, expert)
             line = {key: row[key] for key in ("split", "scene_id", "trajectory_id", "step", "expected", "target")}
             decoded_prompt = tokenizer.decode(prompt, skip_special_tokens=False, clean_up_tokenization_spaces=False)
@@ -308,10 +319,10 @@ def transformers_run(args, selection, destination):
                         offline_visual_tokens=visual_counts,
                         offline_pixels_equal=torch.equal(mm["pixel_values"], sent_mm["pixel_values"]),
                         templates={name: compare_ids(value, prompt) for name, value in variants.items()},
-                        regex_patch_equal=(patched.encode(expand(rendered["repo"]), add_special_tokens=False)
+                        regex_patch_equal=(patched.encode(expanded["repo"], add_special_tokens=False)
                                            == variants["repo"] and patched.encode(expert + "<|im_end|>",
                                                                                   add_special_tokens=False) == gold),
-                        base_token_ids_equal=(base.encode(expand(rendered["repo"]), add_special_tokens=False)
+                        base_token_ids_equal=(base.encode(expanded["repo"], add_special_tokens=False)
                                               == variants["repo"] and base.encode(expert + "<|im_end|>",
                                                                                  add_special_tokens=False) == gold
                                               if base else None),
