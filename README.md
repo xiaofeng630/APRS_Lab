@@ -91,6 +91,42 @@ python -m evaluation.compare --models base exp001
 - Stop Precision 的分母是可执行预测中的 Stop，Stop Recall 的分母是专家标注中的全部 Stop。两者的分子均为正确预测的 Stop。
 - 平均推理耗时从发起 HTTP 请求计至收到响应或请求失败，包含计时的失败请求。零分母显示为空。响应模型不匹配或输入读取失败会保留已处理记录，并把整次运行标为失败。
 
+### EXP002 推理一致性诊断
+
+在项目根目录执行。诊断固定 Train、Test 各 10 条，每个 split 含 5 条专家 Move、5 条专家 Stop，优先覆盖不同场景。历史预测文件可选，按样本 ID、清单 SHA-256 和图像 SHA-256 对齐。每次诊断用新目录。如果部署没有使用这里的默认模型路径，请修改 `exp002`。
+
+```bash
+conda activate qwen_vl
+exp002="$PWD/outputs/training/EXP002_qwen3vl2b_hos_full"
+diag="$PWD/outputs/evaluation/exp002/diagnosis/$(date +%Y%m%d-%H%M%S)"
+python -m evaluation.diagnose_exp002 prepare --directory "$diag" \
+  --historical "$PWD"/outputs/evaluation/exp002/offline/*/predictions.jsonl
+
+# 停止 vLLM 后运行。CPU 模式可加 --device cpu --dtype float32 --threads 8。
+python -m evaluation.diagnose_exp002 transformers --directory "$diag" \
+  --model-path "$exp002/final_model" --training-config "$exp002/logs/attempt-0001.yaml" \
+  --base-model "${APRS_MODEL_PATH:-/home/xiaofeng/models/Qwen3-VL-2B-Instruct}" --fingerprint
+```
+
+无历史评估时省略 `--historical`。训练快照的适配模型路径由 `--model-path` 覆盖，保留模板、像素预算、Cutoff 和监督掩码。`--inputs-only` 可只检查输入和模型文件，跳过加载权重和前向。Teacher-forcing Loss 是专家回复及结束标记的平均 token 交叉熵。Move、Stop 概率来自共同的 JSON 前缀后的同一位置，使用全词表 softmax。模型输出用贪婪解码。
+
+```bash
+# 等 Transformers 进程退出后，在前台启动 vLLM。
+vllm serve "$exp002/final_model" --host 127.0.0.1 --port 9001 \
+  --served-model-name aprs-exp002 --dtype bfloat16 --max-model-len 2048 \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --generation-config vllm
+```
+
+在另一终端从项目根目录执行，`diag` 设为上面创建的同一路径。若 vLLM 版本不支持 `return_token_ids`，可以省略该参数，用原始回复和 prompt token 数比较。
+
+```bash
+python -m evaluation.diagnose_exp002 vllm --directory "$diag" --model exp002 --return-token-ids
+python -m evaluation.diagnose_exp002 compare --directory "$diag"
+```
+
+`dataset.json` 给出各划分的动作比例及角度频数。`transformers.jsonl` 保存逐条 Prompt、视觉 Token、原始回复、Loss 和动作概率。`comparison.json` 按样本并排记录专家动作、Transformers、新 vLLM 和匹配的历史 vLLM 回复。相同的 Prompt token 数只说明长度一致，可用 `return_token_ids` 核对实际序列。
+
 ### 实机评估
 
 设置 `HIK_CAMERA_HOST`、`HIK_CAMERA_USER`、`HIK_CAMERA_PASSWORD`。按相机环境设置 `HIK_SDK_DIR`，并将可见光相机置于 1×。省略 `--initial-pt` 时由当前稳定姿态起步。`--scene` 应标识同一台相机下的同一场景和目标布置。

@@ -15,6 +15,7 @@ from PIL import Image
 from camera.hikvision import Observation, Pose
 from evaluation import CHAT_TEMPLATE
 from evaluation.compare import compare
+from evaluation.diagnose_exp002 import (compare_ids, distribution, representative_rows, vllm_run)
 from evaluation.live import run as live
 from evaluation.metrics import summarize
 from evaluation.offline import USER_PREFIX, run as offline
@@ -123,6 +124,39 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(record["metrics"]["action_type_accuracy"]["numerator"], 0)
         row = json.loads((self.root / "exp001/offline" / record["run_id"] / "predictions.jsonl").read_text())
         self.assertIn("Qwen3-VL-2B-Instruct", row["raw_response"])
+
+    def test_exp002_diagnosis_sample_and_angle_counts(self):
+        rows = [{"scene_id": i, "trajectory_id": f"hos_{i}_0", "step": step,
+                 "expected": {"action": "move", "delta_theta": 90, "delta_phi": 0} if step == 0
+                 else {"action": "stop"}} for i in range(10) for step in range(2)]
+        old = {("hos_9_0", 0): True}
+        selected = representative_rows(rows, old)
+        self.assertEqual({row["scene_id"] for row in selected}, set(range(10)))
+        self.assertEqual(selected[0], rows[-2])
+        summary = distribution(selected)
+        self.assertEqual(summary["counts"], {"move": 5, "stop": 5})
+        self.assertEqual(summary["joint_angles"], [{"theta": 90, "phi": 0, "count": 5}])
+        self.assertEqual(compare_ids([1, 2, 4], [1, 2, 3])["first_difference"], 2)
+
+    def test_exp002_diagnosis_vllm_records_raw_content_and_request_parity(self):
+        from hashlib import sha256
+
+        self.fixture_split()
+        row = {"split": "train", "scene_id": 1, "trajectory_id": "hos_1_0", "step": 0,
+               "images": ["rgb.png", "ego.png"], "target": "find a bottle", "expected": {"action": "stop"}}
+        row["image_sha256"] = [sha256((self.root / file).read_bytes()).hexdigest() for file in row["images"]]
+        reply = response("aprs-exp002", '{"action":"stop"}')
+        service = session(["aprs-exp002"], [reply])
+        options = args(model="exp002", directory=self.root, return_token_ids=True)
+        destination = self.root / "vllm.jsonl"
+        with patch("models.client._session", return_value=service):
+            vllm_run(options, {"dataset_dir": str(self.root), "samples": [row]}, destination)
+        payload = service.post.call_args.kwargs["json"]
+        self.assertEqual(payload["messages"][0]["content"], SYSTEM_PROMPT)
+        self.assertEqual((payload["temperature"], payload["max_tokens"], payload["return_token_ids"]), (0, 64, True))
+        record = json.loads(destination.read_text())
+        self.assertEqual(record["vllm_raw"], '{"action":"stop"}')
+        self.assertEqual(record["raw_response"], reply.text)
 
     def test_incomplete_and_timeout_are_scored_and_counted(self):
         self.fixture_split()
