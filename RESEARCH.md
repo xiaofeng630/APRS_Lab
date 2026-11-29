@@ -12,6 +12,12 @@
 
 每个 Epoch 的可恢复 Checkpoint 包含 Adapter、优化器、调度器、随机数和 Trainer 状态。续训使用同一基座、依赖、配置和数据清单，写入新尝试目录。在续训中查看完整 Loss 历史时，以 `metrics/attempt-*/trainer_state.json` 的 `log_history` 为准。训练完成后同目录还会生成 Loss 曲线和训练、验证汇总。每次尝试的耗时和显存写入 `resources.json`。失败现场和日志保留在原位置。如果第一次尝试在产生 Checkpoint 前失败，先将失败目录另行存档，再从头启动。
 
+## EXP003 · Qwen3-VL-4B-Instruct BF16 LoRA 可行性验证
+
+- 沿用 EXP001 的 HOS 数据、Prompt、图像预算及正式训练参数。冻结 Vision Encoder 和 Projector，仅训练语言模型七类投影的 LoRA 权重。基座为未量化 BF16，LoRA 可训练参数沿用 LLaMA-Factory 的 FP32 存储。
+- 用本地 4B 模型配置检查注入后的参数量。Rank 16、32、64 的可训练参数分别为 33,030,144、66,060,288、132,120,576，占总参数的 0.739%、1.467%、2.891%。Train 和 Val 的前 16 条分别为 1,451–1,469 和 1,446–1,462 Tokens，RGB 和 EgoSphere 分别为 660 和 512 个视觉 Tokens，样本均未截断。
+- 单卡 16 GB 上的两次实际优化器更新、验证 Loss、显存、耗时和 GPU Adapter 重载待手动验证。正式配置默认 Rank 64、Alpha 64，每 Epoch 保留可续训的 Adapter Checkpoint。命令见 [EXP003 可行性验证](README.md#exp003-4b-bf16-lora-可行性验证)。
+
 ## EXP002 · 完整 HOS Action-SFT 的 BF16 全参微调
 
 - Qwen3-VL-2B-Instruct 的视觉编码器、视觉连接层和语言模型全部训练。使用 BF16、SDPA、梯度检查点、学习率 `1e-5`、余弦调度和 3% Warmup。默认双卡 ZeRO-3，每卡批次 1、全局批次 8、梯度累积 4。默认 3 Epoch 共 810 次更新，6 Epoch 共 1,620 次。数据、Prompt、模板、双图顺序、像素范围及 2,048 Token 截止长度沿用 EXP001。

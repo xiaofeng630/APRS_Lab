@@ -12,7 +12,8 @@ from uuid import uuid4
 from configs.paths import ROOT
 
 OUTPUT = ROOT / "outputs/evaluation"
-MODELS = {"base": "Qwen3-VL-2B-Instruct", "exp001": "aprs-exp001", "exp002": "aprs-exp002"}
+MODELS = {"base": "Qwen3-VL-2B-Instruct", "base4b": "Qwen3-VL-4B-Instruct", "exp001": "aprs-exp001",
+          "exp002": "aprs-exp002", "exp003": "aprs-exp003"}
 CHAT_TEMPLATE = ROOT / "evaluation/aprs_qwen3_vl.jinja"
 SCHEMA_VERSION = 1
 
@@ -25,7 +26,7 @@ def positive_int(text):
 
 
 def add_model_args(parser):
-    parser.add_argument("--model", required=True, help="base、exp001、exp002 或自定义标识")
+    parser.add_argument("--model", required=True, help="base、base4b、exp001、exp002、exp003 或自定义标识")
     parser.add_argument("--served-model", help="服务 /models 公布的精确名称")
     parser.add_argument("--base-url", help="OpenAI API 地址，含 /v1")
     parser.add_argument("--backend", choices=("local", "remote"), default="local")

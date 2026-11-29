@@ -1,6 +1,7 @@
 """Shared LLaMA-Factory launch, resume and smoke-test checks."""
 
 import argparse
+import gc
 import json
 import math
 import os
@@ -17,7 +18,7 @@ from transformers import TrainerCallback
 
 from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
-from .runtime import EXP001_CONFIG, load_config, register_template
+from .runtime import EXP003_CONFIG, EXP003_SMOKE_ALPHA, HOS_LORA_EXPERIMENTS, load_config, register_template
 
 SPATIAL_TARGET = re.compile(
     r"<reasoning>\n(?P<reasoning>.+?)\n</reasoning>\n\n<answer>\n(?P<action>[^\n]+)\n</answer>",
@@ -33,7 +34,7 @@ def inspect_parameters(model):
 
 
 class TrainingChecks(TrainerCallback):
-    def __init__(self, smoke, inspect_base, config, *, exp001=False):
+    def __init__(self, smoke, inspect_base, config, *, experiment_id=None):
         self.smoke = smoke
         self.inspect_base = inspect_base
         self.cutoff_len = config["cutoff_len"]
@@ -43,14 +44,26 @@ class TrainingChecks(TrainerCallback):
         self.sequence_lengths = set()
         self.visual_tokens = set()
         self.losses = []
-        self.exp001 = exp001
+        self.experiment_id = experiment_id
+        self.exp003 = experiment_id == "EXP003"
         self.config = config
+        self.model_memory = {}
+        self.steps = []
+        self.sequences = {"train": Counter(), "eval": Counter()}
+
+    def on_init_end(self, args, state, control, model, **kwargs):
+        if self.exp003:
+            if args.deepspeed or args.fsdp or any(param.device != args.device for param in model.parameters()):
+                raise RuntimeError("EXP003 requires all parameters on one CUDA device with no DeepSpeed or FSDP.")
+            torch.cuda.synchronize()
+            self.model_memory = {"model_loaded_allocated_bytes": torch.cuda.memory_allocated(),
+                                 "model_loaded_reserved_bytes": torch.cuda.memory_reserved()}
 
     def on_train_begin(self, args, state, control, model, processing_class, **kwargs):
         parameters = inspect_parameters(model)
         self.base_report = self.inspect_base(model)
         self.trainable = sum(param.numel() for param in parameters.values())
-        if self.exp001:
+        if self.experiment_id:
             lora = model.peft_config["default"]
             targets = Counter(name.split(".lora_")[0].rsplit(".", 1)[-1] for name in parameters)
             expected = {name: 2 * model.config.text_config.num_hidden_layers
@@ -58,15 +71,22 @@ class TrainingChecks(TrainerCallback):
             if (targets != expected or lora.r != self.config["lora_rank"]
                     or lora.lora_alpha != self.config["lora_alpha"]
                     or lora.lora_dropout != self.config["lora_dropout"] or not model.is_gradient_checkpointing):
-                raise RuntimeError("EXP001 model does not match the expected LoRA or checkpointing settings.")
+                raise RuntimeError(f"{self.experiment_id} does not match the expected LoRA or checkpointing settings.")
             self.base_report.update(total_parameters=sum(param.numel() for param in model.parameters()),
                                     trainable_tensors_by_target=targets, gradient_checkpointing=True)
+        if self.exp003:
+            self.base_report.update(self.model_memory,
+                                    trainable_parameter_ratio=self.trainable / self.base_report["total_parameters"],
+                                    trainable_parameter_dtypes=sorted({str(param.dtype) for param in parameters.values()}))
         print(f"Verified {self.trainable:,} trainable language LoRA parameters. Base: {self.base_report}",
               flush=True)
         if not self.smoke:
             return
         self.start_step = state.global_step
         self.initial = {name: param.detach().cpu().clone() for name, param in parameters.items() if ".lora_B." in name}
+        if self.exp003:
+            self.probe_name = next(iter(self.initial))
+            self.probe_before_step = self.initial[self.probe_name]
         self.tokenizer = getattr(processing_class, "tokenizer", processing_class)
         self.image_token_id = self.tokenizer.convert_tokens_to_ids("<|image_pad|>")
         self.hook = model.register_forward_pre_hook(self.check_batch, with_kwargs=True)
@@ -76,6 +96,9 @@ class TrainingChecks(TrainerCallback):
         image_counts = (grid.prod(dim=-1) // model.config.vision_config.spatial_merge_size**2).tolist()
         if len(image_counts) != 2 * len(batch["input_ids"]):
             raise RuntimeError("Expected two image grids per sample.")
+        phase = "train" if model.training else "eval"
+        if self.exp003 and model.training:
+            self.step_microbatches += 1
         for index, (input_ids, labels, mask) in enumerate(zip(
             batch["input_ids"], batch["labels"], batch["attention_mask"], strict=True,
         )):
@@ -83,6 +106,8 @@ class TrainingChecks(TrainerCallback):
             if (labels[~active] != -100).any():
                 raise RuntimeError("Padding must not participate in the loss.")
             counts = tuple(image_counts[2 * index:2 * index + 2])
+            if self.exp003:
+                self.sequences[phase][(int(active.sum()), *counts)] += 1
             self.check_sequence(input_ids[active], labels[active], counts)
 
     def check_sequence(self, input_ids, labels, counts):
@@ -117,13 +142,48 @@ class TrainingChecks(TrainerCallback):
         if self.smoke and logs and ("loss" in logs or "eval_loss" in logs or "train_runtime" in logs):
             self.losses.append({"step": state.global_step, **logs})
 
+    def on_step_begin(self, args, state, control, **kwargs):
+        if self.exp003 and self.smoke:
+            self.step_microbatches = 0
+            torch.cuda.synchronize()
+            self.step_started_at = perf_counter()
+
+    def on_step_end(self, args, state, control, model, **kwargs):
+        if self.exp003 and self.smoke:
+            torch.cuda.synchronize()
+            seconds = round(perf_counter() - self.step_started_at, 3)
+            after = model.get_parameter(self.probe_name).detach().cpu()
+            changed = not torch.equal(self.probe_before_step, after)
+            self.probe_before_step = after
+            self.steps.append({"step": state.global_step, "seconds": seconds,
+                               "microbatches": self.step_microbatches, "probe_weight_updated": changed})
+            if self.step_microbatches != args.gradient_accumulation_steps or not changed:
+                raise RuntimeError(f"Incomplete optimizer update: {self.steps[-1]}")
+
     def on_train_end(self, args, state, control, model, **kwargs):
         if not self.smoke:
             return
-        self.hook.remove()
+        if not self.exp003:
+            self.hook.remove()
         self.final_step = state.global_step
         self.changed = sum(not torch.equal(self.initial[name], param.detach().cpu())
                            for name, param in model.named_parameters() if name in self.initial)
+
+    def exp003_metrics(self):
+        return {
+            "experiment_id": self.experiment_id,
+            "lora_rank": self.config["lora_rank"],
+            "lora_alpha": self.config["lora_alpha"],
+            "optimizer_step_timings": self.steps,
+            "weight_update_probe": getattr(self, "probe_name", None),
+            "cutoff_len": self.cutoff_len,
+            "sequences": {
+                phase: [{"input_tokens": length, "rgb_tokens": rgb, "egosphere_tokens": ego,
+                         "samples": n, "at_cutoff": length >= self.cutoff_len}
+                        for (length, rgb, ego), n in sorted(counts.items())]
+                for phase, counts in self.sequences.items()
+            },
+        }
 
     def write_report(self, output_dir, started_at):
         torch.cuda.synchronize()
@@ -153,7 +213,18 @@ class TrainingChecks(TrainerCallback):
                 or bool(eval_losses) != self.expect_eval
                 or not all(math.isfinite(value) and value > 0 for value in train_losses + eval_losses + grads)):
             raise RuntimeError(f"Smoke checks failed: {report}")
-        if self.exp001:
+        if self.exp003:
+            from .exp001 import complete_checkpoint
+
+            self.hook.remove()
+            output = Path(output_dir)
+            if (self.start_step != 0 or self.final_step != 2 or len(self.steps) != 2
+                    or sum(self.sequences["eval"].values()) != self.config["max_samples"]
+                    or not all(complete_checkpoint(output / f"checkpoint-{step}") for step in (1, 2))):
+                raise RuntimeError("EXP003 requires two complete updates, saved checkpoints and validation.")
+            report.update(self.exp003_metrics(), status="passed", truncated_samples=0)
+            gc.collect()
+        if self.experiment_id:
             from .exp001 import verify_saved_adapter
 
             report.update(verify_saved_adapter(self.config, Path(output_dir)))
@@ -163,25 +234,37 @@ class TrainingChecks(TrainerCallback):
 
 def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     parser = argparse.ArgumentParser(description="Run SFT or a two-step smoke test.")
-    modes = ("train", "smoke", "prepare") if EXP001_CONFIG in extra_configs else ("train", "smoke")
+    modes = ("train", "smoke", "prepare") if HOS_LORA_EXPERIMENTS.keys() & set(extra_configs) else ("train", "smoke")
     parser.add_argument("mode", choices=modes, nargs="?", default="train")
     if extra_configs:
         parser.add_argument("--config", choices=(default_config, *extra_configs), default=default_config)
+    if EXP003_CONFIG in extra_configs:
+        parser.add_argument("--lora-rank", type=int, choices=EXP003_SMOKE_ALPHA, help="EXP003 smoke rank")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--resume", type=Path)
     args = parser.parse_args()
     name = getattr(args, "config", default_config)
-    exp001 = name == EXP001_CONFIG
+    experiment_id = HOS_LORA_EXPERIMENTS.get(name)
+    exp003 = name == EXP003_CONFIG
+    smoke = args.mode == "smoke"
+    rank = getattr(args, "lora_rank", None)
+    if rank is not None and not (exp003 and smoke):
+        parser.error("--lora-rank requires EXP003 smoke mode")
+    if exp003 and smoke and args.resume:
+        parser.error("EXP003 smoke requires a fresh run to verify both optimizer updates")
     config = load_config(name)
     if args.mode == "prepare":
-        if not exp001 or args.output_dir or args.resume:
-            parser.error("prepare requires the EXP001 config and no output or resume override")
+        if not experiment_id or args.output_dir or args.resume:
+            parser.error("prepare requires a HOS LoRA experiment config and no output or resume override")
         from .exp001 import prepare
 
-        prepare(config)
+        prepare(config, experiment_id=experiment_id)
         return
-    if exp001 and args.mode == "train" and args.output_dir:
-        parser.error("EXP001 formal runs use the fixed experiment directory")
+    if experiment_id and not smoke and args.output_dir:
+        parser.error(f"{experiment_id} formal runs use the fixed experiment directory")
+    if exp003 and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
+                      for backend in ("DEEPSPEED", "FSDP")):
+        parser.error("EXP003 requires DeepSpeed and FSDP to be disabled")
     if "LOCAL_RANK" not in os.environ:
         # LLaMA-Factory expects the distributed launcher even on a single GPU.
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
@@ -192,48 +275,76 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     from llamafactory.train.tuner import run_exp
 
     register_template()
-    smoke = args.mode == "smoke"
-    if exp001 and not smoke:
+    if experiment_id and (exp003 or not smoke):
+        if os.environ.get("WORLD_SIZE") != "1":
+            parser.error(f"{experiment_id} uses one GPU")
+    if exp003 and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False)):
+        parser.error("EXP003 requires a CUDA GPU with native BF16 support")
+    if experiment_id and not smoke:
         from .exp001 import run_formal
 
-        if os.environ.get("WORLD_SIZE") != "1":
-            parser.error("EXP001 uses one GPU")
-        run_formal(config, args.resume, TrainingChecks(False, inspect_base, config, exp001=True), run_exp)
+        checks = TrainingChecks(False, inspect_base, config, experiment_id=experiment_id)
+        run_formal(config, args.resume, checks, run_exp, experiment_id=experiment_id)
         return
     if not torch.cuda.is_available():
         raise SystemExit("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
     torch.cuda.reset_peak_memory_stats()
-    formal_dir = Path(load_config(EXP001_CONFIG)["output_dir"]).resolve()
+    formal_dirs = [Path(load_config(item)["output_dir"]).resolve() for item in HOS_LORA_EXPERIMENTS]
     if smoke:
         output = Path(config["output_dir"])
+        if exp003:
+            rank = rank or config["lora_rank"]
+            config.update(lora_rank=rank, lora_alpha=EXP003_SMOKE_ALPHA[rank])
+            output = output.with_name(f"{output.name.rsplit('_r', 1)[0]}_r{rank}")
         config.update(output_dir=str(output.with_name(f"{output.name}-smoke")),
                       max_samples=16, max_steps=2, logging_steps=1, logging_nan_inf_filter=False,
                       save_strategy="steps", save_steps=1,
                       preprocessing_num_workers=1, plot_loss=False, warmup_ratio=0.0)
-        if config["do_eval"]:
+        if exp003:
+            # LLaMA-Factory runs the final evaluation after saving the adapter.
+            config["eval_strategy"] = "no"
+        elif config["do_eval"]:
             config.update(eval_strategy="steps", eval_steps=2)
     if args.output_dir:
         config["output_dir"] = str(args.output_dir.resolve())
     output = Path(config["output_dir"]).resolve()
-    if output.is_relative_to(formal_dir) or formal_dir.is_relative_to(output):
-        parser.error("EXP001 formal outputs are reserved for the formal training mode")
-    if exp001 and output.exists() and any(output.iterdir()):
-        parser.error("EXP001 smoke runs require a separate empty output directory")
+    if any(output.is_relative_to(path) or path.is_relative_to(output) for path in formal_dirs):
+        parser.error("HOS LoRA formal outputs are reserved for the formal training mode")
+    if experiment_id and output.exists() and any(output.iterdir()):
+        parser.error(f"{experiment_id} smoke runs require a separate empty output directory")
     if args.resume:
         checkpoint = args.resume.resolve()
-        if checkpoint.is_relative_to(formal_dir):
-            parser.error("EXP001 formal checkpoints can only resume the formal experiment")
+        if any(checkpoint.is_relative_to(path) for path in formal_dirs):
+            parser.error("HOS LoRA formal checkpoints can only resume the formal experiment")
         if not all((checkpoint / name).is_file() for name in
                    ("trainer_state.json", "optimizer.pt", "scheduler.pt", "rng_state.pth", "adapter_model.safetensors")):
             parser.error(f"incomplete checkpoint: {checkpoint}")
         config["resume_from_checkpoint"] = str(checkpoint)
     elif Path(config["output_dir"]).exists() and any(Path(config["output_dir"]).iterdir()):
         parser.error("output already contains files; use --resume or choose an empty --output-dir")
-    checks = TrainingChecks(smoke, inspect_base, config, exp001=exp001)
+    checks = TrainingChecks(smoke, inspect_base, config, experiment_id=experiment_id)
     if config["dataset"] == CONTROL_NAME:
         with TemporaryDirectory(prefix="aprs-action-200-") as directory:
             restore_control(Path(directory), Path(config["dataset_dir"]) / "hos_train.jsonl")
             run_exp({**config, "dataset_dir": directory, "media_dir": directory}, callbacks=[checks])
+    elif exp003:
+        from .exp001 import write_json
+
+        output.mkdir(parents=True, exist_ok=True)
+        with (output / "smoke_config.json").open("x") as file:
+            json.dump(config, file, indent=2)
+        try:
+            run_exp(config, callbacks=[checks])
+            checks.write_report(config["output_dir"], started_at)
+        except Exception as error:
+            write_json(output / "smoke_report.json", {
+                **checks.exp003_metrics(), **getattr(checks, "base_report", {}), **checks.model_memory,
+                "status": "failed", "error": f"{type(error).__name__}: {error}", "loss_history": checks.losses,
+                "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
+                "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+            })
+            raise
+        return
     else:
         run_exp(config, callbacks=[checks])
     if smoke:

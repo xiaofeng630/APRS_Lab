@@ -1,4 +1,4 @@
-"""Local records and immutable output locations for the EXP001 BF16 LoRA run."""
+"""Local records and immutable output locations for HOS BF16 LoRA runs."""
 
 import json
 import os
@@ -89,12 +89,12 @@ def update_registry(root, status, *, experiment_id=EXPERIMENT_ID):
     return status
 
 
-def prepare(config):
+def prepare(config, *, experiment_id=EXPERIMENT_ID):
     root = Path(config["output_dir"])
     dataset_manifest(Path(config["dataset_dir"]))
     root.parent.mkdir(parents=True, exist_ok=True)
-    status = update_registry(root, "prepared")
-    print(f"{EXPERIMENT_ID} registry status: {status}", flush=True)
+    status = update_registry(root, "prepared", experiment_id=experiment_id)
+    print(f"{experiment_id} registry status: {status}", flush=True)
 
 
 @contextmanager
@@ -176,30 +176,30 @@ def interrupt(signum, frame):
     raise SystemExit(f"Training interrupted by signal {signum}.")
 
 
-def run_formal(config, resume, checks, train):
+def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
     signal.signal(signal.SIGTERM, interrupt)
     root = Path(config["output_dir"])
     root.parent.mkdir(parents=True, exist_ok=True)
-    with (root.parent / ".exp001.lock").open("a") as lock:
+    with (root.parent / f".{experiment_id.lower()}.lock").open("a") as lock:
         flock(lock, LOCK_EX | LOCK_NB)
         if resume:
             if (root / "final_adapter").exists():
-                raise ValueError("EXP001 already has a final adapter.")
+                raise ValueError(f"{experiment_id} already has a final adapter.")
             checkpoint = resume.resolve(strict=True)
             relative = checkpoint.relative_to(root / "checkpoints")
             if (len(relative.parts) != 2 or not relative.parts[0].startswith("attempt-")
                     or not complete_checkpoint(checkpoint)):
-                raise ValueError(f"Incomplete EXP001 checkpoint: {checkpoint}")
+                raise ValueError(f"Incomplete {experiment_id} checkpoint: {checkpoint}")
             metadata = json.loads((root / "metadata.json").read_text())
-            if metadata["status"] == "completed":
-                raise ValueError("EXP001 is already complete.")
+            if metadata["experiment_id"] != experiment_id or metadata["status"] == "completed":
+                raise ValueError(f"{experiment_id} needs an incomplete run of the same experiment to resume.")
         else:
             if root.exists():
-                raise FileExistsError(f"EXP001 already exists. Supply --resume with its complete checkpoint: {root}")
+                raise FileExistsError(f"{experiment_id} already exists. Supply --resume with its complete checkpoint: {root}")
             root.mkdir()
             for name in ("logs", "checkpoints", "metrics", "evaluation"):
                 (root / name).mkdir()
-            metadata = {"experiment_id": EXPERIMENT_ID, "training_method": "BF16 LoRA", "attempts": []}
+            metadata = {"experiment_id": experiment_id, "training_method": "BF16 LoRA", "attempts": []}
 
         existing = sorted((root / "checkpoints").glob("attempt-[0-9][0-9][0-9][0-9]"))
         attempt = f"attempt-{len(existing) + 1:04d}"
@@ -220,7 +220,7 @@ def run_formal(config, resume, checks, train):
         with capture_log(log):
             try:
                 metadata["status"] = "running"
-                update_registry(root, "running")
+                update_registry(root, "running", experiment_id=experiment_id)
                 record["git_commit"] = subprocess.check_output(
                     ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
                 revisions = {"versions": {name: version(name) for name in VERSIONS},
@@ -231,7 +231,7 @@ def run_formal(config, resume, checks, train):
                     if ({**saved, "output_dir": str(root)} != config
                             or json.loads((root / "dataset_manifest.json").read_text()) != manifest
                     or any(metadata.get(key) != value for key, value in revisions.items())):
-                        raise ValueError("EXP001 resume requires the original config, data, model and dependencies.")
+                        raise ValueError(f"{experiment_id} resume requires the original config, data, model and dependencies.")
                 else:
                     metadata.update(revisions, git_commit=record["git_commit"])
                     write_json(root / "dataset_manifest.json", manifest)
@@ -243,6 +243,8 @@ def run_formal(config, resume, checks, train):
                 write_json(root / "metadata.json", metadata)
                 train(effective, callbacks=[checks])
                 record["trainable_parameters"] = checks.trainable
+                if experiment_id == "EXP003":
+                    record.update(checks.base_report)
                 save_results(root, output, attempt, config)
                 record["status"] = "completed"
             except BaseException as error:
@@ -259,4 +261,4 @@ def run_formal(config, resume, checks, train):
                 write_json(metrics / "resources.json", record)
                 metadata["status"] = record["status"]
                 write_json(root / "metadata.json", metadata)
-                update_registry(root, record["status"])
+                update_registry(root, record["status"], experiment_id=experiment_id)

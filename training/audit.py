@@ -5,12 +5,12 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from .runtime import EXP001_CONFIG, inference_args, load_config, register_template, setup_local_runtime
+from .runtime import HOS_LORA_EXPERIMENTS, inference_args, load_config, register_template, setup_local_runtime
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", choices=("lora", EXP001_CONFIG), default="lora")
+    parser.add_argument("--config", choices=("lora", *HOS_LORA_EXPERIMENTS), default="lora")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     setup_local_runtime()
@@ -96,9 +96,9 @@ def main():
         print(split, report["splits"][split], flush=True)
     report["visual_token_counts"] = [{"rgb": rgb, "egosphere": memory, "samples": n}
                                      for (rgb, memory), n in sorted(counts.items())]
-    output = args.output or Path(config["output_dir"]).parent / (
-        "EXP001_token_audit.json" if args.config == EXP001_CONFIG else "token_audit.json"
-    )
+    experiment_id = HOS_LORA_EXPERIMENTS.get(args.config)
+    filename = f"{experiment_id}_token_audit.json" if experiment_id else "token_audit.json"
+    output = args.output or Path(config["output_dir"]).parent / filename
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
