@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
-import random
 import shutil
 
 import numpy as np
@@ -21,18 +20,18 @@ from memory.egosphere import EgoSphere
 from models.actions import parse_action
 from models.client import _image_part, _redact, _session
 from tests.aprs_visibility import EPS, box_angles, box_mask, fit_pose, frame_margin, frustum_planes, visible_fraction
-from tests.test_aprs_projection import DATASET, HFOV, VFOV, WIDTH, HEIGHT, SEED, render_view
+from tests.test_aprs_projection import DATASET, HFOV, VFOV, WIDTH, HEIGHT, render_view
 
 
 MODEL = "qwen4-max"
 OUTPUT = ROOT / "outputs/tests/aprs_teacher_trajectory"
 PROMPT = Path(__file__).with_name("aprs_teacher_step_prompt.txt")
-# Zero-based Parquet rows verified against the previous run's metadata.json files.
-PREVIOUS_ROWS = (1756, 2374, 6818)
-SAMPLE_COUNT = len(PREVIOUS_ROWS)
+# Zero-based rows from train.parquet.
+TEST_ROWS = (1756, 6818)
+SAMPLE_COUNT = len(TEST_ROWS)
 MAX_MOVES = 6
 REVISIT_DEG = 5
-MEMORY_SIZE = (1024, 512)
+MEMORY_SIZE = (1920, 960)
 YAW_DELTAS = (-90, -60, -45, -30, -15, 0, 15, 30, 45, 60, 90, 180)
 PITCH_DELTAS = (-60, -40, -30, -20, -10, 0, 10, 20, 30, 40, 60)
 
@@ -78,37 +77,23 @@ def parse_json(text):
 
 
 def sample_rows():
-    rows = list(enumerate(pq.read_table(DATASET / "data/train.parquet").to_pylist()))
-    random.Random(SEED).shuffle(rows)
-    seen, selected, exclusions = set(), [], []
-    for index, row in rows:
+    table = pq.read_table(DATASET / "data/train.parquet")
+    selected = []
+    for index in TEST_ROWS:
+        row = table.slice(index, 1).to_pylist()[0]
         path = row["image_path"]
-        reason = None
         keys = ("Pt_Theta", "Pt_Phi", "Box_X", "Box_Y", "Box_W", "Box_H")
         if not path or not (row["Description"] or "").strip() or not (DATASET / path).is_file():
-            reason = "missing instruction or image"
-        elif path in seen:
-            reason = "panorama already selected"
-        elif (any(row[key] is None or not math.isfinite(row[key]) for key in keys)
-              or abs(row["Pt_Theta"]) > 180 or abs(row["Pt_Phi"]) > 90):
-            reason = "invalid starting orientation or target box"
-        else:
-            try:
-                box = box_angles(row)
-                witness, reason = fit_pose(box)
-            except ValueError as error:
-                reason = str(error)
-            if reason is None:
-                selected.append((index, row, box, witness))
-                seen.add(path)
-                if len(selected) == SAMPLE_COUNT:
-                    indices = tuple(sample[0] for sample in selected)
-                    if indices != PREVIOUS_ROWS:
-                        raise ValueError(f"Expected prior Parquet rows {PREVIOUS_ROWS}, got {indices}")
-                    return selected, exclusions
-                continue
-        exclusions.append({"parquet_row_index": index, "image_path": path, "reason": reason})
-    raise ValueError(f"Found only {len(selected)} eligible annotations")
+            raise ValueError(f"Parquet row {index}: missing instruction or image")
+        if (any(row[key] is None or not math.isfinite(row[key]) for key in keys)
+                or abs(row["Pt_Theta"]) > 180 or abs(row["Pt_Phi"]) > 90):
+            raise ValueError(f"Parquet row {index}: invalid starting orientation or target box")
+        box = box_angles(row)
+        witness, reason = fit_pose(box)
+        if witness is None:
+            raise ValueError(f"Parquet row {index}: {reason}")
+        selected.append((index, row, box, witness))
+    return selected
 
 
 def save_input_image(path, rgb):
@@ -275,7 +260,7 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
     return result
 
 
-def summarize(output, results, exclusions):
+def summarize(output, results):
     usage = Counter()
     api_seconds = 0.0
     rows = []
@@ -308,11 +293,11 @@ def summarize(output, results, exclusions):
         })
     successes = sum(r["status"] == "stopped" for r in rows)
     final_coverages = [r["final_memory_coverage"] for r in rows if r["final_memory_coverage"] is not None]
-    summary = {"model": MODEL, "seed": SEED, "max_moves": MAX_MOVES,
+    summary = {"model": MODEL, "selected_rows": TEST_ROWS, "max_moves": MAX_MOVES,
+               "egosphere": {"width": MEMORY_SIZE[0], "height": MEMORY_SIZE[1]},
                "action_space": {"delta_theta": YAW_DELTAS, "delta_phi": PITCH_DELTAS},
                "camera": {"hfov_deg": HFOV, "vfov_deg": VFOV, "width": WIDTH, "height": HEIGHT},
                "successes": successes, "success_rate": successes / len(rows),
-               "excluded_candidates": len(exclusions), "exclusion_reasons": Counter(r["reason"] for r in exclusions),
                "moves": sum(r["moves"] for r in rows), "revisits": sum(r["revisits"] for r in rows),
                "immediate_backtracks": sum(r["immediate_backtracks"] for r in rows),
                "mean_final_memory_coverage": sum(final_coverages) / len(final_coverages) if final_coverages else None,
@@ -320,7 +305,9 @@ def summarize(output, results, exclusions):
     write_json(output / "summary.json", summary)
     lines = [
         "# APRS 教师闭环搜索实验 · 离散动作", "",
-        f"复用上一轮标注行号 {list(PREVIOUS_ROWS)}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
+        f"固定标注行号 {list(TEST_ROWS)}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
+        f"教师输入为 {WIDTH}×{HEIGHT} 当前 RGB 和 {MEMORY_SIZE[0]}×{MEMORY_SIZE[1]} EgoSphere。"
+        "EgoSphere 的 RGB 记忆和覆盖 Mask 直接在该尺寸上反投影。", "",
         f"几何停止 {successes}/{len(rows)}，"
         f"共执行 {summary['moves']} 次移动，重复视角 {summary['revisits']} 次，"
         f"即时往返 {summary['immediate_backtracks']} 次。",
@@ -333,9 +320,6 @@ def summarize(output, results, exclusions):
         "教师图像输入仅含当前 RGB 和截至当前观测的 EgoSphere。", "",
         "每帧覆盖率按 EgoSphere ERP 像素计。累计覆盖包含当前帧，新增覆盖以全景像素为分母。"
         "两种重叠率与视野新增比例以当前视野像素为分母，首帧没有上一视野。", "",
-        f"从固定顺序筛选时跳过 {len(exclusions)} 条候选。"
-        f"原因汇总 {dict(summary['exclusion_reasons'])}。"
-        " [筛选明细](sampling.json)", "",
     ]
     for r in rows:
         fractions = " → ".join(f"{value:.1%}" + ("（完整）" if full else "（未完整）" if value >= .9995 else "")
@@ -377,17 +361,16 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive")
     endpoint, key = remote_connection(args.api_config, args.base_url)
-    samples, exclusions = sample_rows()
+    samples = sample_rows()
     template = PROMPT.read_text(encoding="utf-8")
     args.output.mkdir(parents=True)
-    write_json(args.output / "sampling.json",
-               {"seed": SEED, "selected_rows": [s[0] for s in samples], "excluded": exclusions})
-    print(f"Selected {[s[0] for s in samples]}, excluded {len(exclusions)} candidates.", flush=True)
+    write_json(args.output / "sampling.json", {"selected_rows": TEST_ROWS})
+    print(f"Selected {TEST_ROWS}, EgoSphere {MEMORY_SIZE[0]}×{MEMORY_SIZE[1]}.", flush=True)
     with ThreadPoolExecutor(max_workers=SAMPLE_COUNT) as executor:
         futures = [executor.submit(run_task, args.output, number, sample, template, endpoint, key, args.timeout)
                    for number, sample in enumerate(samples, 1)]
         results = [future.result() for future in futures]
-    summarize(args.output, results, exclusions)
+    summarize(args.output, results)
     print(f"Summary: {args.output / 'summary.json'}\nReport: {args.output / 'report.md'}", flush=True)
     return int(any(result["status"] in ("error", "api_error", "invalid_action") for result in results))
 
