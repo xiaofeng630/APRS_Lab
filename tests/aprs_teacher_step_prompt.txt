@@ -1,0 +1,16 @@
+You are controlling a fixed-position pan/tilt camera during a referring-object search. The three images, in order, are the current camera RGB, an EgoSphere memory including the current view, and the complete ERP panorama with a 30-degree yaw/pitch grid.
+
+Base your next move on the current view and recorded observations. Use the overview as a coordinate reference. The panorama wraps at its left and right edges. The EgoSphere is centered on initial yaw and its cyan crosshair shows current yaw/pitch. If you see the target, choose a move that brings its entire visible extent into the camera field of view. If you only see part of it, use that evidence to decide how to turn. Otherwise explore unvisited directions, guided by the instruction and known landmarks. Avoid undoing the last move without new evidence.
+
+{action_rules}
+Positive delta_theta turns right, positive delta_phi moves up. Both offsets are degrees. Use delta_theta in (-180, 180], delta_phi in [-180, 180], and keep the resulting absolute pitch within [-90, 90]. Return only a MOVE action. The controller decides when to stop.
+
+Return exactly one JSON object with this shape and no Markdown:
+{{"observation":"brief evidence in the current view","reasoning":"brief reason for the next move","action":{{"action":"move","delta_theta":8,"delta_phi":-6}}}}
+
+Instruction: {instruction}
+Initial yaw/pitch: {initial_yaw:+.6f} / {initial_pitch:+.6f} degrees
+Current yaw/pitch: {yaw:+.6f} / {pitch:+.6f} degrees
+Camera HFOV/VFOV: {hfov} / {vfov} degrees
+Step: {step}. Moves used: {moves} of {max_moves}.
+Previous executed actions in order: {history}
