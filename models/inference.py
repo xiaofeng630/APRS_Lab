@@ -160,20 +160,26 @@ def build_messages(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: s
 
 
 def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str, *, pan: float, tilt: float,
-                 hfov: float, vfov: float, api_key: str | None = None, timeout: float = 120,
+                 hfov: float | None = None, vfov: float | None = None,
+                 api_key: str | None = None, timeout: float = 120,
                  model: str = MODEL_NAME, max_tokens: int | None = None, temperature: float = 0.0,
                  top_p: float | None = None, base_url: str | None = None,
-                 backend: str = "local", served_model: str | None = None) -> Inference:
+                 backend: str = "local", served_model: str | None = None,
+                 strict_response: bool = False) -> Inference:
     """发送按训练顺序排列的双图，返回原始响应和经过物理校验的动作。"""
     pan, tilt = _pose(pan, tilt)
-    if not (0 < hfov < 180 and 0 < vfov < 180 and math.isfinite(timeout) and timeout > 0):
-        raise ValueError("FOV 须在 (0°, 180°) 内，推理超时须为正的有限秒数")
+    if hfov is not None or vfov is not None:
+        if not (hfov is not None and vfov is not None and 0 < hfov < 180 and 0 < vfov < 180):
+            raise ValueError("水平及垂直 FOV 须同时提供且在 (0°, 180°) 内")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("推理超时须为正的有限秒数")
     endpoint, key = _connection(backend, base_url, api_key)
     messages = build_messages(current_rgb, egosphere_rgb, target, model=model)
     parameters = generation_parameters(model, max_tokens=max_tokens, temperature=temperature, top_p=top_p)
     requested_model = served_model or model
     actual_model, usage = requested_model, None
     content = reasoning = finish_reason = action = error_text = None
+    model_mismatch = response_received = response_accepted = False
     raw = ""
     with _session(key) as session:
         LOG.info("请求 SFT 模型 %s，端点 %s，目标 %s，生成参数 %s", requested_model, endpoint, target, parameters)
@@ -182,7 +188,7 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
             response = session.post(f"{endpoint}/chat/completions", timeout=timeout,
                                     json={"model": requested_model, "messages": messages, **parameters})
         except requests.RequestException as error:
-            if model == MODEL_NAME:
+            if model == MODEL_NAME and not strict_response:
                 raise
             error_text = _redact(str(error), key)
         finally:
@@ -194,18 +200,22 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                 payload = response.json()
                 reported_model = payload.get("model")
                 actual_model = reported_model or requested_model
+                model_mismatch = reported_model != requested_model
+                if model_mismatch:
+                    raise ValueError(f"请求模型为 {requested_model}，VLM 响应报告 {reported_model!r}")
                 usage = payload.get("usage")
                 choice = payload["choices"][0]
                 finish_reason = choice.get("finish_reason")
                 content = choice["message"].get("content")
+                response_received = True
                 block = (REASONING_BLOCK.match(content)
                          if model == SPATIAL_MODEL and isinstance(content, str) else None)
                 if block:
                     reasoning = block[1].strip()
-                if reported_model != requested_model:
-                    raise ValueError(f"请求模型为 {requested_model}，VLM 响应报告 {reported_model!r}")
-                if finish_reason != "stop" and not (model == MODEL_NAME and finish_reason is None):
+                if finish_reason != "stop" and not (model == MODEL_NAME and finish_reason is None
+                                                     and not strict_response):
                     raise ValueError(f"模型没有正常完成，finish_reason={finish_reason!r}")
+                response_accepted = True
                 answer = content
                 if model == SPATIAL_MODEL:
                     tagged_answer = ANSWER_BLOCK.fullmatch(content, block.end()) if block else None
@@ -215,10 +225,13 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                 action = parse_action(answer, pan=pan, tilt=tilt)
             except (ValueError, KeyError, IndexError, TypeError, AttributeError, requests.HTTPError) as error:
                 error_text = _redact(str(error), key)
-    if model == MODEL_NAME:
+    if model == MODEL_NAME and not strict_response:
         return Inference(actual_model, elapsed, raw, action, error_text, backend, usage)
     return Inference(actual_model, elapsed, raw, action, error_text, backend, usage, diagnostics={
         "content": _redact(content, key) if isinstance(content, str) else None,
         "reasoning": _redact(reasoning, key) if reasoning is not None else None,
         "finish_reason": finish_reason,
+        "response_received": response_received,
+        "response_accepted": response_accepted,
+        "model_mismatch": model_mismatch,
     })

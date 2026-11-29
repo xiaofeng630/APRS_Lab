@@ -9,6 +9,7 @@ APRS_Lab/
 ├── camera/hikvision.py         海康 HCNetSDK、PTZ、FOV、稳定 RGB 帧
 ├── memory/                    ERP 投影、EgoSphere 融合及覆盖
 ├── models/                    VLM 客户端、双图推理、动作校验
+├── evaluation/                HOS 离线评估、实机闭环和结果对比
 ├── data_builder/              HOS 转换、正式教师生成及续传
 ├── training/                  BF16、NF4 独立入口和共享 Qwen 模板
 ├── configs/                   训练配置及数据路径
@@ -18,6 +19,7 @@ APRS_Lab/
 │   └── spatial_sft/           Spatial-200、样本清单及教师生成记录
 ├── outputs/
 │   ├── training/              本机训练产物及正式实验注册表
+│   ├── evaluation/            按模型与运行保存的评估结果
 │   ├── spatial_supervision/   早期教师监督记录
 │   └── provenance/            本机校验与迁移记录
 ├── reports/                   历史基座评估汇总与最终试训报告
@@ -44,6 +46,66 @@ python -m pip install --no-deps --target .deps -r requirements-overlay.txt
 - `camera.hikvision.HikCamera` 接受主机、用户名、密码和端口，通过上下文管理器管理 SDK 会话。使用 `observe()` 同步 RGB、位姿和 FOV，`move_absolute()`、`move_relative()` 控制可见光通道 1 的 PTZ。通过构造参数 `sdk_dir` 或 `HIK_SDK_DIR` 配置 Linux x86_64 的海康 SDK。默认查找与项目同级的 `HCNetSDKV6.1.11.30_build20260805_linux64`。
 - `memory.projection.perspective_to_erp()` 计算透视图到 ERP 的反向采样。`EgoSphere(center_on_initial_pan=True)` 与训练坐标对齐。用 `update()` 累计取景，`render()` 生成带网格和轨迹的模型输入，`mask` 和 `coverage` 分别返回覆盖掩码与有效 ERP 像素比例。
 - `models.inference.check_service()` 检查端点和模型名，`infer_action()` 执行单步双图推理并校验回复。参数 `model` 选择训练协议，`served_model` 可以指定端点公布的不同模型名。默认本机端点为 `http://127.0.0.1:9001/v1`，可传 `base_url`。远程端点使用 HTTPS，可传 `backend="remote"` 和 `base_url`，或设置 `APRS_REMOTE_BASE_URL`。凭据通过 `ACTOR_API_KEY` 或 `DASHSCOPE_API_KEY` 设置。连续动作 yaw 正值向右，半圈使用 +180°，pitch 正值向上。
+
+## 模型评估
+
+### 部署 base 或 EXP001
+
+在单独的 vLLM 环境中从项目根目录执行。下面两条启动命令使用同一个端口，可按需择一运行。第二条同时提供基座和 EXP001，使用 Rank 64 的最终适配器。评估进程使用 `qwen_vl` 环境和已启动的服务。部署时为各模型使用同一个 `aprs_qwen3_vl` 模板、BF16 和 vLLM 解码默认配置，保留 Qwen3-VL 权重配套的图像处理器设置。客户端已按训练配置预缩放 RGB 和 EgoSphere，服务端负责视觉 Patch 对齐。使用独立的推理设备或服务环境，避免占用 EXP002 训练所用显卡。 [vLLM 服务参数](https://docs.vllm.ai/en/stable/cli/serve/) · [vLLM LoRA 部署文档](https://docs.vllm.ai/en/stable/features/lora/)
+
+```bash
+base_model=${APRS_MODEL_PATH:-/home/xiaofeng/models/Qwen3-VL-2B-Instruct}
+adapter="$PWD/outputs/training/EXP001_qwen3vl2b_hos_lora_r64/final_adapter"
+template="$PWD/evaluation/aprs_qwen3_vl.jinja"
+
+# 只提供基座
+vllm serve "$base_model" --host 127.0.0.1 --port 9001 \
+  --served-model-name Qwen3-VL-2B-Instruct --dtype bfloat16 --max-model-len 2048 \
+  --chat-template "$template" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --generation-config vllm
+
+# 同时提供基座和 EXP001
+vllm serve "$base_model" --host 127.0.0.1 --port 9001 \
+  --served-model-name Qwen3-VL-2B-Instruct --dtype bfloat16 --max-model-len 2048 \
+  --chat-template "$template" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --generation-config vllm \
+  --enable-lora --max-lora-rank 64 --lora-modules "aprs-exp001=$adapter"
+```
+
+EXP002 完成后可用其 `final_model/` 替换基座启动命令的权重路径，并将服务名设为 `aprs-exp002`。自定义动作模型用 `--model <标识> --served-model <服务名>`，三个预设也可覆盖 `--served-model`。评估先检查 `/models`，逐条核对响应的模型 ID。服务别名与实际权重的对应关系由部署方提供，可用 `--model-revision` 记录权重版本或校验值。指定其他端点用 `--base-url <地址>/v1`。本地模式使用回环地址，远程模式用 `--backend remote` 和 HTTPS。API 密钥可通过 `APRS_EVAL_API_KEY` 设置。
+
+### HOS 离线评估
+
+```bash
+conda activate qwen_vl
+python -m evaluation.offline --model base --limit 3
+python -m evaluation.offline --model base
+python -m evaluation.offline --model exp001
+python -m evaluation.compare --models base exp001
+```
+
+默认使用注册表的 321 条 Test，`--split val` 使用 287 条 Val。`--limit N` 取清单开头的 N 条作为快测。输入使用原清单的位姿、RGB、EgoSphere 和指令。输出到 `outputs/evaluation/<模型>/offline/<运行 ID>/`，包含 `predictions.jsonl` 和 `summary.json`。逐条记录专家动作、模型原始响应、动作、请求耗时及错误。摘要记录清单 SHA-256、实际输入图片的有序指纹、模板、解码参数和各指标的分子与分母。
+
+- JSON 合法率是正常结束且符合严格动作 JSON 契约的回复数除以已处理样本数。通过位姿校验的可执行动作另计可执行率。
+- 动作类型准确率以全部已处理样本为分母。无可执行动作计错。Yaw 和 Pitch MAE 只在专家与可执行预测均为 Move 的样本上计算。Yaw 取环绕后的最短角差，Pitch 取绝对角差。
+- Stop Precision 的分母是可执行预测中的 Stop，Stop Recall 的分母是专家标注中的全部 Stop。两者的分子均为正确预测的 Stop。
+- 平均推理耗时从发起 HTTP 请求计至收到响应或请求失败，包含计时的失败请求。零分母显示为空。响应模型不匹配或输入读取失败会保留已处理记录，并把整次运行标为失败。
+
+### 实机评估
+
+设置 `HIK_CAMERA_HOST`、`HIK_CAMERA_USER`、`HIK_CAMERA_PASSWORD`。按相机环境设置 `HIK_SDK_DIR`，并将可见光相机置于 1×。省略 `--initial-pt` 时由当前稳定姿态起步。`--scene` 应标识同一台相机下的同一场景和目标布置。
+
+```bash
+python -m evaluation.live --model base --target "寻找矿泉水瓶" \
+  --scene lab-bottle-01 --initial-pt 0 0 --max-steps 20
+python -m evaluation.live --model exp001 --target "寻找矿泉水瓶" \
+  --scene lab-bottle-01 --initial-pt 0 0 --max-steps 20
+python -m evaluation.compare --mode live --models base exp001
+```
+
+每轮读取稳定 RGB 和实际 PTZ，更新以首帧 yaw 为中心的 EgoSphere，执行校验通过的连续双轴 PT。每步保存 RGB、EgoSphere、位姿、响应和动作。达到搜索步数上限且最后一步为 Move 时，额外保留移动后的最终观测。累计转动取成功到位前后的最短 yaw 差绝对值与 pitch 差绝对值，并分别汇报两轴。重访指与任一之前观测的两轴角差均不超过 `--revisit-deg`，默认 2°。实机摘要保存最终覆盖率、结束原因、模型是否 Stop 和独立的人工结果。在交互终端查看最终 RGB 后输入 `y` 或 `n`，回车或 `--no-confirm` 留空。
+
+对比默认读取每个模型在所选模式下的最新运行，也可用 `--run-ids` 按模型顺序选定历史运行。仅接受完成的运行。离线要求划分、样本、图片指纹和评估设置一致。实机还要求场景、目标、相机、初始实际 PTZ、FOV 及分辨率等设置一致。对比只读结果，在 `outputs/evaluation/comparisons/<运行 ID>/` 写入 CSV 和带源运行记录的 JSON。
 
 ## 数据构建
 

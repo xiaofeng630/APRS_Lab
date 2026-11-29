@@ -1,0 +1,19 @@
+{%- for message in messages %}
+    {{- '<|im_start|>' ~ message.role ~ '\n' }}
+    {%- if message.content is string %}
+        {{- message.content }}
+    {%- else %}
+        {%- for part in message.content %}
+            {%- if part.type in ['image', 'image_url'] %}
+                {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
+            {%- elif part.type == 'text' %}
+                {{- part.text }}
+            {%- else %}
+                {{- raise_exception('Unsupported APRS message content') }}
+            {%- endif %}
+        {%- endfor %}
+    {%- endif %}
+    {{- '<|im_end|>' }}
+    {%- if message.role != 'assistant' %}{{- '\n' }}{%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}{{- '<|im_start|>assistant\n' }}{%- endif %}
