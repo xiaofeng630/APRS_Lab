@@ -16,7 +16,7 @@ from PIL import Image
 
 from camera.hikvision import Observation, pan_delta
 from configs.paths import ROOT
-from data_builder.teacher import FIXED_CAMERA, MOVE_RULE, YAW_RULE, accumulate, call_teacher, remote_connection
+from data_builder.teacher import FIXED_CAMERA, accumulate, call_teacher, remote_connection
 from memory.egosphere import EgoSphere
 from models.actions import parse_action
 from models.client import _image_part, _redact, _session
@@ -33,6 +33,8 @@ SAMPLE_COUNT = len(PREVIOUS_ROWS)
 MAX_MOVES = 6
 REVISIT_DEG = 5
 MEMORY_SIZE = (1024, 512)
+YAW_DELTAS = (-90, -60, -45, -30, -15, 0, 15, 30, 45, 60, 90, 180)
+PITCH_DELTAS = (-60, -40, -30, -20, -10, 0, 10, 20, 30, 40, 60)
 
 
 def write_json(path, value):
@@ -127,6 +129,34 @@ def close_pose(first, second):
     return abs(pan_delta(first[0], second[0])) <= REVISIT_DEG and abs(first[1] - second[1]) <= REVISIT_DEG
 
 
+def parse_move(action):
+    action = parse_action(json.dumps(action, allow_nan=False))
+    if action["action"] != "move":
+        raise ValueError("teacher must return MOVE")
+    yaw, pitch = action["delta_theta"], action["delta_phi"]
+    if yaw not in YAW_DELTAS or pitch not in PITCH_DELTAS:
+        raise ValueError(f"MOVE ({yaw}, {pitch}) is outside the discrete action space")
+    if yaw == pitch == 0:
+        raise ValueError("MOVE cannot have both offsets zero")
+    return action
+
+
+def coverage_metrics(current, previous, history):
+    current_count = np.count_nonzero(current)
+    history_count = np.count_nonzero(history)
+    known_count = np.count_nonzero(current & history)
+    new_count = current_count - known_count
+    return {
+        "memory_coverage_before": history_count / history.size,
+        "memory_coverage": (history_count + new_count) / history.size,
+        "new_panorama_coverage": new_count / history.size,
+        "previous_view_overlap": np.count_nonzero(current & previous) / current_count
+        if previous is not None and current_count else None,
+        "historical_view_overlap": known_count / current_count if current_count else None,
+        "new_view_fraction": new_count / current_count if current_count else None,
+    }
+
+
 def run_task(output, number, sample, template, endpoint, key, timeout):
     index, row, box, witness = sample
     source = DATASET / row["image_path"]
@@ -156,20 +186,24 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
         memory = EgoSphere(*MEMORY_SIZE, center_on_initial_pan=True)
         mask = box_mask(box, math.radians(initial_yaw), *MEMORY_SIZE)
         history = []
+        previous_mask = None
         with _session(key) as session:
             for step in range(1, MAX_MOVES + 2):
                 folder = directory / f"step-{step:02d}"
                 folder.mkdir()
                 rgb, _, _ = render_view(pixels, yaw, pitch)
                 poses = memory.trajectory
+                history_mask = memory.mask
                 _, current_mask = memory.update(observation(rgb, yaw, pitch, step))
+                coverage = coverage_metrics(current_mask, previous_mask, history_mask)
+                previous_mask = current_mask
                 planes = frustum_planes(math.radians(yaw), math.radians(pitch))
                 margin = frame_margin(box, planes)
                 fully = margin >= -EPS
                 state = {"step": step, "yaw_deg": yaw, "pitch_deg": pitch,
                          "box_visible_fraction": 1.0 if fully else visible_fraction(box, mask, current_mask, planes),
                          "box_fully_visible": fully, "containment_margin": margin,
-                         "memory_coverage": memory.coverage,
+                         **coverage,
                          "revisit": any(close_pose((yaw, pitch), pose) for pose in poses),
                          "immediate_backtrack": (len(poses) >= 2 and close_pose((yaw, pitch), poses[-2])
                                                  and not close_pose((yaw, pitch), poses[-1])),
@@ -179,7 +213,8 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                 memory_part = save_input_image(folder / "egosphere.png", memory.render())
                 print(f"{tag} step {step:02d} yaw/pitch={yaw:+.2f}/{pitch:+.2f}° "
                       f"box={state['box_visible_fraction']:.2%} full={fully} "
-                      f"coverage={memory.coverage:.2%} revisit={state['revisit']}", flush=True)
+                      f"coverage={state['memory_coverage']:.2%} "
+                      f"new={state['new_panorama_coverage']:.2%} revisit={state['revisit']}", flush=True)
                 if fully:
                     state.update(action={"action": "stop"}, action_source="geometry")
                     write_json(folder / "action.json", state["action"])
@@ -188,7 +223,8 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                     result["status"] = "move_limit"
                 else:
                     prompt = template.format(
-                        action_rules=f"{FIXED_CAMERA} {MOVE_RULE} {YAW_RULE}",
+                        fixed_camera=FIXED_CAMERA,
+                        yaw_deltas=", ".join(map(str, YAW_DELTAS)), pitch_deltas=", ".join(map(str, PITCH_DELTAS)),
                         instruction=row["Description"], initial_yaw=initial_yaw, initial_pitch=initial_pitch,
                         yaw=yaw, pitch=pitch, hfov=HFOV, vfov=VFOV, step=step, moves=result["moves"],
                         max_moves=MAX_MOVES, history=json.dumps(history, separators=(",", ":")),
@@ -209,9 +245,7 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
                             reply = read_decision(api.pop("analysis"))
                             action = reply["action"]
                             state.update(teacher_decision=reply, action_source="teacher")
-                            action = parse_action(json.dumps(action, allow_nan=False))
-                            if action["action"] != "move":
-                                raise ValueError("teacher must return MOVE")
+                            action = parse_move(action)
                             next_yaw = pan_delta(yaw + action["delta_theta"], 0)
                             next_pitch = pitch + action["delta_phi"]
                             state["commanded_yaw_pitch_deg"] = [next_yaw, next_pitch]
@@ -259,6 +293,12 @@ def summarize(output, results, exclusions):
             "box_visible_fractions": [frame["box_visible_fraction"] for frame in frames],
             "box_fully_visible_by_step": [frame["box_fully_visible"] for frame in frames],
             "memory_coverage_by_step": [frame["memory_coverage"] for frame in frames],
+            "coverage_metrics_by_step": [
+                {key: frame[key] for key in ("step", "memory_coverage_before", "memory_coverage",
+                                             "new_panorama_coverage", "previous_view_overlap",
+                                             "historical_view_overlap", "new_view_fraction")}
+                for frame in frames
+            ],
             "final_memory_coverage": frames[-1]["memory_coverage"] if frames else None,
             "stop_yaw_pitch_deg": [frames[-1]["yaw_deg"], frames[-1]["pitch_deg"]]
             if result["status"] == "stopped" else None,
@@ -269,6 +309,7 @@ def summarize(output, results, exclusions):
     successes = sum(r["status"] == "stopped" for r in rows)
     final_coverages = [r["final_memory_coverage"] for r in rows if r["final_memory_coverage"] is not None]
     summary = {"model": MODEL, "seed": SEED, "max_moves": MAX_MOVES,
+               "action_space": {"delta_theta": YAW_DELTAS, "delta_phi": PITCH_DELTAS},
                "camera": {"hfov_deg": HFOV, "vfov_deg": VFOV, "width": WIDTH, "height": HEIGHT},
                "successes": successes, "success_rate": successes / len(rows),
                "excluded_candidates": len(exclusions), "exclusion_reasons": Counter(r["reason"] for r in exclusions),
@@ -278,7 +319,7 @@ def summarize(output, results, exclusions):
                "api_seconds": round(api_seconds, 3), "usage": usage, "tasks": rows}
     write_json(output / "summary.json", summary)
     lines = [
-        "# APRS 教师闭环搜索实验", "",
+        "# APRS 教师闭环搜索实验 · 离散动作", "",
         f"复用上一轮标注行号 {list(PREVIOUS_ROWS)}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
         f"几何停止 {successes}/{len(rows)}，"
         f"共执行 {summary['moves']} 次移动，重复视角 {summary['revisits']} 次，"
@@ -290,6 +331,8 @@ def summarize(output, results, exclusions):
         "STOP 只衡量几何完整取景。"
         "重复视角按 yaw 和 pitch 分别在 5° 内统计。"
         "教师图像输入仅含当前 RGB 和截至当前观测的 EgoSphere。", "",
+        "每帧覆盖率按 EgoSphere ERP 像素计。累计覆盖包含当前帧，新增覆盖以全景像素为分母。"
+        "两种重叠率与视野新增比例以当前视野像素为分母，首帧没有上一视野。", "",
         f"从固定顺序筛选时跳过 {len(exclusions)} 条候选。"
         f"原因汇总 {dict(summary['exclusion_reasons'])}。"
         " [筛选明细](sampling.json)", "",
@@ -311,6 +354,16 @@ def summarize(output, results, exclusions):
         ])
         if r["error"]:
             lines.extend([f"错误 `{r['error']}`", ""])
+        for label, key in (
+            ("全景新增覆盖", "new_panorama_coverage"),
+            ("与上一视野重叠", "previous_view_overlap"),
+            ("与全部历史重叠", "historical_view_overlap"),
+            ("视野内未观测部分", "new_view_fraction"),
+        ):
+            values = [frame[key] for frame in r["coverage_metrics_by_step"]]
+            sequence = " → ".join(f"{value:.2%}" if value is not None else "—" for value in values)
+            lines.append(f"- {label} {sequence or '无'}。")
+        lines.append("")
     (output / "report.md").write_text("\n".join(lines), encoding="utf-8")
 
 
