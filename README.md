@@ -220,7 +220,13 @@ python -m training.train_lora smoke --config "$exp_config" --lora-rank 64
 
 三个 Rank 的 Alpha 依次为 32、64、64。结果写入 `outputs/training/EXP003_qwen3vl4b_hos_lora_r<rank>-smoke/`。`smoke_report.json` 记录参数量与可训练比例、模型就绪时的显存、训练和验证阶段的 PyTorch 显存峰值、每次 optimizer 更新耗时、Loss、梯度范数、序列长度及 RGB／EgoSphere Token 数。序列触及上限会使检查失败，报告保留已观察到的样本和错误。`status: passed` 要求两步均跑满梯度累积、检查到权重更新、通过小规模验证，并在 GPU 上重载最终 Adapter 逐张量核对。重跑可传 `--output-dir` 指向新的空目录。
 
-`python -m training.train_lora prepare --config "$exp_config"` 将 EXP003 登记到实验注册表。Token 审计可运行 `python -m training.audit --config "$exp_config"`。正式配置默认 Rank 64、Alpha 64，逐 Epoch 评估并保留可续训的 Adapter Checkpoint，最终适配器发布到 `outputs/training/EXP003_qwen3vl4b_hos_lora_r64/final_adapter/`。正式训练的 Warmup Ratio 为 `0.03`。
+`python -m training.train_lora prepare --config "$exp_config"` 将 EXP003 登记到实验注册表。Token 审计可运行 `python -m training.audit --config "$exp_config"`。正式训练使用完整的 `hos_train` 和 `hos_val`，保留 `hos_test` 供离线评估。Rank 64、Alpha 64，Warmup Ratio `0.03`，共 3 Epoch、810 次优化器更新。每 90 次更新进行一次周期验证，第 270、540、810 步各保留一个可续训的 Adapter Checkpoint。
+
+```bash
+python -m training.train_lora train --config exp003_qwen3vl4b_hos_lora
+```
+
+正式目录为 `outputs/training/EXP003_qwen3vl4b_hos_lora_r64/`。日志保存在 `logs/`，Loss 曲线、训练和验证汇总及峰值显存在 `metrics/attempt-*/`，实验元数据和数据清单在正式目录下，最终适配器发布到 `final_adapter/`。续训时传 `--resume` 及 `checkpoints/attempt-*/checkpoint-<step>` 对应的完整路径，续训会创建新的尝试目录。
 
 评估服务使用配套的 4B 基座和 `aprs_qwen3_vl` 模板。服务发布 `Qwen3-VL-4B-Instruct` 和 `aprs-exp003` 后，可运行 `python -m evaluation.offline --model base4b`、`python -m evaluation.offline --model exp003`，再用 `python -m evaluation.compare --models base4b exp003` 对比。实机评估也接受 `--model exp003`。评估某次试训 Adapter 时，可用 `--served-model` 指定该 Adapter 的服务名，并用 `--model-revision` 标注 Rank 或 Checkpoint。
 
