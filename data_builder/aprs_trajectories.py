@@ -6,15 +6,17 @@ from hashlib import sha256
 import json
 import math
 from pathlib import Path
+from tempfile import mkdtemp
 
 import pyarrow.parquet as pq
 
 from .aprs_search import (
-    DEFAULT_MODEL, HEIGHT, HFOV, MAX_MOVES, MEMORY_SIZE, PITCH_DELTAS, PROMPT,
-    STOP_VISIBLE_FRACTION, VFOV, WIDTH, YAW_DELTAS, request_once, run_search,
+    HEIGHT, HFOV, MAX_MOVES, MEMORY_SIZE, PITCH_DELTAS, PROMPT,
+    STOP_VISIBLE_FRACTION, VFOV, WIDTH, YAW_DELTAS, run_search,
 )
 from .aprs_visibility import box_angles
-from .teacher import accumulate, atomic_write, json_line, lock_directory, remote_connection
+from .teacher import accumulate, atomic_write, json_line, lock_directory
+from .token_plan import BASE_URL, MODEL as DEFAULT_MODEL, prompt_key, stream_step, token_plan_client
 
 SOURCE = Path("/home/xiaofeng/datasets/APRS_dataset")
 OUTPUT = Path("/home/xiaofeng/datasets/APRS_Trajectories")
@@ -30,70 +32,15 @@ def read(path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def provider_details(raw, record):
-    if raw is None:
-        record["kind"] = "timeout" if (record.get("error") or "").endswith("Timeout") else "transport"
-        return
-    try:
-        payload = json.loads(raw)
-    except ValueError:
-        payload = {}
-    if not isinstance(payload, dict):
-        payload = {}
-    reasoning = []
-
-    def collect(value):
-        if isinstance(value, dict):
-            if value.get("reasoning_content") is not None:
-                reasoning.append(value["reasoning_content"])
-            for part in value.values():
-                collect(part)
-        elif isinstance(value, list):
-            for part in value:
-                collect(part)
-
-    collect(payload)
-    if reasoning:
-        record["reasoning_content"] = reasoning
-    if isinstance(payload.get("output"), list):
-        items = [item for item in payload["output"] if isinstance(item, dict) and item.get("type") == "reasoning"]
-        if items:
-            record["provider_reasoning"] = items
-
-    status = record.get("http_status")
-    error = payload.get("error")
-    if not error and record.get("error"):
-        error = {key: payload[key] for key in ("code", "message") if key in payload}
-    if error:
-        record["provider_error"] = error
-    # Match non-success error payloads only. A successful model can mention these words.
-    words = str(error).lower().replace("_", "").replace("-", "").replace(" ", "")
-    if record.get("error") and (status == 402 or any(term in words for term in (
-        "insufficientbalance", "insufficientquota", "balanceinsufficient", "quotaexceeded",
-        "quotaexhausted", "arrearage", "overdue", "freequota", "余额不足", "欠费", "额度耗尽",
-    ))):
-        record["kind"] = "quota"
-    elif status == 429:
-        record["kind"] = "rate_limited"
-    elif status == 408:
-        record["kind"] = "timeout"
-    elif status in (401, 403, 404):
-        record["kind"] = "service_rejected"
-    elif record.get("error"):
-        record["kind"] = "response_error"
-
-
 class RequestJournal:
-    def __init__(self, directory, endpoint, key, timeout, timeout_retries, retry_timeouts):
+    def __init__(self, directory, client, key, timeout):
         self.directory = directory
-        self.endpoint = endpoint
+        self.client = client
         self.key = key
         self.timeout = timeout
-        self.timeout_retries = timeout_retries
-        self.retry_timeouts = retry_timeouts
         self.calls = sum(1 for _ in directory.glob("step-*/request-*.json"))
 
-    def __call__(self, session, folder, body):
+    def __call__(self, _session, folder, body):
         fingerprint = sha256(json_line(body).encode()).hexdigest()
         files = sorted(folder.glob("request-*.json"))
         saved = [read(path) for path in files]
@@ -102,33 +49,25 @@ class RequestJournal:
         if any(attempt["state"] == "started" for attempt in saved):
             return {"model": body["model"], "requested": False, "usage": None, "elapsed_seconds": None,
                     "kind": "interrupted", "error": "Request outcome unknown after interruption; not resent"}
-        last = saved[-1]["record"] if saved else None
-        if last is not None and last.get("kind") not in ("timeout", *PAUSE_KINDS):
+        if saved and (saved[-1]["record"].get("kind") not in PAUSE_KINDS or self.calls >= MAX_MOVES):
             return self.restore(folder, saved[-1])
+        if self.calls >= MAX_MOVES:
+            return {"model": body["model"], "requested": False, "usage": None, "elapsed_seconds": None,
+                    "kind": "budget_exhausted", "error": f"Reached the {MAX_MOVES}-request budget"}
 
-        timeout_count = sum(attempt["record"].get("kind") == "timeout" for attempt in saved)
-        allowance = 1 + self.timeout_retries
-        if not self.retry_timeouts:
-            allowance -= timeout_count
-        while self.calls < MAX_MOVES and allowance > 0:
-            path = folder / f"request-{len(saved) + 1:02d}.json"
-            attempt = {"state": "started", "request_sha256": fingerprint, "model": body["model"],
-                       "timeout_seconds": self.timeout, "timeout_retries": self.timeout_retries}
-            save(path, attempt)
-            self.calls += 1
-            record, raw = request_once(session, self.endpoint, self.key, body, self.timeout)
-            provider_details(raw, record)
-            attempt.update(state="finished", record=record, raw_response=raw)
-            save(path, attempt)
-            saved.append(attempt)
-            allowance -= 1
-            if record.get("kind") != "timeout":
-                break
-            print(f"{self.directory.name}/{folder.name} timeout ({self.calls}/{MAX_MOVES} API calls)", flush=True)
-        if saved:
-            return self.restore(folder, saved[-1])
-        return {"model": body["model"], "requested": False, "usage": None, "elapsed_seconds": None,
-                "kind": "budget_exhausted", "error": f"Reached the {MAX_MOVES}-request budget"}
+        path = folder / f"request-{len(saved) + 1:02d}.json"
+        attempt = {"state": "started", "request_sha256": fingerprint, "model": body["model"],
+                   "timeout_seconds": self.timeout, "timeout_retries": 0}
+        save(path, attempt)
+        self.calls += 1
+        record, raw = stream_step(self.client, f"{self.directory.name}/{folder.name}", body, self.key)
+        if record["reasoning_content"]:
+            record["reasoning_content"] = [record["reasoning_content"]]
+        else:
+            record.pop("reasoning_content")
+        attempt.update(state="finished", record=record, raw_response=raw)
+        save(path, attempt)
+        return self.restore(folder, attempt)
 
     @staticmethod
     def restore(folder, attempt):
@@ -146,25 +85,37 @@ def task_name(index):
 
 def scan_tasks(split_dir):
     tasks = {}
-    for bucket in BUCKETS:
+    for bucket in ("success", "pending", "failed", "timed_out"):
         for directory in sorted((split_dir / bucket).glob("row-*")):
             index = int(directory.name.removeprefix("row-"))
+            previous = tasks.get(index)
+            if previous and previous[1]["status"] == "success":
+                continue
             marker = directory / "task.json"
             if marker.exists():
                 record = read(marker)
-                expected = split_dir / record["status"] / directory.name
-                if expected != directory:
-                    if expected.exists():
-                        raise ValueError(f"Duplicate task directory: {expected}")
-                    directory.rename(expected)
-                    directory = expected
             elif bucket == "pending":
                 record = {"status": "pending"}
             else:
                 raise ValueError(f"Missing task record: {marker}")
-            previous = tasks.get(index)
-            if previous is not None and previous[0] != directory:
-                raise ValueError(f"Duplicate task row: {index}")
+            if bucket == "success" and record["status"] != "success":
+                raise ValueError(f"Invalid success marker: {marker}")
+            if previous:
+                if previous[0] == directory:
+                    continue
+                if previous[1].get("retry_priority") and bucket in ("failed", "timed_out"):
+                    continue
+                if previous[1] != {"status": "pending"}:
+                    raise ValueError(f"Duplicate task row: {index}")
+                # A crash can leave an empty pending folder before its retry marker is saved.
+                if any(previous[0].iterdir()):
+                    raise ValueError(f"Duplicate task row: {index}")
+            expected = split_dir / record["status"] / directory.name
+            if expected != directory:
+                if expected.exists():
+                    raise ValueError(f"Duplicate task directory: {expected}")
+                directory.rename(expected)
+                directory = expected
             tasks[index] = directory, record
     return tasks
 
@@ -188,7 +139,7 @@ def generation_config(model, template, endpoint):
         "egosphere": {"width": MEMORY_SIZE[0], "height": MEMORY_SIZE[1]},
         "action_space": {"delta_theta": list(YAW_DELTAS), "delta_phi": list(PITCH_DELTAS)},
         "max_api_calls": MAX_MOVES, "stop_visible_fraction": STOP_VISIBLE_FRACTION,
-        "enable_thinking": True, "reasoning": {"summary": "auto"},
+        "enable_thinking": True, "api": "chat/completions", "stream": True, "max_retries": 0,
     }
 
 
@@ -198,6 +149,7 @@ def finish_task(split_dir, split, index, directory, result):
     kind = (api or {}).get("kind")
     usage = Counter(requests=0, responses_with_usage=0, requests_without_usage=0)
     elapsed = 0.0
+    models = set()
     for path in sorted(directory.glob("step-*/request-*.json")):
         attempt = read(path)
         record = attempt.get("record")
@@ -206,6 +158,8 @@ def finish_task(split_dir, split, index, directory, result):
             usage["requests_without_usage"] += 1
         else:
             accumulate(usage, record)
+            if record.get("response_model"):
+                models.add(record["response_model"])
             elapsed += record["elapsed_seconds"] or 0
     if result["status"] == "stopped":
         status = "success"
@@ -219,10 +173,15 @@ def finish_task(split_dir, split, index, directory, result):
         "id": f"{split}:{index}", "split": split, "parquet_row_index": index, "status": status,
         "outcome": result["status"], "error": result["error"], "failure_kind": kind,
         "moves": result["moves"], "usage": dict(usage), "api_seconds": round(elapsed, 3),
+        "models": sorted(models),
         "review_status": result["review_status"],
         "max_visible_fraction": max((f["box_visible_fraction"] for f in frames), default=None),
     }
-    save(directory / "trajectory.json", {**result, "id": state["id"], "split": split})
+    marker = directory / "task.json"
+    if status == "pending" and marker.exists() and (priority := read(marker).get("retry_priority")):
+        state["retry_priority"] = priority
+    save(directory / "trajectory.json", {**result, "id": state["id"], "split": split,
+                                         "models": state["models"]})
     save(directory / "task.json", state)
     destination = split_dir / status / directory.name
     if destination != directory:
@@ -230,22 +189,39 @@ def finish_task(split_dir, split, index, directory, result):
     return destination, state
 
 
-def choose_rows(row_count, tasks, rows, batch_size, retry_timeouts):
-    if rows:
-        candidates = list(dict.fromkeys(rows))
-    else:
-        candidates = sorted(tasks)
-        if not retry_timeouts:
-            candidates.extend(index for index in range(row_count) if index not in tasks)
-    target = "timed_out" if retry_timeouts else "pending"
-    selected = []
+def choose_rows(row_count, tasks, rows, batch_size):
+    candidates = list(dict.fromkeys(rows)) if rows else range(row_count)
+    eligible = []
     for index in candidates:
         _, record = tasks.get(index, (None, {"status": "pending"}))
-        if record["status"] == target and record.get("usage", {}).get("requests", 0) < MAX_MOVES:
-            selected.append(index)
-            if len(selected) == batch_size:
-                break
-    return selected
+        status = record["status"]
+        if status == "success":
+            continue
+        if status in ("failed", "timed_out"):
+            priority = 1
+        elif record.get("usage", {}).get("requests", 0) >= MAX_MOVES:
+            continue
+        else:
+            priority = record.get("retry_priority", 3 if index in tasks else 4)
+        eligible.append((priority, index))
+    return [index for _, index in sorted(eligible, key=lambda item: item[0])[:batch_size]]
+
+
+def start_task(split_dir, index, tasks):
+    name = task_name(index)
+    directory = split_dir / "pending" / name
+    directory.mkdir(exist_ok=True)
+    if index in tasks and tasks[index][1]["status"] in ("failed", "timed_out"):
+        save(directory / "task.json", {"status": "pending", "retry_priority": 1})
+    # Once the pending marker is durable, move any prior failure out of the active buckets.
+    for bucket in ("failed", "timed_out"):
+        previous = split_dir / bucket / name
+        if previous.exists():
+            history = split_dir / ".retry-history"
+            history.mkdir(exist_ok=True)
+            archive = Path(mkdtemp(prefix=f"{name}-", dir=history))
+            previous.rename(archive / bucket)
+    return directory
 
 
 def run(args):
@@ -269,52 +245,49 @@ def run(args):
             save(source_record, origin)
 
         tasks = scan_tasks(split_dir)
-        queue = choose_rows(table.num_rows, tasks, args.row, args.batch_size, args.retry_timeouts)
+        queue = choose_rows(table.num_rows, tasks, args.row, args.batch_size)
         progress(split_dir, args.split, table.num_rows, tasks)
         if not queue:
             print("No eligible tasks. No teacher requests sent.", flush=True)
             return 0
-        endpoint, key = remote_connection(args.api_config, args.base_url)
+        key = prompt_key()
         template = PROMPT.read_text(encoding="utf-8")
-        config = generation_config(args.model, template, endpoint)
+        config = generation_config(args.model, template, BASE_URL)
+        config["timeout_seconds"] = args.timeout
         print(f"{args.split} rows {queue} · {args.model}", flush=True)
-        for index in queue:
-            directory, state = tasks.get(index, (split_dir / "pending" / task_name(index), {"status": "pending"}))
-            directory.mkdir(exist_ok=True)
-            config_path = directory / "configuration.json"
-            if config_path.exists() and read(config_path) != config:
-                raise ValueError(f"{args.split}:{index} must resume with its original model, endpoint and prompt")
-            if not config_path.exists():
-                save(config_path, config)
-            if state["status"] == "timed_out":
-                save(directory / "task.json", {**state, "status": "pending"})
-                pending = split_dir / "pending" / directory.name
-                directory.rename(pending)
-                directory = pending
-            row = table.slice(index, 1).to_pylist()[0]
-            journal = RequestJournal(directory, endpoint, key, args.timeout, args.timeout_retries,
-                                     args.retry_timeouts)
-            try:
-                if not row["image_path"] or not row["Description"] or not (source / row["image_path"]).is_file():
-                    raise ValueError("Missing image or instruction")
-                yaw, pitch = row["Pt_Theta"], row["Pt_Phi"]
-                if yaw is None or pitch is None or not (-180 <= yaw <= 180 and -90 <= pitch <= 90):
-                    raise ValueError("Invalid initial camera orientation")
-                box = box_angles(row)
-            except (TypeError, ValueError) as error:
-                save(directory / "metadata.json", row)
-                result = {"steps": [], "status": "invalid_annotation", "error": str(error),
-                          "moves": 0, "review_status": None}
-            else:
-                result = run_search(directory, index + 1, row, box, template, key, args.model, journal,
-                                    dataset=source, index=index, tag=f"[{args.split}:{index}]")
-            tasks[index] = finish_task(split_dir, args.split, index, directory, result)
-            _, state = tasks[index]
-            progress(split_dir, args.split, table.num_rows, tasks)
-            print(f"{state['id']} {state['status']} | {state['usage']['requests']} API calls", flush=True)
-            if state["failure_kind"] in PAUSE_KINDS:
-                print(f"Paused batch: {state['failure_kind']}. Remaining rows were not requested.", flush=True)
-                return 2
+        with token_plan_client(key, args.timeout) as client:
+            for index in queue:
+                directory = start_task(split_dir, index, tasks)
+                config_path = directory / "configuration.json"
+                if config_path.exists() and read(config_path) != config:
+                    raise ValueError(f"{args.split}:{index} must resume with its original model, endpoint and prompt")
+                if not config_path.exists():
+                    save(config_path, config)
+                row = table.slice(index, 1).to_pylist()[0]
+                journal = RequestJournal(directory, client, key, args.timeout)
+                try:
+                    if not row["image_path"] or not row["Description"] or not (source / row["image_path"]).is_file():
+                        raise ValueError("Missing image or instruction")
+                    yaw, pitch = row["Pt_Theta"], row["Pt_Phi"]
+                    if yaw is None or pitch is None or not (-180 <= yaw <= 180 and -90 <= pitch <= 90):
+                        raise ValueError("Invalid initial camera orientation")
+                    box = box_angles(row)
+                except (TypeError, ValueError) as error:
+                    save(directory / "metadata.json", row)
+                    result = {"steps": [], "status": "invalid_annotation", "error": str(error),
+                              "moves": 0, "review_status": None}
+                else:
+                    result = run_search(directory, index + 1, row, box, template, key, args.model, journal,
+                                        dataset=source, index=index, tag=f"[{args.split}:{index}]")
+                tasks[index] = finish_task(split_dir, args.split, index, directory, result)
+                _, state = tasks[index]
+                progress(split_dir, args.split, table.num_rows, tasks)
+                print(f"{state['id']} {state['status']} | {state['usage']['requests']} API calls", flush=True)
+                if state["failure_kind"] in PAUSE_KINDS:
+                    print(f"Paused batch: {state['failure_kind']}. Remaining rows were not requested.", flush=True)
+                    return 2
+                if state["failure_kind"] == "interrupted":
+                    return 130
         return 0
 
 
@@ -323,19 +296,14 @@ def main():
     parser.add_argument("--split", choices=("train", "test"), default="train")
     parser.add_argument("--batch-size", type=int, default=50)
     parser.add_argument("--row", type=int, action="append", help="Only process this row (repeatable)")
-    parser.add_argument("--retry-timeouts", action="store_true", help="Only resume timed-out rows with budget")
-    parser.add_argument("--timeout-retries", type=int, default=1, help="Extra attempts at a timed-out step")
     parser.add_argument("--timeout", type=float, default=240)
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--base-url", help="HTTPS API base including /v1")
-    parser.add_argument("--api-config", type=Path, help="Existing JSON credentials")
     parser.add_argument("--source", type=Path, default=SOURCE)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     args = parser.parse_args()
     args.model = args.model.strip()
-    if (args.batch_size < 1 or not 0 <= args.timeout_retries < MAX_MOVES
-            or not math.isfinite(args.timeout) or args.timeout <= 0 or not args.model):
-        parser.error("Invalid batch size, model, timeout or retry count")
+    if args.batch_size < 1 or not math.isfinite(args.timeout) or args.timeout <= 0 or not args.model:
+        parser.error("Invalid batch size, model or timeout")
     try:
         return run(args)
     except KeyboardInterrupt:
