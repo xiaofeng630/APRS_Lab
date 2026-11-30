@@ -5,13 +5,8 @@ import math
 
 import numpy as np
 
-from tests.test_aprs_projection import HFOV, VFOV
-
-
 # Dot-product slack for unit rays and unit planes, about 6e-9 degrees at a boundary.
 EPS = 1e-10
-TAN_H, TAN_V = (math.tan(math.radians(value / 2)) for value in (HFOV, VFOV))
-HALF_DIAGONAL = math.atan(math.hypot(TAN_H, TAN_V))
 
 
 def box_angles(row):
@@ -24,17 +19,18 @@ def box_angles(row):
     return start, start + w / width * math.tau, math.pi * (0.5 - (y + h) / height), math.pi * (0.5 - y / height)
 
 
-def frustum_planes(yaw, pitch):
+def frustum_planes(yaw, pitch, hfov, vfov):
     """Inward unit plane normals, with world axes right, up and forward."""
+    tan_h, tan_v = (math.tan(math.radians(value / 2)) for value in (hfov, vfov))
     sy, cy, sp, cp = math.sin(yaw), math.cos(yaw), math.sin(pitch), math.cos(pitch)
     forward = np.array([cp * sy, sp, cp * cy])
     right = np.array([cy, 0, -sy])
     up = np.array([-sp * sy, cp, -sp * cy])
     return np.array([
-        (TAN_H * forward + right) / math.hypot(TAN_H, 1),
-        (TAN_H * forward - right) / math.hypot(TAN_H, 1),
-        (TAN_V * forward + up) / math.hypot(TAN_V, 1),
-        (TAN_V * forward - up) / math.hypot(TAN_V, 1),
+        (tan_h * forward + right) / math.hypot(tan_h, 1),
+        (tan_h * forward - right) / math.hypot(tan_h, 1),
+        (tan_v * forward + up) / math.hypot(tan_v, 1),
+        (tan_v * forward - up) / math.hypot(tan_v, 1),
     ])
 
 
@@ -55,23 +51,25 @@ def frame_margin(box, planes):
     return float(sinusoid_min(up, horizontal, bottom, top).min())
 
 
-def fit_pose(box):
+def fit_pose(box, hfov, vfov):
     """Find a witness, or certify no fit by bounding the margin over yaw/pitch cells."""
     left, right, bottom, top = box
     yaw, pitch = (left + right) / 2, (bottom + top) / 2
-    if frame_margin(box, frustum_planes(yaw, pitch)) >= -EPS:
+    if frame_margin(box, frustum_planes(yaw, pitch, hfov, vfov)) >= -EPS:
         return (yaw, pitch), None
-    if top - bottom > 2 * HALF_DIAGONAL + 2 * EPS:
+    tan_h, tan_v = (math.tan(math.radians(value / 2)) for value in (hfov, vfov))
+    half_diagonal = math.atan(math.hypot(tan_h, tan_v))
+    if top - bottom > 2 * half_diagonal + 2 * EPS:
         return None, "latitude span exceeds the camera diagonal angular diameter"
 
     # Any fitting view contains the box center, so its pitch differs from the
     # box-center latitude by at most the frustum's half diagonal.
-    low = max(-math.pi / 2, pitch - HALF_DIAGONAL - EPS)
-    high = min(math.pi / 2, pitch + HALF_DIAGONAL + EPS)
+    low = max(-math.pi / 2, pitch - half_diagonal - EPS)
+    high = min(math.pi / 2, pitch + half_diagonal + EPS)
     cells = []
 
     def add_cell(y, p, dy, dp):
-        margin = frame_margin(box, frustum_planes(y, p))
+        margin = frame_margin(box, frustum_planes(y, p, hfov, vfov))
         # Unit plane normals rotate by at most dy + dp within this cell.
         if margin + dy + dp >= -EPS:
             heapq.heappush(cells, (-(margin + dy + dp), margin, y, p, dy, dp))

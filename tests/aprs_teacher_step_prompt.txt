@@ -5,10 +5,10 @@ Use only the current view, observed regions of EgoSphere, and the instruction to
 {fixed_camera}
 Use the following discrete offsets in degrees. delta_theta must be one of [{yaw_deltas}]. delta_phi must be one of [{pitch_deltas}]. Positive delta_theta turns right, positive delta_phi moves up. You may move both axes together. At least one offset must be nonzero, and the resulting absolute pitch must be within [-90, 90]. Return only a MOVE action. The controller decides when to stop.
 
-When searching without a plausible target in view, prefer sweeping unobserved directions with at least 30 degrees of yaw or 20 degrees of pitch on the axis you move. Use 15 degrees of yaw or 10 degrees of pitch for a suspected target or one at the frame edge. Avoid repeating small moves in already observed regions. Explain the observed clue or unvisited region that justifies any large jump.
+When searching without a plausible target in view, prefer a 60-degree sweep toward an unobserved direction. Use the smallest available nonzero offset, 30 degrees, when a suspected target is at the frame edge. Avoid revisiting observed regions without new evidence. Explain the observed clue or unvisited region that justifies any large jump.
 
 Return exactly one JSON object with this shape and no Markdown:
-{{"observation":"brief evidence in the current view","reasoning":"brief reason for the next move","action":{{"action":"move","delta_theta":30,"delta_phi":-20}}}}
+{{"observation":"brief evidence in the current view","reasoning":"brief reason for the next move","action":{{"action":"move","delta_theta":30,"delta_phi":-30}}}}
 
 Instruction: {instruction}
 Initial yaw/pitch: {initial_yaw:+.6f} / {initial_pitch:+.6f} degrees

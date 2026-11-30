@@ -7,7 +7,6 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 from pathlib import Path
-import random
 import shutil
 
 import numpy as np
@@ -18,27 +17,26 @@ from camera.hikvision import Observation, pan_delta
 from configs.paths import ROOT
 from data_builder.teacher import FIXED_CAMERA, accumulate, call_teacher, remote_connection
 from memory.egosphere import EgoSphere
-from memory.projection import perspective_to_erp
+from memory.projection import erp_to_perspective
 from models.actions import parse_action
 from models.client import _image_part, _redact, _session
 from tests.aprs_visibility import EPS, box_angles, box_mask, frame_margin, frustum_planes, visible_fraction
-from tests.test_aprs_projection import DATASET, HFOV, VFOV, WIDTH, HEIGHT, render_view
+from tests.test_aprs_projection import DATASET
 
 
 MODEL = "qwen4-max"
 OUTPUT = ROOT / "outputs/tests/aprs_teacher_trajectory"
 PROMPT = Path(__file__).with_name("aprs_teacher_step_prompt.txt")
-SAMPLE_SEED = 43
-SAMPLE_CATEGORIES = ("UNIQ", "EGO")
-SAMPLE_COUNT = len(SAMPLE_CATEGORIES)
-# Zero-based Parquet rows from the earlier 5-image projection and 10-, 3- and 2-task teacher runs.
-PREVIOUS_TEST_ROWS = (15, 1756, 2374, 3884, 4714, 4938, 5733, 5760, 6165, 6414, 6818, 7457)
+TEST_ROWS = (3820, 189)
+SAMPLE_COUNT = len(TEST_ROWS)
 MAX_MOVES = 6
 STOP_VISIBLE_FRACTION = 0.8
 REVISIT_DEG = 5
+HFOV, VFOV = 120.0, 90.0
+WIDTH, HEIGHT = 1024, 768
 MEMORY_SIZE = (1920, 960)
-YAW_DELTAS = (-90, -60, -45, -30, -15, 0, 15, 30, 45, 60, 90, 180)
-PITCH_DELTAS = (-60, -40, -30, -20, -10, 0, 10, 20, 30, 40, 60)
+YAW_DELTAS = (-120, -60, -30, 0, 30, 60, 120, 180)
+PITCH_DELTAS = (-90, -60, -30, 0, 30, 60, 90)
 
 
 def write_json(path, value):
@@ -81,81 +79,19 @@ def parse_json(text):
                       parse_float=finite_float)
 
 
-def check_reachable_visibility(row, box, blank_rgb):
-    """Use the same ERP mask as runtime and search only poses reachable by legal MOVE."""
-    yaw0, pitch0 = row["Pt_Theta"], row["Pt_Phi"]
-    target_mask = box_mask(box, math.radians(yaw0), *MEMORY_SIZE)
-    center_yaw, center_pitch = (math.degrees((box[i] + box[i + 1]) / 2) for i in (0, 2))
-    frontier = visited = {(0, 0)}
-    initial_fraction = None
-    for moves in range(MAX_MOVES + 1):
-        # A stable order tests poses near the box midpoint first within each depth.
-        for dy, dp in sorted(frontier, key=lambda pose: (
-            abs(pan_delta(yaw0 + pose[0], center_yaw)) + abs(pitch0 + pose[1] - center_pitch), pose,
-        )):
-            yaw, pitch = pan_delta(yaw0 + dy, 0), pitch0 + dp
-            view = observation(blank_rgb, pan_delta(yaw, yaw0) + 180, pitch, moves)
-            _, current = perspective_to_erp(view, *MEMORY_SIZE)
-            planes = frustum_planes(math.radians(yaw), math.radians(pitch))
-            fraction = visible_fraction(box, target_mask, current, planes)
-            if moves == 0:
-                initial_fraction = fraction
-                if fraction >= STOP_VISIBLE_FRACTION:
-                    return initial_fraction, None
-            elif fraction >= STOP_VISIBLE_FRACTION:
-                return initial_fraction, {"yaw_deg": yaw, "pitch_deg": pitch,
-                                          "box_visible_fraction": fraction, "min_moves": moves}
-        frontier = {
-            ((dy + turn) % 360, dp + tilt)
-            for dy, dp in frontier for turn in YAW_DELTAS for tilt in PITCH_DELTAS
-            if -90 <= pitch0 + dp + tilt <= 90
-        } - visited
-        if not frontier:
-            break
-        visited = visited | frontier
-    return initial_fraction, None
-
-
 def sample_rows():
-    rows = pq.read_table(DATASET / "data/train.parquet").to_pylist()
-    order = list(range(len(rows)))
-    random.Random(SAMPLE_SEED).shuffle(order)
-    used = {rows[index]["Filename"] for index in PREVIOUS_TEST_ROWS}
-    selected, excluded = {}, Counter()
-    blank = np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8)
-    for index in order:
-        row = rows[index]
-        category = row["Category"]
-        if category not in SAMPLE_CATEGORIES or category in selected:
-            continue
-        if row["Filename"] in used:
-            excluded["previously_used_panorama"] += 1
-            continue
+    table = pq.read_table(DATASET / "data/train.parquet")
+    selected = []
+    for index in TEST_ROWS:
+        row = table.slice(index, 1).to_pylist()[0]
         path = row["image_path"]
         keys = ("Pt_Theta", "Pt_Phi", "Box_X", "Box_Y", "Box_W", "Box_H")
         if (not path or not (row["Description"] or "").strip() or not (DATASET / path).is_file()
                 or any(row[key] is None or not math.isfinite(row[key]) for key in keys)
                 or abs(row["Pt_Theta"]) > 180 or abs(row["Pt_Phi"]) > 90):
-            excluded["invalid_annotation"] += 1
-            continue
-        try:
-            box = box_angles(row)
-        except ValueError:
-            excluded["invalid_annotation"] += 1
-            continue
-        initial_fraction, witness = check_reachable_visibility(row, box, blank)
-        if initial_fraction >= STOP_VISIBLE_FRACTION:
-            excluded["initial_visibility_at_threshold"] += 1
-            continue
-        if witness is None:
-            excluded["threshold_unreachable"] += 1
-            continue
-        selected[category] = (index, row, box, {"initial_box_visible_fraction": initial_fraction,
-                                               "reachable_pose": witness})
-        used.add(row["Filename"])
-        if len(selected) == SAMPLE_COUNT:
-            return [selected[category] for category in SAMPLE_CATEGORIES], excluded
-    raise ValueError(f"Could not select all requested categories: {list(selected)}, excluded {dict(excluded)}")
+            raise ValueError(f"Parquet row {index}: invalid annotation or missing image")
+        selected.append((index, row, box_angles(row)))
+    return selected
 
 
 def save_input_image(path, rgb):
@@ -205,7 +141,7 @@ def coverage_metrics(current, previous, history):
 
 
 def run_task(output, number, sample, template, endpoint, key, timeout):
-    index, row, box, eligibility = sample
+    index, row, box = sample
     source = DATASET / row["image_path"]
     directory = output / f"{number:02d}_{row['Category']}_{source.stem}"
     directory.mkdir()
@@ -216,7 +152,6 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
     print(f"{tag} {row['Description']} → {directory}", flush=True)
     try:
         write_json(directory / "metadata.json", row)
-        write_json(directory / "eligibility.json", eligibility)
         with Image.open(source) as image:
             jpeg = image.format == "JPEG"
             panorama = image.convert("RGB")
@@ -237,13 +172,14 @@ def run_task(output, number, sample, template, endpoint, key, timeout):
             for step in range(1, MAX_MOVES + 2):
                 folder = directory / f"step-{step:02d}"
                 folder.mkdir()
-                rgb, _, _ = render_view(pixels, yaw, pitch)
+                rgb, _, _ = erp_to_perspective(pixels, yaw, pitch, WIDTH, HEIGHT, HFOV, VFOV)
                 poses = memory.trajectory
                 history_mask = memory.mask
-                _, current_mask = memory.update(observation(rgb, yaw, pitch, step))
+                view = observation(rgb, yaw, pitch, step)
+                _, current_mask = memory.update(view)
                 coverage = coverage_metrics(current_mask, previous_mask, history_mask)
                 previous_mask = current_mask
-                planes = frustum_planes(math.radians(yaw), math.radians(pitch))
+                planes = frustum_planes(math.radians(yaw), math.radians(pitch), view.hfov, view.vfov)
                 margin = frame_margin(box, planes)
                 fully = margin >= -EPS
                 fraction = visible_fraction(box, mask, current_mask, planes)
@@ -358,7 +294,7 @@ def summarize(output, results):
     successes = sum(r["status"] == "stopped" for r in rows)
     final_coverages = [r["final_memory_coverage"] for r in rows if r["final_memory_coverage"] is not None]
     summary = {"model": MODEL, "selected_rows": [r["parquet_row_index"] for r in rows],
-               "sampling_seed": SAMPLE_SEED, "max_moves": MAX_MOVES,
+               "max_moves": MAX_MOVES,
                "stop_visible_fraction": STOP_VISIBLE_FRACTION, "pending_manual_review": successes,
                "egosphere": {"width": MEMORY_SIZE[0], "height": MEMORY_SIZE[1]},
                "action_space": {"delta_theta": YAW_DELTAS, "delta_phi": PITCH_DELTAS},
@@ -371,7 +307,9 @@ def summarize(output, results):
     write_json(output / "summary.json", summary)
     lines = [
         "# APRS 教师闭环搜索实验 · 离散动作", "",
-        f"随机种子 {SAMPLE_SEED}，标注行号 {summary['selected_rows']}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
+        f"复用上一轮标注行号 {summary['selected_rows']}，模型 {MODEL}，每条最多 {MAX_MOVES} 次 MOVE。",
+        f"相机 HFOV/VFOV {HFOV:g}° / {VFOV:g}°，离散偏移 yaw {YAW_DELTAS}，pitch {PITCH_DELTAS}。"
+        " [Seek to Segment §3.2、§5.1](https://arxiv.org/html/2607.02497v1)", "",
         f"教师输入为 {WIDTH}×{HEIGHT} 当前 RGB 和 {MEMORY_SIZE[0]}×{MEMORY_SIZE[1]} EgoSphere。"
         "EgoSphere 的 RGB 记忆和覆盖 Mask 直接在该尺寸上反投影。", "",
         f"达到 {STOP_VISIBLE_FRACTION:.0%} 可见比例并标记待人工审核 {successes}/{len(rows)}，"
@@ -386,7 +324,7 @@ def summarize(output, results):
         "每帧覆盖率按 EgoSphere ERP 像素计。累计覆盖包含当前帧，新增覆盖以全景像素为分母。"
         "两种重叠率与视野新增比例以当前视野像素为分母，首帧没有上一视野。", "",
     ]
-    for r in rows:
+    for r, result in zip(rows, results, strict=True):
         fractions = " → ".join(f"{value:.1%}" + ("（完整）" if full else "（未完整）" if value >= .9995 else "")
                                for value, full in zip(r["box_visible_fractions"], r["box_fully_visible_by_step"]))
         coverage = " → ".join(f"{value:.2%}" for value in r["memory_coverage_by_step"])
@@ -404,6 +342,19 @@ def summarize(output, results):
         ])
         if r["error"]:
             lines.extend([f"错误 `{r['error']}`", ""])
+        incoming = None
+        for frame in result["steps"]:
+            move = (f"MOVE yaw {incoming['delta_theta']:+g}° / pitch {incoming['delta_phi']:+g}°"
+                    if incoming else "初始视角")
+            stop = "，自动 STOP" if frame["visibility_threshold_met"] else ""
+            lines.append(
+                f"- 第 {frame['step']} 帧 · {move} · 朝向 {frame['yaw_deg']:+.2f}° / {frame['pitch_deg']:+.2f}°，"
+                f"目标可见 {frame['box_visible_fraction']:.2%}，累计覆盖 "
+                f"{frame['memory_coverage_before']:.2%} → {frame['memory_coverage']:.2%}，"
+                f"新增 {frame['new_panorama_coverage']:.2%}，历史重叠 {frame['historical_view_overlap']:.2%}{stop}。"
+            )
+            incoming = frame["action"]
+        lines.append("")
         for label, key in (
             ("全景新增覆盖", "new_panorama_coverage"),
             ("与上一视野重叠", "previous_view_overlap"),
@@ -427,13 +378,12 @@ def main():
     if not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error("--timeout must be positive")
     endpoint, key = remote_connection(args.api_config, args.base_url)
-    samples, excluded = sample_rows()
+    samples = sample_rows()
     template = PROMPT.read_text(encoding="utf-8")
     args.output.mkdir(parents=True)
     selected = {sample[1]["Category"]: sample[0] for sample in samples}
     write_json(args.output / "sampling.json",
-               {"seed": SAMPLE_SEED, "selected_rows": list(selected.values()), "categories": selected,
-                "previous_test_rows": PREVIOUS_TEST_ROWS, "excluded_counts": excluded,
+               {"selected_rows": list(selected.values()), "categories": selected,
                 "stop_visible_fraction": STOP_VISIBLE_FRACTION})
     print(f"Selected {selected}, EgoSphere {MEMORY_SIZE[0]}×{MEMORY_SIZE[1]}.", flush=True)
     with ThreadPoolExecutor(max_workers=SAMPLE_COUNT) as executor:
