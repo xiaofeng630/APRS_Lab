@@ -20,7 +20,7 @@ from .aprs_visibility import EPS, box_mask, frame_margin, frustum_planes, visibl
 DEFAULT_MODEL = "qwen3.8-max-0902"
 PROMPT = Path(__file__).with_name("aprs_teacher_step_prompt.txt")
 MAX_MOVES = 6
-STOP_VISIBLE_FRACTION = 0.8
+STOP_VISIBLE_FRACTION = 0.95
 REVISIT_DEG = 5
 HFOV, VFOV = 120.0, 90.0
 WIDTH, HEIGHT = 1024, 768
