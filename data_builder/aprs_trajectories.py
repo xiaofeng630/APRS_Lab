@@ -16,8 +16,9 @@ from .aprs_search import (
 )
 from .aprs_visibility import box_angles
 from .teacher import accumulate, atomic_write, json_line, lock_directory
-from .token_plan import BASE_URL, MODEL as DEFAULT_MODEL, prompt_key, stream_step, token_plan_client
+from .token_plan import BASE_URL, prompt_key, stream_step, token_plan_client
 
+DEFAULT_MODEL = "qwen3.8-max"
 SOURCE = Path("/home/xiaofeng/datasets/APRS_dataset")
 OUTPUT = Path("/home/xiaofeng/datasets/APRS_Trajectories")
 BUCKETS = ("pending", "success", "failed", "timed_out")
