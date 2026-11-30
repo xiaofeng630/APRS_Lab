@@ -90,21 +90,27 @@ def scan_tasks(split_dir):
         for directory in sorted((split_dir / bucket).glob("row-*")):
             index = int(directory.name.removeprefix("row-"))
             previous = tasks.get(index)
-            if previous and previous[1]["status"] == "success":
+            if previous and previous[1]["status"] in ("success", "failed"):
                 continue
             marker = directory / "task.json"
             if marker.exists():
                 record = read(marker)
-            elif bucket == "pending":
-                record = {"status": "pending"}
+            elif bucket in ("pending", "failed"):
+                record = {"status": bucket}
             else:
                 raise ValueError(f"Missing task record: {marker}")
             if bucket == "success" and record["status"] != "success":
                 raise ValueError(f"Invalid success marker: {marker}")
+            if bucket == "failed":
+                tasks[index] = directory, {**record, "status": "failed"}
+                continue
+            if (bucket == "pending" and record["status"] != "success"
+                    and (split_dir / "failed" / directory.name).is_dir()):
+                continue
             if previous:
                 if previous[0] == directory:
                     continue
-                if previous[1].get("retry_priority") and bucket in ("failed", "timed_out"):
+                if previous[1].get("retry_priority") and bucket == "timed_out":
                     continue
                 if previous[1] != {"status": "pending"}:
                     raise ValueError(f"Duplicate task row: {index}")
@@ -196,9 +202,9 @@ def choose_rows(row_count, tasks, rows, batch_size):
     for index in candidates:
         _, record = tasks.get(index, (None, {"status": "pending"}))
         status = record["status"]
-        if status == "success":
+        if status in ("success", "failed"):
             continue
-        if status in ("failed", "timed_out"):
+        if status == "timed_out":
             priority = 1
         elif record.get("usage", {}).get("requests", 0) >= MAX_MOVES:
             continue
@@ -212,16 +218,15 @@ def start_task(split_dir, index, tasks):
     name = task_name(index)
     directory = split_dir / "pending" / name
     directory.mkdir(exist_ok=True)
-    if index in tasks and tasks[index][1]["status"] in ("failed", "timed_out"):
+    if index in tasks and tasks[index][1]["status"] == "timed_out":
         save(directory / "task.json", {"status": "pending", "retry_priority": 1})
-    # Once the pending marker is durable, move any prior failure out of the active buckets.
-    for bucket in ("failed", "timed_out"):
-        previous = split_dir / bucket / name
-        if previous.exists():
-            history = split_dir / ".retry-history"
-            history.mkdir(exist_ok=True)
-            archive = Path(mkdtemp(prefix=f"{name}-", dir=history))
-            previous.rename(archive / bucket)
+    # Once the pending marker is durable, archive the previous timeout.
+    previous = split_dir / "timed_out" / name
+    if previous.exists():
+        history = split_dir / ".retry-history"
+        history.mkdir(exist_ok=True)
+        archive = Path(mkdtemp(prefix=f"{name}-", dir=history))
+        previous.rename(archive / "timed_out")
     return directory
 
 
