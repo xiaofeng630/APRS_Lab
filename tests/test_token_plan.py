@@ -28,7 +28,8 @@ def main() -> int:
         base_url="https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
         api_key=api_key,
         max_retries=0,
-        http_client=DefaultHttpxClient(follow_redirects=False),
+        # 与项目现有的远程模型客户端一样直连，忽略环境代理。
+        http_client=DefaultHttpxClient(follow_redirects=False, trust_env=False),
     ) as client:
         started_at = perf_counter()
         try:
