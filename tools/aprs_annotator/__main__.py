@@ -3,12 +3,17 @@
 import argparse
 import json
 import traceback
+from contextlib import ExitStack
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
 from urllib.parse import parse_qs, urlsplit
 
+from data_builder.aprs_manual_queue import read_queue
+
+from .prepare_retry import TRAJECTORIES
+from .retry import RetrySession
 from .session import (
     DATASET,
     OUTPUT,
@@ -96,15 +101,30 @@ def main():
     parser.add_argument("--dataset", type=Path, default=DATASET)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--translations", type=Path, default=TRANSLATIONS, help="本地中文译文 JSON")
+    parser.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
+    parser.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    if args.output.resolve().is_relative_to(args.dataset.resolve()):
+    output = (args.trajectories if args.retry else args.output).resolve()
+    dataset = args.dataset.resolve()
+    if output.is_relative_to(dataset) or dataset.is_relative_to(output):
         parser.error("标注目录必须位于原始数据集之外")
     translations = load_translations(args.translations)
     if not translations:
         print(f"未找到中文译文。可按 README 生成缓存：{args.translations}", flush=True)
-    with output_lock(args.output), ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        server.session = Session(args.dataset, args.output, translations)
+    with ExitStack() as context:
+        if args.retry:
+            queue = read_queue(output)
+            if not queue or not queue["ready"]:
+                parser.error("专项待标注清单尚未完成归档和校验")
+            for split in sorted(queue["sources"]):
+                context.enter_context(output_lock(output / split))
+            session = RetrySession(dataset, output, read_queue(output), translations)
+        else:
+            context.enter_context(output_lock(output))
+            session = Session(dataset, output, translations)
+        server = context.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
+        server.session = session
         server.session_lock = Lock()
         print(f"APRS 标注工具 http://127.0.0.1:{server.server_port}", flush=True)
         try:

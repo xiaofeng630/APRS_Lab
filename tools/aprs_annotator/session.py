@@ -87,6 +87,9 @@ class StaleView(ValueError):
 
 
 class Session:
+    camera = (HFOV, VFOV, RGB_SIZE)
+    retry = False
+
     def __init__(self, dataset, output, translations=None):
         self.dataset, self.output = dataset.resolve(), output.resolve()
         self.translations = translations or {}
@@ -102,9 +105,16 @@ class Session:
                 raise SystemExit("输出目录已关联到另一份 APRS 数据集")
         else:
             write_json(source_path, source)
-        self.rows = pq.read_table(parquet).to_pylist()
+        self.rows = {"train": pq.read_table(parquet).to_pylist()}
+        self.tasks = [("train", index, None) for index in range(len(self.rows["train"]))]
         self.index = 0
         self.advance()
+
+    def task_directory(self, split, row):
+        return self.output / f"{split}_{row:06d}"
+
+    def is_finished(self, split, row, bucket):
+        return False
 
     def advance(self):
         self.doc = None
@@ -112,18 +122,24 @@ class Session:
         self.target_preview = None
         self.problem = None
         self.display = dict.fromkeys(DISPLAY_OPTIONS, False)
+        self.display["visibility"] = self.retry
         self.revision = uuid4().hex
-        while self.index < len(self.rows):
-            self.directory = self.output / f"train_{self.index:06d}"
+        while self.index < len(self.tasks):
+            split, index, bucket = self.tasks[self.index]
+            if self.is_finished(split, index, bucket):
+                self.index += 1
+                continue
+            self.directory = self.task_directory(split, index)
             path = self.directory / "trajectory.json"
             if not path.exists():
-                row = self.rows[self.index]
+                row = self.rows[split][index]
+                hfov, vfov, rgb_size = self.camera
                 self.doc = {
-                    "schema_version": 1, "split": "train", "parquet_row_index": self.index,
+                    "schema_version": 1, "split": split, "parquet_row_index": index,
                     "status": "draft", "annotation": row, "instruction": row["Description"],
                     "initial_orientation": pose(row["Pt_Theta"], row["Pt_Phi"]),
                     "target_orientation": pose(row["Box_Theta"], row["Box_Phi"]),
-                    "camera": {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": RGB_SIZE,
+                    "camera": {"hfov_deg": hfov, "vfov_deg": vfov, "rgb_size": rgb_size,
                                "egosphere_size": ERP_SIZE, "egosphere_center": "initial_yaw",
                                "pitch_bounds_deg": [-90, 90]},
                     "assistance_first_enabled_at_step": dict.fromkeys(ASSISTANCE_OPTIONS),
@@ -157,6 +173,13 @@ class Session:
         self.doc = doc
         self.revision = uuid4().hex
 
+    def observation_metrics(self, orientation):
+        return {"box_visible_fraction": box_visibility(
+            self.scene.row, orientation["yaw_deg"], orientation["pitch_deg"])}
+
+    def memory_image(self):
+        return self.scene.memory.rgb
+
     def capture(self, doc, orientation):
         index = len(doc["observations"])
         rgb = self.scene.observe(orientation, index)
@@ -166,19 +189,19 @@ class Session:
         }
         self.directory.mkdir(exist_ok=True)
         (self.directory / "frames").mkdir(exist_ok=True)
-        for kind, pixels in (("rgb", rgb), ("egosphere", self.scene.memory.rgb)):
+        for kind, pixels in (("rgb", rgb), ("egosphere", self.memory_image())):
             atomic_write(self.directory / images[kind], png(pixels))
         doc["observations"].append({
             "index": index, "orientation": orientation, **images,
             "coverage": self.scene.memory.coverage,
-            "box_visible_fraction": box_visibility(self.scene.row, orientation["yaw_deg"], orientation["pitch_deg"]),
+            **self.observation_metrics(orientation),
         })
 
     def ensure_scene(self):
         if self.doc is None or self.problem or self.scene is not None:
             return
         try:
-            scene = Scene(self.dataset, self.doc["annotation"])
+            scene = Scene(self.dataset, self.doc["annotation"], self.camera, self.retry)
         except (OSError, ValueError) as error:
             self.problem = str(error)
             return
@@ -201,12 +224,13 @@ class Session:
 
     def state(self):
         self.ensure_scene()
-        result = {"revision": self.revision, "total": len(self.rows), "done": self.doc is None}
+        result = {"revision": self.revision, "total": len(self.tasks), "done": self.doc is None,
+                  "retry": self.retry}
         if self.doc is None:
             return result
         doc = self.doc
         current = doc["observations"][-1] if doc["observations"] else None
-        result.update(row=self.index, instruction=doc["instruction"], initial=doc["initial_orientation"],
+        result.update(row=doc["parquet_row_index"], split=doc["split"], instruction=doc["instruction"], initial=doc["initial_orientation"],
                       instruction_zh=self.translations.get(doc["instruction"]),
                       current=current["orientation"] if current else None, stopped=self.stopped,
                       moves=max(0, len(doc["observations"]) - 1), actions=len(doc["steps"]),
@@ -232,6 +256,18 @@ class Session:
             return self.target_preview
         return (self.directory / current[kind]).read_bytes()
 
+    def finish(self, operation):
+        if operation == "save" and not self.doc["steps"]:
+            raise ValueError("请先标注至少一个动作")
+        doc = deepcopy(self.doc)
+        doc["status"] = "saved" if operation == "save" else "skipped"
+        if self.problem:
+            doc["skip_reason"] = self.problem
+        self.persist(doc)
+
+    def click_move(self, current, u, v):
+        return move_to(current, u, v)
+
     def apply(self, request):
         self.ensure_scene()
         if request.get("revision") != self.revision:
@@ -239,14 +275,8 @@ class Session:
         if self.doc is None:
             raise ValueError("全部任务已处理")
         operation = request.get("operation")
-        if operation == "skip" or operation == "save":
-            if operation == "save" and not self.doc["steps"]:
-                raise ValueError("请先标注至少一个动作")
-            doc = deepcopy(self.doc)
-            doc["status"] = "saved" if operation == "save" else "skipped"
-            if self.problem:
-                doc["skip_reason"] = self.problem
-            self.persist(doc)
+        if operation in ("skip", "save"):
+            self.finish(operation)
             self.index += 1
             self.advance()
             return self.state()
@@ -274,9 +304,9 @@ class Session:
             action = {"action": "stop"}
             step = {"index": len(steps), "observation_index": current["index"], "before": before}
             if operation == "move":
-                desired, action, after = move_to(before, request.get("u"), request.get("v"))
+                desired, action, after = self.click_move(before, request.get("u"), request.get("v"))
                 if action["delta_theta"] == action["delta_phi"] == 0:
-                    raise ValueError("点击位置不足以产生 1° 移动")
+                    raise ValueError("点击位置不足以产生有效移动")
                 step["requested_center"] = desired
             try:
                 if operation == "move":
@@ -300,6 +330,7 @@ class Session:
             self.clean_frames(doc)
             if operation == "reset":
                 self.display = dict.fromkeys(DISPLAY_OPTIONS, False)
+                self.display["visibility"] = self.retry
         else:
             raise ValueError("无效的标注操作")
         return self.state()

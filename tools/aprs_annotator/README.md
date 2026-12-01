@@ -38,6 +38,21 @@ PYTHONPATH=.deps/aprs-translate python -m tools.aprs_annotator.translate_descrip
 5. 确认找到目标后点 **确认找到（STOP）**，再点 **保存并进入下一条**。仅有 MOVE 的片段也可保存，最后的观测保留供回放。**跳过当前任务**会标记该行已跳过并保留已有草稿。缺少有效朝向等必填字段的行会提示原因，可手动跳过。
 6. 每次动作和首次开启辅助后自动保存。同一输出目录再次启动时会回到第一条未完成的任务及其最后观测，显示开关恢复默认关闭。
 
+## 失败与超时专项标注
+
+使用准备好的 `APRS_Trajectories/manual-review-queue.json` 启动专项模式。
+
+```bash
+conda activate qwen_vl
+python -m tools.aprs_annotator --retry
+```
+
+浏览器地址仍为 [http://127.0.0.1:8765](http://127.0.0.1:8765)。专项模式从 Parquet 原始朝向开始，HFOV/VFOV 为 120°/90°，RGB 为 1024×768，EgoSphere 为 1920×960。点击会选取最接近的合法离散动作。yaw 可选 −120、−60、−30、0、30、60、120、180°，pitch 可选 −90、−60、−30、0、30、60、90°，实际到达 pitch 必须在 ±90° 内。界面始终显示目标可见比例与 95% 参考值。由标注者确认 STOP 后保存，搜索步数不限。
+
+轨迹按原始类别发布到 `APRS_Trajectories/<split>/failed/row-*/` 或 `APRS_Trajectories/<split>/timed_out/row-*/`，包含 `task.json`、`trajectory.json`、`metadata.json`、`panorama.jpg`、`configuration.json` 及 `step-*/` 下的 RGB、EgoSphere、状态和动作。发布状态为 `pending_review`，`action_source` 为 `human`。EgoSphere 使用正式教师输入的渲染样式。
+
+草稿保存在 `.manual-review-drafts/`，独立进度为 `manual-review-progress.json`。正式教师构造程序会跳过清单中的保留任务。需要改用其他轨迹根目录时，传入 `--trajectories`。准备清单的入口是 `python -m tools.aprs_annotator.prepare_retry`，已存在清单时会拒绝再次归档。
+
 ## 输出结构
 
 默认写入 `datasets/manual_annotations/aprs/`，每个子目录用从零开始的 Parquet 行号命名。整个输出目录由 Git 忽略。

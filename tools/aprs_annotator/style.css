@@ -35,6 +35,7 @@ dd { font-variant-numeric: tabular-nums; line-height: 1.55; }
 .frame img { display: block; width: 100%; height: 100%; }
 .panorama, .egosphere { aspect-ratio: 2; }
 .rgb { aspect-ratio: 16 / 9; }
+.retry-views .rgb { aspect-ratio: 4 / 3; }
 .panorama img { cursor: crosshair; touch-action: manipulation; user-select: none; }
 .panorama img[aria-disabled="true"] { cursor: default; }
 .hint { margin: 9px 12px; }

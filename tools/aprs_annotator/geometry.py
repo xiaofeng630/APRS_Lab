@@ -8,6 +8,15 @@ import numpy as np
 from PIL import Image
 
 from camera.hikvision import Observation, pan_delta
+from data_builder.aprs_search import STOP_VISIBLE_FRACTION, close_pose, coverage_metrics
+from data_builder.aprs_visibility import (
+    EPS,
+    box_angles,
+    box_mask,
+    frame_margin,
+    frustum_planes,
+    visible_fraction,
+)
 from memory.egosphere import EgoSphere
 from memory.projection import erp_to_perspective, perspective_to_erp
 
@@ -20,7 +29,7 @@ def pose(yaw, pitch):
     return {"yaw_deg": yaw, "pitch_deg": pitch}
 
 
-def move_to(current, u, v):
+def move_to(current, u, v, action_space=None):
     """Convert normalized display coordinates to the nearest reachable integer move."""
     if not all(type(value) in (int, float) and 0 <= value <= 1 for value in (u, v)):
         raise ValueError("点击坐标必须在全景图内")
@@ -30,6 +39,11 @@ def move_to(current, u, v):
     dy = 180 if dy == -180 else dy
     dp = round(desired["pitch_deg"] - pitch)
     dp = max(math.ceil(-90 - pitch), min(math.floor(90 - pitch), dp))
+    if action_space is not None:
+        yaws, pitches = action_space
+        dy = min(yaws, key=lambda offset: (abs(pan_delta(desired["yaw_deg"], yaw + offset)), abs(offset)))
+        dp = min((offset for offset in pitches if -90 <= pitch + offset <= 90),
+                 key=lambda offset: (abs(desired["pitch_deg"] - pitch - offset), abs(offset)))
     action = {"action": "move", "delta_theta": dy, "delta_phi": dp}
     return desired, action, pose(pan_delta(yaw + dy, 0), pitch + dp)
 
@@ -50,7 +64,9 @@ def box_visibility(row, yaw, pitch):
 
 
 class Scene:
-    def __init__(self, dataset, row):
+    def __init__(self, dataset, row, camera=(HFOV, VFOV, RGB_SIZE), teacher_metrics=False):
+        self.hfov, self.vfov, self.rgb_size = camera
+        self.teacher_metrics = teacher_metrics
         self.row = row
         fields = ("Pt_Theta", "Pt_Phi", "Box_Theta", "Box_Phi", "Box_X", "Box_Y", "Box_W", "Box_H")
         missing = [key for key in fields if row[key] is None or not math.isfinite(row[key])]
@@ -70,22 +86,40 @@ class Scene:
                 raise ValueError("原图尺寸和 Parquet 标注不一致")
             self.panorama = np.asarray(image.convert("RGB"))
         self.display = cv2.resize(self.panorama, ERP_SIZE, interpolation=cv2.INTER_LINEAR)
+        if teacher_metrics:
+            self.box = box_angles(row)
+            self.target_mask = box_mask(self.box, math.radians(row["Pt_Theta"]), *ERP_SIZE)
         self.clear()
 
     def clear(self):
         self.memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
         self.seen = np.zeros(ERP_SIZE[::-1], dtype=bool)
+        self.previous_mask = None
 
     def render_rgb(self, orientation):
         yaw, pitch = orientation["yaw_deg"], orientation["pitch_deg"]
-        rgb, _, _ = erp_to_perspective(self.panorama, yaw, pitch, *RGB_SIZE, HFOV, VFOV)
+        rgb, _, _ = erp_to_perspective(self.panorama, yaw, pitch, *self.rgb_size, self.hfov, self.vfov)
         return rgb
 
     def observe(self, orientation, index):
         yaw, pitch = orientation["yaw_deg"], orientation["pitch_deg"]
         rgb = self.render_rgb(orientation)
-        view = Observation(rgb, yaw, pitch, 1.0, HFOV, VFOV, *RGB_SIZE, "", index)
-        self.memory.update(view)
+        view = Observation(rgb, yaw, pitch, 1.0, self.hfov, self.vfov, *self.rgb_size, "", index)
+        if self.teacher_metrics:
+            history, poses = self.memory.mask, self.memory.trajectory
+        _, centered = self.memory.update(view)
+        if self.teacher_metrics:
+            planes = frustum_planes(math.radians(yaw), math.radians(pitch), self.hfov, self.vfov)
+            margin = frame_margin(self.box, planes)
+            fraction = visible_fraction(self.box, self.target_mask, centered, planes)
+            current_pose = (yaw, pitch)
+            self.metrics = {**coverage_metrics(centered, self.previous_mask, history),
+                            "box_visible_fraction": fraction, "visibility_threshold_met": fraction >= STOP_VISIBLE_FRACTION,
+                            "box_fully_visible": margin >= -EPS, "containment_margin": margin,
+                            "revisit": any(close_pose(current_pose, old) for old in poses),
+                            "immediate_backtrack": (len(poses) >= 2 and close_pose(current_pose, poses[-2])
+                                                    and not close_pose(current_pose, poses[-1]))}
+            self.previous_mask = centered
         # Project in the original panorama frame as well for pixel-aligned blind search.
         _, self.current = perspective_to_erp(replace(view, pan=yaw + 180), *ERP_SIZE)
         self.seen |= self.current

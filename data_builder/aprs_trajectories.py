@@ -10,6 +10,7 @@ from tempfile import mkdtemp
 
 import pyarrow.parquet as pq
 
+from .aprs_manual_queue import read_queue
 from .aprs_search import (
     HEIGHT, HFOV, MAX_MOVES, MEMORY_SIZE, PITCH_DELTAS, PROMPT,
     STOP_VISIBLE_FRACTION, VFOV, WIDTH, YAW_DELTAS, run_search,
@@ -84,11 +85,13 @@ def task_name(index):
     return f"row-{index:06d}"
 
 
-def scan_tasks(split_dir):
+def scan_tasks(split_dir, reserved=()):
     tasks = {}
     for bucket in ("success", "pending", "failed", "timed_out"):
         for directory in sorted((split_dir / bucket).glob("row-*")):
             index = int(directory.name.removeprefix("row-"))
+            if index in reserved and bucket != "success":
+                continue
             previous = tasks.get(index)
             if previous and previous[1]["status"] in ("success", "failed"):
                 continue
@@ -127,12 +130,16 @@ def scan_tasks(split_dir):
     return tasks
 
 
-def progress(split_dir, split, row_count, tasks):
+def progress(split_dir, split, row_count, tasks, reserved=()):
     counts = Counter(record["status"] for _, record in tasks.values())
-    counts["pending"] += row_count - len(tasks)
+    manual_reserved = len(set(reserved) - tasks.keys())
+    counts["pending"] += row_count - len(tasks) - manual_reserved
+    summary = {bucket: counts[bucket] for bucket in BUCKETS}
+    if manual_reserved:
+        summary["manual_reserved"] = manual_reserved
     save(split_dir / "progress.json", {
         "split": split, "total_rows": row_count,
-        "counts": {bucket: counts[bucket] for bucket in BUCKETS},
+        "counts": summary,
         "tasks": {f"{split}:{index}": {**state, "directory": str(directory.relative_to(split_dir))}
                   for index, (directory, state) in sorted(tasks.items())},
     })
@@ -196,10 +203,12 @@ def finish_task(split_dir, split, index, directory, result):
     return destination, state
 
 
-def choose_rows(row_count, tasks, rows, batch_size):
+def choose_rows(row_count, tasks, rows, batch_size, reserved=()):
     candidates = list(dict.fromkeys(rows)) if rows else range(row_count)
     eligible = []
     for index in candidates:
+        if index in reserved:
+            continue
         _, record = tasks.get(index, (None, {"status": "pending"}))
         status = record["status"]
         if status in ("success", "failed"):
@@ -250,9 +259,12 @@ def run(args):
         if not source_record.exists():
             save(source_record, origin)
 
-        tasks = scan_tasks(split_dir)
-        queue = choose_rows(table.num_rows, tasks, args.row, args.batch_size)
-        progress(split_dir, args.split, table.num_rows, tasks)
+        manual_queue = read_queue(output)
+        reserved = {item["parquet_row_index"] for item in (manual_queue or {}).get("tasks", [])
+                    if item["split"] == args.split}
+        tasks = scan_tasks(split_dir, reserved)
+        queue = choose_rows(table.num_rows, tasks, args.row, args.batch_size, reserved)
+        progress(split_dir, args.split, table.num_rows, tasks, reserved)
         if not queue:
             print("No eligible tasks. No teacher requests sent.", flush=True)
             return 0
@@ -287,7 +299,7 @@ def run(args):
                                         dataset=source, index=index, tag=f"[{args.split}:{index}]")
                 tasks[index] = finish_task(split_dir, args.split, index, directory, result)
                 _, state = tasks[index]
-                progress(split_dir, args.split, table.num_rows, tasks)
+                progress(split_dir, args.split, table.num_rows, tasks, reserved)
                 print(f"{state['id']} {state['status']} | {state['usage']['requests']} API calls", flush=True)
                 if state["failure_kind"] in PAUSE_KINDS:
                     print(f"Paused batch: {state['failure_kind']}. Remaining rows were not requested.", flush=True)
