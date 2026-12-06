@@ -117,6 +117,7 @@ def run(args):
                     temp.rename(final); names.append(final.name)
                 reasons=Counter(x['reason'] for x in annotation['rejected']+exported['filtered'])
                 result.update(status='completed',candidates=len(annotation['targets'])+len(annotation['rejected']),samples=names,filter_reasons=dict(reasons))
+                (output/'failed'/(key+'.json')).unlink(missing_ok=True)
                 print(f'  保留 {len(names)}，过滤 {sum(reasons.values())}',flush=True)
             except Exception as error:
                 result['error']=str(error)
