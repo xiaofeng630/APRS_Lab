@@ -16,6 +16,7 @@ from .local import LocalSession
 from .prepare_retry import TRAJECTORIES
 from .preview import PreviewSession
 from .retry import RetrySession
+from .samples import DEFAULT_SAMPLES, SampleSession
 from .session import (
     DATASET,
     OUTPUT,
@@ -66,7 +67,9 @@ class Handler(BaseHTTPRequestHandler):
                 revision = parse_qs(url.query).get("rev", [""])[0]
                 with self.server.session_lock:
                     data = session.image(IMAGES[url.path], revision)
-                return self.reply(HTTPStatus.OK, "image/png", data)
+                mime = ("image/jpeg" if isinstance(session, SampleSession) and url.path == "/view/target_view"
+                        else "image/png")
+                return self.reply(HTTPStatus.OK, mime, data)
             if not post and url.path == "/view/preview.zip" and isinstance(session, PreviewSession):
                 revision = parse_qs(url.query).get("rev", [""])[0]
                 with self.server.session_lock:
@@ -116,6 +119,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
     mode.add_argument("--local", action="store_true", help="从目录中的 ERP JPEG 手工创建任务")
+    mode.add_argument("--samples", action="store_true", help="标注自采样本目录中的搜索轨迹")
     mode.add_argument("--preview", action="store_true", help="交互调整 ERP 投影的朝向和视野")
     parser.add_argument("--panorama", type=Path, help="预览模式使用指定的 ERP 图片")
     parser.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
@@ -125,14 +129,18 @@ def main():
         parser.error("--panorama 仅用于预览，且不能与 --dataset 同时使用")
     if args.dataset is None and (args.local or (args.preview and args.panorama is None)):
         parser.error("自采模式需要 --dataset，预览模式需要 --dataset 或 --panorama")
-    dataset = (args.dataset or DATASET).resolve()
+    if args.samples and args.output is not None:
+        parser.error("自采样本轨迹直接保存到各样本的 trajectories 目录")
+    dataset = (args.dataset or (Path(DEFAULT_SAMPLES) if args.samples else DATASET)).resolve()
+    if args.samples and not dataset.is_dir():
+        parser.error(f"样本目录不存在（{dataset}）")
     default_output = dataset / "annotations" if args.local else OUTPUT
     output = (args.trajectories if args.retry else args.output or default_output).resolve()
-    if not args.preview and (dataset.is_relative_to(output) or (
+    if not (args.preview or args.samples) and (dataset.is_relative_to(output) or (
             output.is_relative_to(dataset) and (not args.local or output != dataset / "annotations"))):
         parser.error("标注目录必须位于原始数据集之外")
-    translations = {} if (args.local or args.preview) else load_translations(args.translations)
-    if not (args.local or args.preview or translations):
+    translations = {} if (args.local or args.preview or args.samples) else load_translations(args.translations)
+    if not (args.local or args.preview or args.samples or translations):
         print(f"未找到中文译文。可按 README 生成缓存：{args.translations}", flush=True)
     with ExitStack() as context:
         if args.preview:
@@ -141,6 +149,12 @@ def main():
             except (OSError, ValueError) as error:
                 parser.error(str(error))
             print(f"预览原图 {session.source}", flush=True)
+        elif args.samples:
+            context.enter_context(output_lock(dataset))
+            try:
+                session = SampleSession(dataset)
+            except (OSError, ValueError, KeyError) as error:
+                parser.error(str(error))
         elif args.retry:
             queue = read_queue(output)
             if not queue or not queue["ready"]:

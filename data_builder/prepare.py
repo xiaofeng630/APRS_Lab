@@ -34,27 +34,46 @@ def image_identity(path):
         return rgb.size, digest
 
 
-def prepare_manual(source, output):
+def prepare_manual(source, output, *, samples=False):
     """Use the pre-action RGB and EgoSphere for each saved human label."""
-    origin = json.loads((source / "source.json").read_text(encoding="utf-8"))
-    require(origin.get("mode") == "local_erp", "expected a local ERP annotation directory")
+    if samples:
+        paths = sorted(source.glob("sample_*/trajectories/trajectory_*/trajectory.json"))
+    else:
+        origin = json.loads((source / "source.json").read_text(encoding="utf-8"))
+        require(origin.get("mode") == "local_erp", "expected a local ERP annotation directory")
+        paths = sorted(source.glob("train_*/trajectory.json"))
     rows = []
-    for path in sorted(source.glob("train_*/trajectory.json")):
+    for path in paths:
         doc = json.loads(path.read_text(encoding="utf-8"))
         if doc["status"] != "saved":
             continue
         scene = doc["annotation"]["image_path"]
+        trajectory = f"local_{path.parent.name}"
+        if samples:
+            sample = path.parent.parent.parent.name
+            trajectory = f"local_{sample}_{path.parent.name}"
+            require(doc["sample_id"] == sample and doc["trajectory_id"] == trajectory,
+                    f"trajectory provenance mismatch: {path}")
+            scene = doc["scene_id"]
         instruction = doc["instruction"]
         for step in doc["steps"]:
             observation = doc["observations"][step["observation_index"]]
             action = json.dumps(step["action"], separators=(",", ":"), allow_nan=False)
             parse_action(action)
             orientation = observation["orientation"]
+            images = []
+            for key in ("rgb", "egosphere"):
+                relative = observation[key]
+                image = (path.parent / relative).resolve(strict=True)
+                if samples:
+                    expected = f"frames/{observation['index']:06d}_{key}.png"
+                    require(relative == expected and image == path.parent.resolve() / expected,
+                            f"only pre-action observation frames can be exported: {path}")
+                images.append(str(image))
             rows.append({
-                "scene_id": scene, "trajectory_id": f"local_{path.parent.name}", "step": step["index"],
+                "scene_id": scene, "trajectory_id": trajectory, "step": step["index"],
                 "orientation_deg": [orientation["yaw_deg"], orientation["pitch_deg"]],
-                "images": [str((path.parent / observation[key]).resolve(strict=True))
-                           for key in ("rgb", "egosphere")],
+                "images": images,
                 "system": SYSTEM,
                 "conversations": [
                     {"from": "human", "value": (
@@ -211,15 +230,21 @@ if __name__ == "__main__":
     inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--source", type=Path)
     inputs.add_argument("--manual-annotations", type=Path, help="local ERP annotation directory")
+    inputs.add_argument("--sample-trajectories", type=Path, help="self-captured samples directory")
     parser.add_argument("--raw", type=Path, default=RAW_ROOT)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    if args.manual_annotations and args.output is None:
-        parser.error("--manual-annotations requires --output")
+    if (args.manual_annotations or args.sample_trajectories) and args.output is None:
+        parser.error("manual trajectory export requires --output")
     output = (args.output or ROOT / "outputs/prepare").resolve()
     if output.exists() and any(output.iterdir()):
         parser.error("use an empty output directory")
-    if args.manual_annotations:
+    if args.sample_trajectories:
+        source = args.sample_trajectories.resolve()
+        if output.is_relative_to(source):
+            parser.error("use an output directory outside the sample tree")
+        prepare_manual(source, output, samples=True)
+    elif args.manual_annotations:
         prepare_manual(args.manual_annotations.resolve(), output)
     else:
         source = args.source or args.raw / "sft_dataset"

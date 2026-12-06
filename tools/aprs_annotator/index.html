@@ -63,6 +63,29 @@
         <p class="hint">拖动绘制目标框。目标跨接缝时，勾选对应选项，在两侧目标之间拖框，框的上下边缘对齐目标的上下边缘。</p>
       </section>
     </section>
+    <section id="sample-controls" hidden aria-label="自采样本">
+      <fieldset id="sample-picker">
+        <legend>自采样本</legend>
+        <label>切换样本 <select id="sample-file"></select></label>
+      </fieldset>
+      <form id="sample-form" hidden>
+        <p id="sample-description" class="hint"></p>
+        <p id="sample-reference-poses" class="hint"></p>
+        <fieldset id="sample-start-controls">
+          <legend>新建轨迹</legend>
+          <label>初始视角
+            <select id="sample-initial-mode">
+              <option value="default">样本默认</option>
+              <option value="manual">手动设置</option>
+              <option value="random">球面随机</option>
+            </select>
+          </label>
+          <label class="sample-manual" hidden>初始 yaw <input id="sample-yaw" type="number" min="-180" max="180" step="any" required></label>
+          <label class="sample-manual" hidden>初始 pitch <input id="sample-pitch" type="number" min="-90" max="90" step="any" required></label>
+          <button class="primary" type="submit">开始新轨迹</button>
+        </fieldset>
+      </form>
+    </section>
     <section id="task" hidden aria-label="当前任务">
       <div class="task">
         <p id="retry-task" class="hint" hidden></p>
@@ -73,6 +96,7 @@
         <dl class="metrics">
           <div><dt>初始 yaw / pitch</dt><dd id="initial"></dd></div>
           <div><dt>当前 yaw / pitch</dt><dd id="current"></dd></div>
+          <div id="final-stat" hidden><dt>参考 yaw / pitch</dt><dd id="final"></dd></div>
           <div><dt>搜索步数</dt><dd id="moves"></dd></div>
           <div><dt>累计覆盖率</dt><dd id="coverage"></dd></div>
           <div id="visibility-stat" hidden><dt>目标框可见比例</dt><dd id="visibility"></dd></div>
@@ -86,6 +110,14 @@
           </div>
           <div id="panorama" class="frame panorama"></div>
           <p class="hint" id="hint">点击图中任意位置移动。青色轮廓表示当前视野。</p>
+          <form id="sample-move-form" hidden>
+            <fieldset id="sample-move-controls">
+              <legend>手动转向</legend>
+              <label>Yaw <input id="move-yaw" type="number" min="-180" max="180" step="any" required>°</label>
+              <label>Pitch <input id="move-pitch" type="number" min="-90" max="90" step="any" required>°</label>
+              <button type="submit">移动</button>
+            </fieldset>
+          </form>
           <fieldset id="options">
             <legend>显示辅助</legend>
             <label><input type="checkbox" name="panorama">完整原始全景图</label>

@@ -47,6 +47,12 @@ function updateControls() {
     byId("preview-save").disabled = pending || !viewReady;
     return;
   }
+  if (state.sample_mode) {
+    byId("sample-picker").disabled = pending;
+    byId("sample-start-controls").disabled = pending || Boolean(state.problem);
+    byId("sample-move-controls").disabled = pending || !viewReady || Boolean(state.problem) || state.stopped;
+    if (state.sample_setup) return;
+  }
   if (state.setup) {
     byId("setup-controls").disabled = pending || !viewReady;
     byId("start").disabled = !box;
@@ -56,7 +62,7 @@ function updateControls() {
   const canAnnotate = !pending && viewReady && !state.problem;
   for (const button of buttons) {
     switch (button.dataset.operation) {
-      case "skip": button.hidden = state.retry; button.disabled = pending || state.retry; break;
+      case "skip": button.hidden = state.retry || state.sample_mode; button.disabled = pending || button.hidden; break;
       case "undo": button.disabled = !canAnnotate || !state.actions; break;
       case "save": button.disabled = !canAnnotate || (state.retry ? !state.stopped : !state.actions); break;
       case "stop": button.disabled = !canAnnotate || state.stopped || (state.local && !state.can_stop); break;
@@ -72,8 +78,29 @@ async function show(next) {
   const previous = state;
   state = next;
   byId("setup").hidden = !next.setup;
-  byId("task").hidden = next.done || next.setup || next.preview;
+  byId("task").hidden = next.done || next.setup || next.preview || next.sample_setup;
   byId("preview").hidden = !next.preview;
+  byId("sample-controls").hidden = !next.sample_mode;
+  if (next.sample_mode) {
+    const select = byId("sample-file");
+    select.replaceChildren(...next.samples.map(({id, saved, drafts}) => new Option(
+      `${id} · 已保存 ${saved}${drafts ? " · 有草稿" : ""}`, id)));
+    select.value = next.filename;
+    byId("sample-form").hidden = !next.sample_setup;
+    if (next.sample_setup) {
+      byId("progress").textContent = next.filename;
+      byId("sample-description").textContent = next.instruction ?? "";
+      byId("sample-reference-poses").textContent = next.default_initial
+        ? `默认初始 ${orientation(next.default_initial)} · 目标参考 ${orientation(next.final)}` : "";
+      byId("sample-initial-mode").value = "default";
+      byId("sample-yaw").value = next.default_initial?.yaw_deg ?? 0;
+      byId("sample-pitch").value = next.default_initial?.pitch_deg ?? 0;
+      updateSampleInitial();
+      if (next.problem) message(next.problem, true);
+      updateControls();
+      return;
+    }
+  }
   if (next.preview) {
     byId("heading").textContent = document.title = "云台视角预览";
     byId("progress").textContent = next.filename;
@@ -117,7 +144,8 @@ async function show(next) {
     if (!next.retry) byId("progress").textContent = `已处理全部 ${next.total} 条训练样本`;
     return;
   }
-  if (next.local) byId("progress").textContent = `${next.filename} · 任务 ${next.row + 1}`;
+  if (next.sample_mode) byId("progress").textContent = `${next.filename} · ${next.trajectory}`;
+  else if (next.local) byId("progress").textContent = `${next.filename} · 任务 ${next.row + 1}`;
   else if (!next.retry) byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
   byId("retry-task").hidden = !next.retry;
   if (next.retry) byId("retry-task").textContent = `${next.split} · Parquet 行 ${next.row} · ${next.bucket}`;
@@ -128,6 +156,13 @@ async function show(next) {
   byId("instruction-zh").textContent = next.instruction_zh || "暂无中文译文";
   byId("initial").textContent = orientation(next.initial);
   byId("current").textContent = orientation(next.current);
+  byId("final-stat").hidden = !next.sample_mode;
+  byId("final").textContent = orientation(next.final);
+  byId("sample-move-form").hidden = !next.sample_mode;
+  if (next.sample_mode && next.current) {
+    byId("move-yaw").value = Number(next.current.yaw_deg.toFixed(6));
+    byId("move-pitch").value = Number(next.current.pitch_deg.toFixed(6));
+  }
   byId("moves").textContent = next.moves;
   byId("coverage").textContent = pct(next.coverage);
   byId("visibility").textContent = next.local
@@ -148,8 +183,8 @@ async function show(next) {
     option.checked = next.display[option.name];
     if (option.name === "visibility") option.closest("label").hidden = next.retry || next.local;
   }
-  byId("task").querySelector('[data-operation="save"]').textContent = next.local
-    ? "保存并新建任务" : "保存并进入下一条";
+  byId("task").querySelector('[data-operation="save"]').textContent = next.sample_mode
+    ? "保存轨迹" : next.local ? "保存并新建任务" : "保存并进入下一条";
   updateControls();
   if (next.problem) {
     message(`当前任务无法加载：${next.problem}。${next.retry ? "" : "可跳过此任务。"}`, true);
@@ -280,6 +315,31 @@ byId("task-form").addEventListener("submit", (event) => {
     yaw: byId("yaw").valueAsNumber,
     pitch: byId("pitch").valueAsNumber,
   });
+});
+
+function updateSampleInitial() {
+  const manual = byId("sample-initial-mode").value === "manual";
+  for (const label of document.querySelectorAll(".sample-manual")) {
+    label.hidden = !manual;
+    label.querySelector("input").disabled = !manual;
+  }
+}
+byId("sample-file").addEventListener("change", (event) =>
+  run("select_sample", {filename: event.target.value}));
+byId("sample-initial-mode").addEventListener("change", updateSampleInitial);
+byId("sample-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  run("start_sample", {
+    initial_mode: byId("sample-initial-mode").value,
+    yaw: byId("sample-yaw").valueAsNumber,
+    pitch: byId("sample-pitch").valueAsNumber,
+  });
+});
+byId("sample-move-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const yaw = byId("move-yaw").valueAsNumber;
+  const pitch = byId("move-pitch").valueAsNumber;
+  run("move", {u: (yaw + 180) / 360, v: (90 - pitch) / 180});
 });
 
 byId("panorama").addEventListener("click", (event) => {

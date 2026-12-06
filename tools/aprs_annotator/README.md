@@ -13,6 +13,58 @@ python -m tools.aprs_annotator
 
 在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。工具使用环境中已有的 NumPy、OpenCV、Pillow、PyArrow 和 Python 标准库。默认读取 `/home/xiaofeng/datasets/APRS_dataset/data/train.parquet`，根据 `image_path` 读取全景图。可用 `--dataset`、`--output`、`--port` 调整数据集根目录、标注目录和本地端口。同一个输出目录同时只允许一个服务写入。
 
+## 为自采样本标注搜索轨迹
+
+在项目根目录启动，浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。
+
+```bash
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator --samples \
+  --dataset /home/xiaofeng/datasets/dog_dataset/samples
+```
+
+`--samples` 默认读取上面的目录。启动时优先恢复最近编辑的草稿，否则优先选择未保存过轨迹的样本。
+样本下拉列表显示已保存条数和草稿状态。切换样本会保留当前草稿，回到原样本即可续标。
+保存当前轨迹后，点击 **开始新轨迹** 可为同一个样本创建下一条，起点可选样本默认 PT、手动 PT 或球面随机 PT。
+
+点击交互全景或输入 yaw、pitch 移动，沿用原有 1° 动作步进。每次移动会更新当前 RGB 和历史 EgoSphere，
+并自动保存草稿。目标框可见比例达到 80% 后可按 **确认找到（STOP）**，再按 **保存轨迹**。
+也可在至少一步 MOVE 后保存搜索片段，此时轨迹没有 STOP 标签。**撤销上一步** 撤销刚才的动作，
+**重置当前任务** 将当前草稿还原到该轨迹的起点。显示辅助中的完整全景、目标框和最终参考 RGB 只供人工查看。
+投影为 1920×1080，HFOV 52.76°，VFOV 31.18°。
+
+```text
+sample_000001/
+└── trajectories/
+    ├── trajectory_001/
+    │   ├── trajectory.json
+    │   └── frames/
+    │       ├── 000000_rgb.png
+    │       ├── 000000_egosphere.png
+    │       └── ...
+    └── trajectory_002/
+        └── ...
+```
+
+`trajectory.json` 沿用人工标注的 schema 1，记录状态、样本与轨迹编号、起点模式、目标描述和框、
+初始及参考 PT、相机参数和显示辅助的启用步号。每个 `observations` 条目记录 PT、RGB/EgoSphere
+相对路径、覆盖率和目标框可见比例。每个 `steps` 条目记录动作、动作前后 PT 和观测索引。
+MOVE 增加一帧观测，STOP 复用当前帧。每次新建轨迹都会初始化独立的 EgoSphere 和动作历史。
+
+### 导出动作 SFT
+
+```bash
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m data_builder.prepare \
+  --sample-trajectories /home/xiaofeng/datasets/dog_dataset/samples \
+  --output /home/xiaofeng/datasets/dog_dataset/manual_sft
+```
+
+输出使用空目录，生成 `local_sft.jsonl` 和 LLaMA-Factory 的 `dataset_info.json`，注册名为 `local_sft`。
+只导出已保存的轨迹，每步一条 ShareGPT 样本。模型输入为动作前的当前 RGB、该步 EgoSphere 和目标描述，
+助手标签为相对 PT 的 MOVE JSON 或 STOP JSON，沿用 `datasets/action_sft/hos_train.jsonl` 的动作监督格式。
+完整全景、目标框和最终参考 RGB 均留在标注端。不同目标若来自同一原始全景图，会共享 `scene_id`，
+划分训练集和验证集时可按该字段分组。无人工推理文本时只导出动作标签。已有的空间推理配置需要独立提供推理标注。
+
 ## 自采 ERP 全景图
 
 ```bash

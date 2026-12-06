@@ -71,3 +71,6 @@ button.primary { background: var(--accent); border-color: var(--accent); color: 
   .preview-comparison { grid-template-columns: minmax(0, 1fr); }
   .observations { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+#sample-controls input[type="number"], #sample-move-form input[type="number"] { width: 6em; }
+#sample-file { max-width: 100%; }
