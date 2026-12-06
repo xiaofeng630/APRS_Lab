@@ -45,12 +45,10 @@ cd /home/xiaofeng/workspace/APRS_Lab
 conda activate qwen_vl
 python -m tools.aprs_annotator.build_dataset \
   --dataset /home/xiaofeng/datasets/dog_dataset \
-  --output /home/xiaofeng/datasets/dog_dataset_generated \
-  --api-config configs/actor.local.json \
-  --base-url "$APRS_REMOTE_BASE_URL"
+  --output /home/xiaofeng/datasets/dog_dataset_generated_token_plan
 ```
 
-输入目录顶层支持 JPG、JPEG 和 PNG，采用扩展名与文件格式一致、方向正常的 2:1 ERP 图片。默认教师为 Qwen4-Max。可用 `--api-config` 指定现有凭据文件，或设置 `DASHSCOPE_API_KEY`，并提供与凭据配套的 HTTPS API 地址。教师每张图尝试提出 15～20 个目标。发送的 JPEG 去掉拍摄元数据并保留完整全景，宽度最高为 6080 像素。透视投影直接采样原图。 [Beyond Thinking 附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
+输入目录顶层支持 JPG、JPEG 和 PNG，采用扩展名与文件格式一致、方向正常的 2:1 ERP 图片。默认教师为百炼 Token Plan 的 Qwen4-Max。`configs/token_plan.local.json` 的 `DASHSCOPE_API_KEY` 字段填写套餐专属密钥，该文件由 Git 忽略。可用 `--api-config` 和 `--base-url` 显式指定其他配套的凭据文件和 HTTPS 地址。教师每张图尝试提出 15～20 个目标。发送的 JPEG 去掉拍摄元数据并保留完整全景，宽度最高为 6080 像素。透视投影直接采样原图。 [Beyond Thinking 附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
 
 初始视角对准 ERP 中心，最终视角对准原图像素框中心。归一化框范围为 [0,1000]，原图像素框的右、下边界为开区间。跨接缝时 `bbox_xyxy` 展开为一个连续框，右边界和中心横坐标可超过原图宽度，同时保留拆分的像素框。以原图目标框内均匀采样估算可见比例，保留达到门槛的目标。
 

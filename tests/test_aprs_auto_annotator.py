@@ -46,9 +46,11 @@ class AutoAnnotatorTest(unittest.TestCase):
             args = ["build_dataset", "--dataset", str(dataset), "--output", str(output)]
 
             with (patch.object(builder, "_session", return_value=session),
-                  patch.object(builder, "remote_connection", return_value=("https://example.test/v1", "fixture-token")),
+                  patch.object(builder, "remote_connection",
+                               return_value=("https://example.test/v1", "fixture-token")) as connect,
                   patch("sys.argv", args)):
                 self.assertEqual(builder.main(), 1)
+                connect.assert_called_once_with(builder.TOKEN_PLAN_CONFIG, builder.TOKEN_PLAN_URL)
 
             self.assertEqual(session.post.call_count, 3)
             for call, size in zip(session.post.call_args_list, sizes.values(), strict=True):

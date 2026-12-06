@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from configs.paths import ROOT
 from data_builder.aprs_search import parse_json, request_once, response_text
 from data_builder.teacher import accumulate, lock_directory, read_attempts, remote_connection, write_attempt
 from memory.projection import erp_pixel_to_angles, erp_to_perspective
@@ -26,6 +27,8 @@ from .geometry import HFOV, RGB_SIZE, VFOV, box_visibility
 from .session import write_json
 
 DEFAULT_MODEL = "qwen4-max"
+TOKEN_PLAN_URL = "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1"
+TOKEN_PLAN_CONFIG = ROOT / "configs/token_plan.local.json"
 MIN_VISIBLE_RATIO = 0.80
 TOKEN_FIELDS = ("requests", "responses_with_usage", "requests_without_usage",
                 "input_tokens", "output_tokens", "total_tokens", "reasoning_tokens")
@@ -320,7 +323,7 @@ def build_dataset(dataset, output, camera, threshold, *, model, api_config, base
         def request(panorama, journal):
             nonlocal connection
             if connection is None:
-                endpoint, key = remote_connection(api_config, base_url)
+                endpoint, key = remote_connection(api_config or TOKEN_PLAN_CONFIG, base_url or TOKEN_PLAN_URL)
                 connection = (stack.enter_context(_session(key)), endpoint, key)
             body = request_body(panorama, model)
             journal.parent.mkdir(exist_ok=True)
@@ -370,8 +373,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, required=True, help="原始全景图目录")
     parser.add_argument("--output", type=Path, required=True, help="独立的输出目录")
-    parser.add_argument("--api-config", type=Path)
-    parser.add_argument("--base-url", help="教师 HTTPS API 地址，包含 /v1")
+    parser.add_argument("--api-config", type=Path, help="默认读取 configs/token_plan.local.json")
+    parser.add_argument("--base-url", help="默认使用百炼 Token Plan 的 HTTPS API 地址")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--timeout", type=float, default=180)
     parser.add_argument("--hfov", type=float, default=HFOV)
