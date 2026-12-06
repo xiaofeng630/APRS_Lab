@@ -18,7 +18,7 @@ python -m tools.aprs_annotator
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
 conda activate qwen_vl
-python -m tools.aprs_annotator --local --dataset /home/xiaofeng/datasets/dog_dataset
+python -m tools.aprs_annotator --local --dataset /path/to/stitched-erp
 ```
 
 在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。
@@ -28,14 +28,14 @@ python -m tools.aprs_annotator --local --dataset /home/xiaofeng/datasets/dog_dat
 3. 点击交互式全景图移动视角，沿用两轴 1° 步进。当前 RGB、历史 EgoSphere 和目标可见比例始终显示，也可打开完整全景、目标框与中心、目标参考视角等辅助。当前视角覆盖目标框至少 80% 时可确认 STOP。也可保存仅含 MOVE 的搜索片段。
 4. 点 **保存并新建任务** 后可继续选择同一张图片，重新画框并指定初始朝向。每条轨迹使用独立目录，服务重启时恢复未完成的草稿。
 
-透视投影直接读取 6080×3040 原图，HFOV/VFOV 为 52.76°/31.18°，RGB 为 1920×1080，EgoSphere 为 1920×960。默认输出到 `/home/xiaofeng/datasets/dog_dataset/annotations`，沿用下文的 `trajectory.json` 和 `frames/` 结构。自采任务的 `parquet_row_index` 是本地任务编号。
+透视投影直接读取 6080×3040 原图，HFOV/VFOV 为 52.76°/31.18°，RGB 为 1920×1080，EgoSphere 为 1920×960。默认输出到所选 ERP 目录的 `annotations/`，沿用下文的 `trajectory.json` 和 `frames/` 结构。自采任务的 `parquet_row_index` 是本地任务编号。
 
 标注完成后可按需导出 ShareGPT 清单。每条动作使用动作前的 RGB 和 EgoSphere，STOP 使用确认时的观测。同一张图片的不同任务共用场景 ID。导出目录必须为空。
 
 ```bash
 python -m data_builder.prepare \
-  --manual-annotations /home/xiaofeng/datasets/dog_dataset/annotations \
-  --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
+  --manual-annotations /path/to/stitched-erp/annotations \
+  --output /path/to/stitched-erp/annotations/sft
 ```
 
 ## 云台视角对齐预览
@@ -43,12 +43,48 @@ python -m data_builder.prepare \
 ```bash
 conda activate qwen_vl
 python -m tools.aprs_annotator --preview --panorama \
-  /home/xiaofeng/datasets/dog_dataset_generated_leveled_test/panoramas/IMG_20261206_140140_318.JPG/leveled_erp.png
+  /path/to/leveled/panorama.png
 ```
 
 在浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)，在右侧选择本机的真实云台 RGB。参考图保留长宽比。方向键调整 yaw 和 pitch，每次 1°，按住 Shift 为 0.1°。四个角度都可直接输入，按 Enter 应用，也可在数字框内按上下键以 0.1° 步进。HFOV/VFOV 默认为 52.76°/31.18°，启用 **16:9 联动** 后按 `tan(HFOV/2) / tan(VFOV/2) = 16/9` 同步另一轴。
 
 点击 **下载 RGB 和参数** 或按 S，得到含 1920×1080 `rgb.png` 与 `parameters.json` 的 ZIP。仍可使用 `--preview --dataset <目录>` 预览目录中的最新 ERP。
+
+## 自采 INSP 数据集自动构建
+
+使用项目的 `qwen_vl` 环境，在仓库根目录运行。输入目录默认为
+`/home/xiaofeng/datasets/dog_dataset/ori`，输出目录默认为
+`/home/xiaofeng/datasets/dog_dataset`。只读取输入目录顶层的 `.insp` 文件。
+
+```bash
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.batch \
+  --input /home/xiaofeng/datasets/dog_dataset/ori \
+  --output /home/xiaofeng/datasets/dog_dataset
+```
+
+在同一个输出目录重跑相同命令即可续跑。程序用原文件 SHA-256 识别内容相同的输入，
+复用已校正 ERP、已保存的教师响应和标注，以及完整样本。已分配的编号在重启后保留。
+`--limit 1` 只处理按文件名排序的第一张，省略该参数或传 `--limit 0` 即遍历全部。
+`--timeout 180` 控制每次请求的超时秒数，`--retries 2` 设置限流、超时等可重试错误的额外尝试次数。
+默认使用配置在 `configs/token_plan.local.json` 的百炼 Token Plan Qwen4-Max，也支持
+`--api-config`、`--base-url`、`--model`。模型、地址或标定变化时使用另一个输出目录。
+
+INSP 双鱼眼拼接和方案 B 校正由 `insp.py` 实现，复用 `leveling.py` 的三维球面重采样。
+`--imu-config` 默认读取 `configs/insta360_one2_imu.json`，适用范围是实验使用的
+Insta360 One2 机身、固件、镜头参数、IMU 偏置和已验证的拍摄姿态。
+程序要求首帧位于可靠的静态 IMU 区间内，并检查加速度模长和方向范围。超出范围或数据缺失
+在 `failed/` 记录，跳过该图的教师调用及样本生成。拼接采用固定镜头几何和重叠融合，
+靠近相机的物体在接缝附近可能有视差。
+
+`build_dataset.py` 提供教师标注、BBox 校验、可见率和 RGB 导出。全景图为 6080×3040。
+初始视角为校正 ERP 中心，最终视角为目标框中心。两幅 RGB 均为 1920×1080，
+HFOV 为 52.76°，VFOV 为 31.18°，最终视角中目标框的等面积球面可见比例最低为 80%。
+
+- `samples/sample_000001/` 含 `panorama.png`、`initial_rgb.jpg`、`final_rgb.jpg`、`prompt.txt` 和 `meta.json`。所有目标使用全局编号，来自同一原图的样本通过硬链接共享 ERP。
+- `panoramas/<SHA-256>/` 保存校正 ERP、IMU 校正报告与样本编号分配记录。
+- `annotations/<SHA-256>/` 保存教师原始响应、请求记录和结构化标注。
+- `failed/` 保存未完成的图及阶段错误，`summary.json` 保存累计统计及本次运行的 Token 消耗。
 
 ## 自采 ERP 数据集自动构建
 
@@ -56,8 +92,8 @@ python -m tools.aprs_annotator --preview --panorama \
 cd /home/xiaofeng/workspace/APRS_Lab
 conda activate qwen_vl
 python -m tools.aprs_annotator.build_dataset \
-  --dataset /home/xiaofeng/datasets/dog_dataset \
-  --output /home/xiaofeng/datasets/dog_dataset_generated_token_plan
+  --dataset /path/to/stitched-erp \
+  --output /path/to/erp-export
 ```
 
 输入目录顶层支持 JPG、JPEG 和 PNG，采用扩展名与文件格式一致、方向正常的 2:1 ERP 图片。默认教师为百炼 Token Plan 的 Qwen4-Max。`configs/token_plan.local.json` 的 `DASHSCOPE_API_KEY` 字段填写套餐专属密钥，该文件由 Git 忽略。可用 `--api-config` 和 `--base-url` 显式指定其他配套的凭据文件和 HTTPS 地址。教师每张图尝试提出 15～20 个目标。发送的 JPEG 去掉拍摄元数据并保留完整全景，宽度最高为 6080 像素。透视投影直接采样原图。 [Beyond Thinking 附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
@@ -148,41 +184,3 @@ datasets/manual_annotations/aprs/
 - `observations` 为每次取景保存朝向、图像相对路径、累计覆盖率和目标框可见比例。第一帧是初始观测，其后的帧是每次 MOVE 后的观测。PNG 为干净图像，训练 EgoSphere 以初始 yaw 为中心。
 - `steps` 记录每条动作的 `before`、`after`、`observation_index` 和 `result_observation_index`，MOVE 另有 `requested_center`。动作格式是 `{"action":"move","delta_theta":17,"delta_phi":-8}` 或 `{"action":"stop"}`。
 - 转换为 SFT 样本时，每个 step 用 `observation_index` 取移动前或确认时的 RGB 和 EgoSphere，加上轨迹的 `instruction` 作为输入，以 `action` 作为标签。STOP 的输入和结果观测相同。末尾只有 MOVE 的轨迹不会产生 STOP 标签。
-
-批量自采数据正式入口（在项目根目录运行）：
-
-```bash
-/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.batch \
-  --dataset /home/xiaofeng/datasets/dog_dataset \
-  --output /home/xiaofeng/datasets/dog_dataset_generated
-```
-
-`--limit 2` 用于小批验证；去掉后处理全部图片。同一输出目录重复运行恢复校正、教师响应和完整样本。
-`--timeout 180` 为单次 API 超时秒数，`--retries 2` 为额外重试次数。
-`--api-config`、`--base-url`、`--model` 沿用原教师配置，默认 qwen4-max。
-`--hfov 52.76 --vfov 31.18 --rgb-width 1920 --rgb-height 1080 --min-visible-ratio 0.8`
-控制固定 1× 相机和筛选阈值。改变相机、教师或提示词需使用新的输出目录。
-
-水平估计使用 8 个 90° 透视方向的长线段球面反投影，RANSAC 及加权 SVD
-拟合现场竖直方向。至少 12 条内点、3 个方向、35% 加权共识及小于 1° 中位残差
-才自动接受；不足则写入 failed 并停止该图后续处理。0.25° 以内直接保存原像素。
-这是结构线索估计，可信度是线段共识比例，并非统计概率；待审核图片需人工检查。
-
-正式样本位于 `samples/sample_000001/`，每份包含完整 panorama.png（优先硬链接）、
-两个干净 RGB、UTF-8 prompt.txt 和带校正报告的 meta.json。
-`panoramas` 保留校正报告、完整 ERP 和可恢复的透视缓存；`annotations` 保留原始
-教师请求日志及解析 JSON；`failed` 保留失败/待审核报告；summary.json 每张处理后更新。
-输出目录写锁防止并发编号冲突，原图 SHA-256 隔离同名文件并共享完全相同的输入。
-
-为待审核图片生成静态人工检查材料（不调用 API、不批准图片）：
-
-```bash
-/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.review_materials \
-  --output /home/xiaofeng/datasets/dog_dataset_generated
-```
-
-打开输出下的 `review/README.md`，或直接查看各目录的 `perspective_comparison.jpg`。
-每行是一个方向，左列原图、右列候选校正，黄色线为固定水平/竖直参照；
-检查多个方向的门框、立柱、墙角是否竖直。`panorama_before_after.jpg` 提供全景总览。
-这些均为缩略检查图，不改变原图、校正缓存或训练样本；
-`decision.json` 供记录结论，重跑保留已有记录，修改它不会自动放行样本。

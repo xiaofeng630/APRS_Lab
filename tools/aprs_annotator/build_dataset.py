@@ -199,6 +199,36 @@ def rgb_jpeg(panorama, yaw, pitch, camera):
     return encoded.getvalue()
 
 
+def filter_targets(annotation, width, height, camera, threshold):
+    retained, filtered = [], []
+    for target in annotation["targets"]:
+        x1, y1, x2, y2 = target["bbox_xyxy"]
+        yaw, pitch = target["center"]["yaw_deg"], target["center"]["pitch_deg"]
+        ratio = box_visibility({"Img_W": width, "Img_H": height, "Box_X": x1, "Box_Y": y1,
+                                "Box_W": x2 - x1, "Box_H": y2 - y1}, yaw, pitch,
+                               hfov=camera["hfov_deg"], vfov=camera["vfov_deg"])
+        if ratio < threshold:
+            filtered.append({"id": target["id"], "category": target["category"],
+                             "reason": "visible_ratio_below_threshold", "visible_ratio_at_final": ratio})
+        else:
+            retained.append((target, ratio))
+    return retained, filtered
+
+
+def write_view_pair(folder, panorama, target, ratio, camera, initial_rgb, metadata):
+    height, width = panorama.shape[:2]
+    yaw, pitch = target["center"]["yaw_deg"], target["center"]["pitch_deg"]
+    (folder / "initial_rgb.jpg").write_bytes(initial_rgb)
+    (folder / "final_rgb.jpg").write_bytes(rgb_jpeg(panorama, yaw, pitch, camera))
+    (folder / "prompt.txt").write_text(target["description"] + "\n", encoding="utf-8")
+    write_json(folder / "meta.json", {
+        **target, **metadata, "panorama_size": [width, height], "initial_yaw_deg": 0.0,
+        "initial_pitch_deg": 0.0, "final_yaw_deg": yaw, "final_pitch_deg": pitch,
+        "visible_ratio_at_final": ratio, **camera, "HFOV": camera["hfov_deg"], "VFOV": camera["vfov_deg"],
+        "rgb_width": camera["rgb_size"][0], "rgb_height": camera["rgb_size"][1],
+    })
+
+
 def export_views(panorama, source, annotation, directory, camera, threshold, leveled_path=None):
     destination = directory / "samples"
     settings = {"camera": camera, "min_visible_ratio": threshold}
@@ -214,38 +244,18 @@ def export_views(panorama, source, annotation, directory, camera, threshold, lev
     provenance = {"source_image": str(source), "panorama_path": str(leveled_path or source)}
     if leveled_path is not None:
         provenance["leveled_erp_path"] = str(leveled_path)
-    initial_yaw, initial_pitch = erp_pixel_to_angles(width / 2, height / 2, width, height)
-    initial_rgb = None
-    retained, filtered = [], []
+    accepted, filtered = filter_targets(annotation, width, height, camera, threshold)
+    initial_rgb = rgb_jpeg(panorama, 0, 0, camera) if accepted else None
+    retained = []
     with TemporaryDirectory(prefix=".render-", dir=directory) as temporary:
         staging = Path(temporary) / "samples"
         staging.mkdir()
-        for target in annotation["targets"]:
-            x1, y1, x2, y2 = target["bbox_xyxy"]
-            yaw, pitch = target["center"]["yaw_deg"], target["center"]["pitch_deg"]
-            ratio = box_visibility({"Img_W": width, "Img_H": height, "Box_X": x1, "Box_Y": y1,
-                                    "Box_W": x2 - x1, "Box_H": y2 - y1}, yaw, pitch,
-                                   hfov=camera["hfov_deg"], vfov=camera["vfov_deg"])
-            if ratio < threshold:
-                filtered.append({"id": target["id"], "category": target["category"],
-                                 "reason": "visible_ratio_below_threshold", "visible_ratio_at_final": ratio})
-                continue
-
-            if initial_rgb is None:
-                initial_rgb = rgb_jpeg(panorama, initial_yaw, initial_pitch, camera)
+        for target, ratio in accepted:
             name = re.sub(r"[^\w-]+", "_", target["category"]).strip("_")[:40] or "target"
             folder = staging / f"{target['id']:02d}_{name}"
             folder.mkdir()
-            (folder / "initial_rgb.jpg").write_bytes(initial_rgb)
-            (folder / "final_rgb.jpg").write_bytes(rgb_jpeg(panorama, yaw, pitch, camera))
-            (folder / "prompt.txt").write_text(target["description"] + "\n", encoding="utf-8")
-            write_json(folder / "meta.json", {
-                **target, "sample_id": target["id"], "image_name": source.name, **provenance,
-                "panorama_size": [width, height], "initial_yaw_deg": initial_yaw,
-                "initial_pitch_deg": initial_pitch, "final_yaw_deg": yaw, "final_pitch_deg": pitch,
-                "visible_ratio_at_final": ratio, **camera, "HFOV": camera["hfov_deg"], "VFOV": camera["vfov_deg"],
-                "rgb_width": camera["rgb_size"][0], "rgb_height": camera["rgb_size"][1],
-            })
+            write_view_pair(folder, panorama, target, ratio, camera, initial_rgb,
+                            {"sample_id": target["id"], "image_name": source.name, **provenance})
             retained.append(folder.name)
 
         report = {"settings": settings, "samples": retained, "filtered": filtered}
