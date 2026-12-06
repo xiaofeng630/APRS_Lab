@@ -155,6 +155,26 @@ python -m data_builder.spatial generate --help
 
 `data_builder.spatial` 通过 `prepare` 固定初始样本和输入指纹，`generate` 调用教师或接续未完成样本，`extend` 扩展累计目标，`replace-failed` 留痕替换已达到失败上限的样本。默认使用 `datasets/spatial_sft/` 中的 v3 正式记录。新一轮独立生成可通过 `--dataset-dir` 指定新目录。使用远程教师时，配置 HTTPS 地址和 `DASHSCOPE_API_KEY`，也可在 `generate` 子命令传入 `--api-config`。续传校验来源清单、Prompt 哈希、输入图片和尝试日志。Action-200 和 Spatial-200 的动作沿用同一条专家标注。
 
+### 自采全景教师闭环实验
+
+`data_builder.dog_teacher` 复用自采数据的 Token Plan Responses API 配置和标注器的透视投影、可见比例与纯视觉 EgoSphere。默认从 `/home/xiaofeng/datasets/dog_dataset/samples` 用种子 42 选取 5 个样本，优先覆盖不同全景图。标注信息只用于本地评估。每次请求发送当前 RGB、EgoSphere、目标描述和必要姿态信息。
+
+在仓库根目录运行。默认读取 `configs/token_plan.local.json`，凭据文件可用 `--api-config` 指定。
+
+```bash
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+PYTHON=/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python
+"$PYTHON" -m data_builder.dog_teacher --prepare-only
+"$PYTHON" -m data_builder.dog_teacher --model qwen4-max --samples 5 --max-steps 8 --seed 42
+"$PYTHON" -m data_builder.dog_teacher --resume
+```
+
+`--prepare-only` 保存抽样清单且不发起 API 请求。`--sample sample_000045` 只跑清单内的指定样本。`--source` 和 `--output` 可配置输入和输出。启动与续跑都复用已有清单、已结束的轨迹和已落盘的响应。上次中断时若请求结果未知，续跑会将该轨迹标为 `interrupted_request`，保留现场并停止当前批次。再次续跑可处理其他样本。
+
+默认输出目录为 `/home/xiaofeng/datasets/dog_teacher_test`。根目录的 `manifest.json` 固定样本和实验配置，`summary.json` 保存汇总。每个样本独立保存 `panorama.png`、`source_meta.json` 和 `trajectory/`。其中 `trajectory.json` 沿用人工轨迹的 `observations`、`steps` 及前后姿态字段，并使用 `teacher_` 前缀标记轨迹来源。`frames/` 保存双图，`requests/` 保存请求提示、原始响应和请求日志。
+
+主动 STOP 或达到请求上限时，最终目标框可见比例达到 80% 即记为搜索成功。主动 STOP 成功率只以自主 STOP 的轨迹为分母，其余两项比例以已结束的轨迹为分母。初始观测计为第 0 步，第 8 次 MOVE 的执行结果也计入曾达 80% 的统计。居中误差为最终视轴与标注目标中心的球面夹角，累计旋转为 yaw 与 pitch 的绝对行程之和。重访使用 5° 的 yaw 和 pitch 容差。
+
 ## 微调
 
 完整动作训练和 Spatial-200 分别读取 `datasets/action_sft/` 与 `datasets/spatial_sft/` 的注册表。Action-200 入口使用完整动作训练集和固定索引在临时目录恢复对照数据。训练使用同一 Qwen3-VL 聊天模板和 65,536–737,280 像素预算，结果写到 `outputs/training/`。
