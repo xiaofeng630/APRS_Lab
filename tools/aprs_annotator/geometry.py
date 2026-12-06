@@ -83,7 +83,7 @@ class Scene:
 
         with Image.open(dataset / row["image_path"]) as image:
             if image.size != (row["Img_W"], row["Img_H"]):
-                raise ValueError("原图尺寸和 Parquet 标注不一致")
+                raise ValueError("原图尺寸和标注不一致")
             self.panorama = np.asarray(image.convert("RGB"))
         self.display = cv2.resize(self.panorama, ERP_SIZE, interpolation=cv2.INTER_LINEAR)
         if teacher_metrics:

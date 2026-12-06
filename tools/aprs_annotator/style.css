@@ -38,6 +38,14 @@ dd { font-variant-numeric: tabular-nums; line-height: 1.55; }
 .retry-views .rgb { aspect-ratio: 4 / 3; }
 .panorama img { cursor: crosshair; touch-action: manipulation; user-select: none; }
 .panorama img[aria-disabled="true"] { cursor: default; }
+#setup { max-width: 1280px; }
+#setup-controls { margin: 0 0 12px; align-items: center; padding: 10px 12px; }
+#setup-controls .description { flex-basis: 100%; }
+#description { flex: 1; min-width: 0; }
+#yaw, #pitch { width: 6em; }
+#source-panorama { position: relative; }
+#source-panorama img { touch-action: none; image-orientation: none; }
+.box-outline { position: absolute; border: 2px solid #ff6890; pointer-events: none; }
 .hint { margin: 9px 12px; }
 fieldset { display: flex; flex-wrap: wrap; gap: 8px 14px; margin: 8px 10px 10px; border: 1px solid var(--line); border-radius: 6px; }
 legend { color: var(--muted); font-size: .84rem; }

@@ -89,6 +89,7 @@ class StaleView(ValueError):
 class Session:
     camera = (HFOV, VFOV, RGB_SIZE)
     retry = False
+    stop_threshold = None
 
     def __init__(self, dataset, output, translations=None):
         self.dataset, self.output = dataset.resolve(), output.resolve()
@@ -122,7 +123,7 @@ class Session:
         self.target_preview = None
         self.problem = None
         self.display = dict.fromkeys(DISPLAY_OPTIONS, False)
-        self.display["visibility"] = self.retry
+        self.display["visibility"] = self.retry or self.stop_threshold is not None
         self.revision = uuid4().hex
         while self.index < len(self.tasks):
             split, index, bucket = self.tasks[self.index]
@@ -300,6 +301,9 @@ class Session:
         elif operation in ("move", "stop"):
             if self.stopped:
                 raise ValueError("已经确认 STOP，可撤销或保存")
+            if (operation == "stop" and self.stop_threshold is not None
+                    and current["box_visible_fraction"] < self.stop_threshold):
+                raise ValueError(f"目标框可见比例达到 {self.stop_threshold:.0%} 后才能确认 STOP")
             after = before
             action = {"action": "stop"}
             step = {"index": len(steps), "observation_index": current["index"], "before": before}
@@ -330,7 +334,7 @@ class Session:
             self.clean_frames(doc)
             if operation == "reset":
                 self.display = dict.fromkeys(DISPLAY_OPTIONS, False)
-                self.display["visibility"] = self.retry
+                self.display["visibility"] = self.retry or self.stop_threshold is not None
         else:
             raise ValueError("无效的标注操作")
         return self.state()

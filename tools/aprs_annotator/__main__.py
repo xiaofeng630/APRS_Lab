@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from data_builder.aprs_manual_queue import read_queue
 
+from .local import LocalSession
 from .prepare_retry import TRAJECTORIES
 from .retry import RetrySession
 from .session import (
@@ -55,6 +56,11 @@ class Handler(BaseHTTPRequestHandler):
             if not post and url.path in STATIC:
                 name, mime = STATIC[url.path]
                 return self.reply(HTTPStatus.OK, mime, Path(__file__).with_name(name).read_bytes())
+            if not post and url.path == "/view/source.jpg" and isinstance(session, LocalSession):
+                revision = parse_qs(url.query).get("rev", [""])[0]
+                with self.server.session_lock:
+                    data = session.source_image(revision)
+                return self.reply(HTTPStatus.OK, "image/jpeg", data)
             if not post and url.path in IMAGES:
                 revision = parse_qs(url.query).get("rev", [""])[0]
                 with self.server.session_lock:
@@ -98,19 +104,25 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, default=DATASET)
-    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--output", type=Path)
     parser.add_argument("--translations", type=Path, default=TRANSLATIONS, help="本地中文译文 JSON")
-    parser.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
+    mode.add_argument("--local", action="store_true", help="从目录中的 ERP JPEG 手工创建任务")
     parser.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    output = (args.trajectories if args.retry else args.output).resolve()
-    dataset = args.dataset.resolve()
-    if output.is_relative_to(dataset) or dataset.is_relative_to(output):
+    if args.local and args.dataset is None:
+        parser.error("自采模式需要 --dataset 指定全景图目录")
+    dataset = (args.dataset or DATASET).resolve()
+    default_output = dataset / "annotations" if args.local else OUTPUT
+    output = (args.trajectories if args.retry else args.output or default_output).resolve()
+    if dataset.is_relative_to(output) or (
+            output.is_relative_to(dataset) and (not args.local or output != dataset / "annotations")):
         parser.error("标注目录必须位于原始数据集之外")
-    translations = load_translations(args.translations)
-    if not translations:
+    translations = {} if args.local else load_translations(args.translations)
+    if not args.local and not translations:
         print(f"未找到中文译文。可按 README 生成缓存：{args.translations}", flush=True)
     with ExitStack() as context:
         if args.retry:
@@ -122,7 +134,13 @@ def main():
             session = RetrySession(dataset, output, read_queue(output), translations)
         else:
             context.enter_context(output_lock(output))
-            session = Session(dataset, output, translations)
+            if args.local:
+                try:
+                    session = LocalSession(dataset, output)
+                except (OSError, ValueError) as error:
+                    parser.error(str(error))
+            else:
+                session = Session(dataset, output, translations)
         server = context.enter_context(ThreadingHTTPServer(("127.0.0.1", args.port), Handler))
         server.session = session
         server.session_lock = Lock()

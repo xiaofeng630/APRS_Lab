@@ -12,6 +12,10 @@ const views = {
 let state;
 let pending = false;
 let viewReady = false;
+let drawingStart;
+let box;
+const sourceImage = byId("source-image");
+const boxOutlines = byId("source-panorama").querySelectorAll(".box-outline");
 
 function message(text, error = false) {
   const element = byId("message");
@@ -31,13 +35,19 @@ const pct = (value) => value === null ? "—" : `${(100 * value).toFixed(2)}%`;
 
 function updateControls() {
   if (!state || state.done) return;
+  if (state.setup) {
+    byId("setup-controls").disabled = pending || !viewReady;
+    byId("start").disabled = !box;
+    byId("yaw").disabled = byId("pitch").disabled = byId("random-pose").checked;
+    return;
+  }
   const canAnnotate = !pending && viewReady && !state.problem;
   for (const button of buttons) {
     switch (button.dataset.operation) {
       case "skip": button.hidden = state.retry; button.disabled = pending || state.retry; break;
       case "undo": button.disabled = !canAnnotate || !state.actions; break;
       case "save": button.disabled = !canAnnotate || (state.retry ? !state.stopped : !state.actions); break;
-      case "stop": button.disabled = !canAnnotate || state.stopped; break;
+      case "stop": button.disabled = !canAnnotate || state.stopped || (state.local && !state.can_stop); break;
       default: button.disabled = !canAnnotate;
     }
   }
@@ -47,8 +57,27 @@ function updateControls() {
 
 async function show(next) {
   viewReady = false;
+  const previous = state;
   state = next;
-  byId("task").hidden = next.done;
+  byId("setup").hidden = !next.setup;
+  byId("task").hidden = next.done || next.setup;
+  if (next.setup) {
+    byId("progress").textContent = "自采全景 · 创建任务";
+    if (!previous?.setup) byId("task-form").reset();
+    if (!previous?.setup || previous.filename !== next.filename) {
+      drawingStart = box = undefined;
+      drawBox();
+    }
+    const select = byId("source-file");
+    select.replaceChildren(...next.images.map((filename) => new Option(filename, filename)));
+    select.value = next.filename;
+    updateControls();
+    const src = `/view/source.jpg?rev=${next.revision}`;
+    if (sourceImage.getAttribute("src") !== src) sourceImage.src = src;
+    await sourceImage.decode();
+    viewReady = true;
+    return;
+  }
   if (next.retry) {
     const superseded = next.superseded ? ` · 已有成功 ${next.superseded}` : "";
     byId("progress").textContent = `待标注总数 ${next.total} · 已标注 ${next.annotated} · 剩余 ${next.remaining}${superseded}`;
@@ -57,17 +86,22 @@ async function show(next) {
     if (!next.retry) byId("progress").textContent = `已处理全部 ${next.total} 条训练样本`;
     return;
   }
-  if (!next.retry) byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
+  if (next.local) byId("progress").textContent = `${next.filename} · 任务 ${next.row + 1}`;
+  else if (!next.retry) byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
   byId("retry-task").hidden = !next.retry;
   if (next.retry) byId("retry-task").textContent = `${next.split} · Parquet 行 ${next.row} · ${next.bucket}`;
   byId("instruction").textContent = next.instruction ?? "—";
+  byId("instruction-label").textContent = next.local ? "目标描述" : "英文原文";
+  byId("instruction").lang = next.local ? "" : "en";
+  byId("translation").hidden = Boolean(next.local);
   byId("instruction-zh").textContent = next.instruction_zh || "暂无中文译文";
   byId("initial").textContent = orientation(next.initial);
   byId("current").textContent = orientation(next.current);
   byId("moves").textContent = next.moves;
   byId("coverage").textContent = pct(next.coverage);
-  byId("visibility").textContent = next.retry
-    ? `${pct(next.box_visibility)}（参考 ${pct(next.threshold)}）` : pct(next.box_visibility);
+  byId("visibility").textContent = next.local
+    ? `${pct(next.box_visibility)}（STOP 需达到 ${pct(next.threshold)}）`
+    : next.retry ? `${pct(next.box_visibility)}（参考 ${pct(next.threshold)}）` : pct(next.box_visibility);
   byId("visibility-stat").hidden = !next.display.visibility;
   byId("mode").textContent = next.display.panorama ? "完整全景" : "盲搜";
   byId("hint").textContent = next.stopped ? "已记录 STOP。可保存轨迹或撤销确认。"
@@ -81,11 +115,13 @@ async function show(next) {
   }
   for (const option of options) {
     option.checked = next.display[option.name];
-    if (option.name === "visibility") option.closest("label").hidden = next.retry;
+    if (option.name === "visibility") option.closest("label").hidden = next.retry || next.local;
   }
+  byId("task").querySelector('[data-operation="save"]').textContent = next.local
+    ? "保存并新建任务" : "保存并进入下一条";
   updateControls();
   if (next.problem) {
-    message(`当前任务无法加载：${next.problem}。${next.retry ? "" : "可跳过此行。"}`, true);
+    message(`当前任务无法加载：${next.problem}。${next.retry ? "" : "可跳过此任务。"}`, true);
     return;
   }
   if (next.current) {
@@ -142,14 +178,82 @@ async function run(operation, details = {}) {
   }
 }
 
-byId("panorama").addEventListener("click", (event) => {
-  if (!viewReady || pending || state.stopped || event.target.tagName !== "IMG") return;
-  const rect = event.target.getBoundingClientRect();
+function imagePoint(image, event) {
+  const rect = image.getBoundingClientRect();
   const normalize = (value) => Math.max(0, Math.min(1, value));
-  run("move", {
+  return {
     u: normalize((event.clientX - rect.left) / rect.width),
     v: normalize((event.clientY - rect.top) / rect.height),
+  };
+}
+
+function drawBox() {
+  const [left, top, right, bottom] = box ?? [0, 0, 0, 0];
+  const segments = byId("wrap-box").checked ? [[0, left], [right, 1]] : [[left, right]];
+  boxOutlines.forEach((outline, index) => {
+    const span = segments[index];
+    outline.hidden = !box || !span || span[0] === span[1];
+    if (outline.hidden) return;
+    outline.style.left = `${span[0] * 100}%`;
+    outline.style.width = `${(span[1] - span[0]) * 100}%`;
+    outline.style.top = `${top * 100}%`;
+    outline.style.height = `${(bottom - top) * 100}%`;
   });
+}
+
+sourceImage.addEventListener("pointerdown", (event) => {
+  if (!viewReady || pending || !event.isPrimary || event.button !== 0) return;
+  sourceImage.setPointerCapture(event.pointerId);
+  drawingStart = imagePoint(sourceImage, event);
+  box = undefined;
+  drawBox();
+  updateControls();
+});
+
+function updateBox(event) {
+  const {u, v} = imagePoint(sourceImage, event);
+  const {u: startU, v: startV} = drawingStart;
+  box = [Math.min(u, startU), Math.min(v, startV), Math.max(u, startU), Math.max(v, startV)];
+  drawBox();
+}
+
+sourceImage.addEventListener("pointermove", (event) => {
+  if (drawingStart && event.isPrimary) updateBox(event);
+});
+sourceImage.addEventListener("pointerup", (event) => {
+  if (!drawingStart || !event.isPrimary) return;
+  updateBox(event);
+  drawingStart = undefined;
+  if (box[0] === box[2] || box[1] === box[3]) box = undefined;
+  drawBox();
+  updateControls();
+});
+sourceImage.addEventListener("lostpointercapture", () => {
+  if (!drawingStart) return;
+  drawingStart = box = undefined;
+  drawBox();
+  updateControls();
+});
+
+byId("wrap-box").addEventListener("change", drawBox);
+byId("random-pose").addEventListener("change", updateControls);
+byId("source-file").addEventListener("change", (event) => run("select_image", {filename: event.target.value}));
+byId("task-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (!box || drawingStart || !viewReady) return;
+  const [left, top, right, bottom] = box;
+  run("start", {
+    box: byId("wrap-box").checked ? [right, top, left, bottom] : box,
+    description: byId("description").value,
+    random: byId("random-pose").checked,
+    yaw: byId("yaw").valueAsNumber,
+    pitch: byId("pitch").valueAsNumber,
+  });
+});
+
+byId("panorama").addEventListener("click", (event) => {
+  if (!viewReady || pending || state.stopped || event.target.tagName !== "IMG") return;
+  run("move", imagePoint(event.target, event));
 });
 
 for (const option of options) {

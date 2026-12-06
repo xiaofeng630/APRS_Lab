@@ -14,12 +14,35 @@
       <p id="progress">正在读取训练集…</p>
     </header>
     <p id="message" role="status"></p>
+    <section id="setup" hidden aria-label="创建自采任务">
+      <form id="task-form">
+        <fieldset id="setup-controls">
+          <legend>新建标注任务</legend>
+          <label>全景图片 <select id="source-file"></select></label>
+          <label><input type="checkbox" id="wrap-box">目标跨越左右接缝</label>
+          <label class="description">目标描述 <input id="description" required maxlength="500"></label>
+          <label>初始 yaw <input id="yaw" type="number" min="-180" max="180" step="any" value="0" required></label>
+          <label>初始 pitch <input id="pitch" type="number" min="-90" max="90" step="any" value="0" required></label>
+          <label><input id="random-pose" type="checkbox" checked>随机初始朝向</label>
+          <button id="start" class="primary" type="submit">开始标注</button>
+        </fieldset>
+      </form>
+      <section class="panel">
+        <div class="panel-heading"><h2>原始全景图</h2></div>
+        <div id="source-panorama" class="frame panorama">
+          <img id="source-image" alt="待绘制目标框的原始全景图" draggable="false">
+          <div class="box-outline" hidden></div>
+          <div class="box-outline" hidden></div>
+        </div>
+        <p class="hint">拖动绘制目标框。目标跨接缝时，勾选对应选项，在两侧目标之间拖框，框的上下边缘对齐目标的上下边缘。</p>
+      </section>
+    </section>
     <section id="task" hidden aria-label="当前任务">
       <div class="task">
         <p id="retry-task" class="hint" hidden></p>
         <div class="instructions" aria-label="目标描述">
-          <p><span class="instruction-label">英文原文</span><span id="instruction" lang="en"></span></p>
-          <p><span class="instruction-label">中文译文</span><span id="instruction-zh" lang="zh-CN"></span></p>
+          <p><span class="instruction-label" id="instruction-label">英文原文</span><span id="instruction" lang="en"></span></p>
+          <p id="translation"><span class="instruction-label">中文译文</span><span id="instruction-zh" lang="zh-CN"></span></p>
         </div>
         <dl class="metrics">
           <div><dt>初始 yaw / pitch</dt><dd id="initial"></dd></div>

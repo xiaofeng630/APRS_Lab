@@ -10,7 +10,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from PIL import Image
 
+from data_builder.prepare import prepare_manual, read_jsonl
 from tools.aprs_annotator.geometry import ERP_SIZE, RGB_SIZE, move_to, pose
+from tools.aprs_annotator.local import LocalSession
 from tools.aprs_annotator.session import (
     Session,
     StaleView,
@@ -164,3 +166,53 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.state["row"], 2)
         self.session = Session(self.dataset, self.output)
         self.assertEqual(self.session.state()["row"], 2)
+
+
+class LocalSessionTests(unittest.TestCase):
+    def test_repeat_panorama_resume_and_export_pre_action_pairs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            dataset = Path(temporary)
+            output = dataset / "annotations"
+            output.mkdir()
+            for filename in ("a.JPG", "b.JPG"):
+                Image.new("RGB", (4000, 2000), "green").save(dataset / filename)
+            session = LocalSession(dataset, output)
+
+            def apply(operation, **details):
+                return session.apply({"operation": operation, "revision": session.revision, **details})
+
+            self.assertEqual(session.state()["images"], ["a.JPG", "b.JPG"])
+            apply("select_image", filename="b.JPG")
+            start = apply("start", description="找到狗", box=[0.99, 0.48, 0.01, 0.52], yaw=0, pitch=0)
+            self.assertFalse(start["can_stop"])
+            self.assertEqual(session.scene.panorama.shape[:2], (2000, 4000))
+            self.assertEqual(session.doc["annotation"]["Box_W"], 80)
+            self.assertEqual(session.doc["stop_visible_fraction"], 0.8)
+            with self.assertRaisesRegex(ValueError, "80%"):
+                apply("stop")
+            at_target = apply("move", u=0, v=0.5)
+            self.assertTrue(at_target["can_stop"])
+            self.assertEqual(at_target["current"], pose(-180, 0))
+            self.assertTrue(apply("stop")["stopped"])
+
+            session = LocalSession(dataset, output)
+            self.assertTrue(session.state()["stopped"])
+            self.assertEqual(session.selected, "b.JPG")
+            self.assertTrue(apply("save")["setup"])
+            repeat = apply("start", description="另一个目标", box=[0.45, 0.45, 0.55, 0.55], random=True)
+            self.assertEqual(repeat["row"], 1)
+            self.assertEqual(repeat["filename"], "b.JPG")
+            self.assertTrue(-180 <= repeat["initial"]["yaw_deg"] < 180)
+            self.assertTrue(-90 <= repeat["initial"]["pitch_deg"] <= 90)
+
+            prepare_manual(output, output / "sft")
+            move, stop = read_jsonl(output / "sft/local_sft.jsonl")
+            self.assertEqual(move["orientation_deg"], [0, 0])
+            self.assertEqual(stop["orientation_deg"], [-180, 0])
+            self.assertEqual(stop["conversations"][1]["value"], '{"action":"stop"}')
+            for row, number in ((move, 0), (stop, 1)):
+                self.assertEqual(row["scene_id"], "b.JPG")
+                for path, kind, size in zip(row["images"], ("rgb", "egosphere"), (RGB_SIZE, ERP_SIZE)):
+                    self.assertEqual(Path(path).name, f"{number:06d}_{kind}.png")
+                    with Image.open(path) as frame:
+                        self.assertEqual(frame.size, size)

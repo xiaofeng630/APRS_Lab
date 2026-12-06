@@ -13,6 +13,31 @@ python -m tools.aprs_annotator
 
 在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。工具使用环境中已有的 NumPy、OpenCV、Pillow、PyArrow 和 Python 标准库。默认读取 `/home/xiaofeng/datasets/APRS_dataset/data/train.parquet`，根据 `image_path` 读取全景图。可用 `--dataset`、`--output`、`--port` 调整数据集根目录、标注目录和本地端口。同一个输出目录同时只允许一个服务写入。
 
+## 自采 ERP 全景图
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+python -m tools.aprs_annotator --local --dataset /home/xiaofeng/datasets/dog_dataset
+```
+
+在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。
+
+1. 选择目录中的全景 JPEG，在原图上拖出目标框并填写描述。框坐标按原图像素保存。若目标跨越全景左右接缝，勾选 **目标跨越左右接缝**，在两侧目标之间拖框，上下边缘对齐目标。粉色框会显示在图像两侧。
+2. 点 **开始标注** 时默认随机生成一个球面方向。取消 **随机初始朝向** 后可输入 yaw（−180° 至 +180°）和 pitch（−90° 至 +90°）。全景左缘为 −180°，中心为 0°，向右增加 yaw，向上增加 pitch。
+3. 点击交互式全景图移动视角，沿用两轴 1° 步进。当前 RGB、历史 EgoSphere 和目标可见比例始终显示，也可打开完整全景、目标框与中心、目标参考视角等辅助。当前视角覆盖目标框至少 80% 时可确认 STOP。也可保存仅含 MOVE 的搜索片段。
+4. 点 **保存并新建任务** 后可继续选择同一张图片，重新画框并指定初始朝向。每条轨迹使用独立目录，服务重启时恢复未完成的草稿。
+
+透视投影直接读取 6080×3040 原图，HFOV/VFOV 为 52.76°/31.18°，RGB 为 1920×1080，EgoSphere 为 1920×960。默认输出到 `/home/xiaofeng/datasets/dog_dataset/annotations`，沿用下文的 `trajectory.json` 和 `frames/` 结构。自采任务的 `parquet_row_index` 是本地任务编号。
+
+标注完成后可按需导出 ShareGPT 清单。每条动作使用动作前的 RGB 和 EgoSphere，STOP 使用确认时的观测。同一张图片的不同任务共用场景 ID。导出目录必须为空。
+
+```bash
+python -m data_builder.prepare \
+  --manual-annotations /home/xiaofeng/datasets/dog_dataset/annotations \
+  --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
+```
+
 ## 英文原文与中文译文
 
 任务区同时显示英文原文和简体中文译文。网页启动时读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，可用 `--translations` 指定其他缓存。译文只用于界面，轨迹和 SFT 仍使用原始 `Description`。

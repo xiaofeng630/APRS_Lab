@@ -1,4 +1,4 @@
-"""Validate HOS-SFT and write scene-isolated ShareGPT manifests."""
+"""Build ShareGPT manifests from HOS-SFT or local ERP annotations."""
 
 import argparse
 import hashlib
@@ -32,6 +32,46 @@ def image_identity(path):
         rgb = image.convert("RGB")
         digest = hashlib.sha256(str(rgb.size).encode() + rgb.tobytes()).hexdigest()
         return rgb.size, digest
+
+
+def prepare_manual(source, output):
+    """Use the pre-action RGB and EgoSphere for each saved human label."""
+    origin = json.loads((source / "source.json").read_text(encoding="utf-8"))
+    require(origin.get("mode") == "local_erp", "expected a local ERP annotation directory")
+    rows = []
+    for path in sorted(source.glob("train_*/trajectory.json")):
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        if doc["status"] != "saved":
+            continue
+        scene = doc["annotation"]["image_path"]
+        instruction = doc["instruction"]
+        for step in doc["steps"]:
+            observation = doc["observations"][step["observation_index"]]
+            action = json.dumps(step["action"], separators=(",", ":"), allow_nan=False)
+            parse_action(action)
+            orientation = observation["orientation"]
+            rows.append({
+                "scene_id": scene, "trajectory_id": f"local_{path.parent.name}", "step": step["index"],
+                "orientation_deg": [orientation["yaw_deg"], orientation["pitch_deg"]],
+                "images": [str((path.parent / observation[key]).resolve(strict=True))
+                           for key in ("rgb", "egosphere")],
+                "system": SYSTEM,
+                "conversations": [
+                    {"from": "human", "value": (
+                        f"Current observation: <image>\nEgoSphere: <image>\nReferring instruction: {instruction}"
+                    )},
+                    {"from": "gpt", "value": action},
+                ],
+            })
+    require(rows, "no saved annotation steps to export")
+    output.mkdir(parents=True, exist_ok=True)
+    with (output / "local_sft.jsonl").open("w", encoding="utf-8") as file:
+        for row in rows:
+            file.write(json.dumps(row, ensure_ascii=False) + "\n")
+    registry = {"local_sft": {"file_name": "local_sft.jsonl", "formatting": "sharegpt",
+                              "columns": {"messages": "conversations", "system": "system", "images": "images"}}}
+    (output / "dataset_info.json").write_text(json.dumps(registry, indent=2) + "\n", encoding="utf-8")
+    print(f"Exported {len(rows)} samples to {output / 'local_sft.jsonl'}")
 
 
 def prepare(source, raw, output):
@@ -168,14 +208,21 @@ def prepare(source, raw, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, default=None)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--source", type=Path)
+    inputs.add_argument("--manual-annotations", type=Path, help="local ERP annotation directory")
     parser.add_argument("--raw", type=Path, default=RAW_ROOT)
-    parser.add_argument("--output", type=Path, default=ROOT / "outputs/prepare")
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    output = args.output.resolve()
+    if args.manual_annotations and args.output is None:
+        parser.error("--manual-annotations requires --output")
+    output = (args.output or ROOT / "outputs/prepare").resolve()
     if output.exists() and any(output.iterdir()):
         parser.error("use an empty output directory")
-    source = args.source or args.raw / "sft_dataset"
-    if args.source is None and not source.is_dir():
-        source = CONVERSION_DIR
-    prepare(source.resolve(), args.raw.resolve(), output)
+    if args.manual_annotations:
+        prepare_manual(args.manual_annotations.resolve(), output)
+    else:
+        source = args.source or args.raw / "sft_dataset"
+        if args.source is None and not source.is_dir():
+            source = CONVERSION_DIR
+        prepare(source.resolve(), args.raw.resolve(), output)
