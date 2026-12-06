@@ -17,6 +17,13 @@ let drawingStart;
 let box;
 const sourceImage = byId("source-image");
 const boxOutlines = byId("source-panorama").querySelectorAll(".box-outline");
+const previewFields = {
+  yaw_deg: byId("preview-yaw"),
+  pitch_deg: byId("preview-pitch"),
+  hfov_deg: byId("preview-hfov"),
+  vfov_deg: byId("preview-vfov"),
+};
+let referenceUrl;
 
 function message(text, error = false) {
   const element = byId("message");
@@ -76,7 +83,12 @@ async function show(next) {
     img.src = `/view/rgb?rev=${next.revision}`;
     await img.decode();
     byId("preview-rgb").replaceChildren(img);
-    byId("preview-pose").textContent = `Yaw ${angle(next.current.yaw_deg)} · Pitch ${angle(next.current.pitch_deg)}`;
+    for (const [name, input] of Object.entries(previewFields)) {
+      input.value = Number(next.current[name].toFixed(6));
+    }
+    byId("preview-link").checked = next.fov_linked;
+    byId("preview-pose").textContent = `Yaw ${angle(next.current.yaw_deg)} · Pitch ${angle(next.current.pitch_deg)}
+      · HFOV ${angle(next.current.hfov_deg)} · VFOV ${angle(next.current.vfov_deg)}`;
     viewReady = true;
     return;
   }
@@ -290,19 +302,64 @@ for (const button of buttons) {
 function savePreview() {
   if (!state?.preview || !viewReady || pending) return;
   const link = document.createElement("a");
-  link.href = byId("preview-rgb").firstElementChild.src;
+  link.href = `/view/preview.zip?rev=${state.revision}`;
   link.download = state.download_name;
   link.click();
 }
 
 byId("preview-save").addEventListener("click", savePreview);
+function queuePreview(operation, details) {
+  previewMoves = previewMoves.then(() => run(operation, details));
+}
+
+byId("preview-link").addEventListener("change", (event) => queuePreview("link_fov", {enabled: event.target.checked}));
+
+for (const [name, input] of Object.entries(previewFields)) {
+  input.addEventListener("change", () => queuePreview("set_parameter", {name, value: input.valueAsNumber}));
+  input.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") input.blur();
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+    event.preventDefault();
+    const value = Number((input.valueAsNumber + (event.key === "ArrowUp" ? 0.1 : -0.1)).toFixed(6));
+    if (!Number.isFinite(value)) return;
+    input.value = value;
+    queuePreview("set_parameter", {name, value});
+  });
+}
+
+byId("preview-reference").addEventListener("change", async (event) => {
+  const input = event.target;
+  const [file] = input.files;
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  const image = new Image();
+  image.alt = "真实云台 RGB 参考图";
+  image.src = url;
+  try {
+    await image.decode();
+    if (input.files[0] !== file) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    byId("reference-rgb").replaceChildren(image);
+    byId("reference-size").textContent = `${image.naturalWidth} × ${image.naturalHeight}`;
+    if (referenceUrl) URL.revokeObjectURL(referenceUrl);
+    referenceUrl = url;
+    message("");
+  } catch {
+    URL.revokeObjectURL(url);
+    if (input.files[0] === file) message("参考图加载失败，请选择可打开的图像文件。", true);
+  }
+});
+
 document.addEventListener("keydown", (event) => {
-  if (!state?.preview || event.altKey || event.ctrlKey || event.metaKey) return;
+  if (!state?.preview || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey
+      || event.target instanceof HTMLInputElement) return;
   const directions = {ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down"};
   if (Object.hasOwn(directions, event.key)) {
     event.preventDefault();
     if (!event.repeat || !pending) {
-      previewMoves = previewMoves.then(() => run("nudge", {direction: directions[event.key]}));
+      queuePreview("nudge", {direction: directions[event.key], fine: event.shiftKey});
     }
   } else if (event.key.toLowerCase() === "s" && !event.repeat) {
     event.preventDefault();

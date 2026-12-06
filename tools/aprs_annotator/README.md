@@ -38,14 +38,17 @@ python -m data_builder.prepare \
   --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
 ```
 
-## 最新全景云台视角预览
+## 云台视角对齐预览
 
 ```bash
 conda activate qwen_vl
-python -m tools.aprs_annotator --preview --dataset /home/xiaofeng/datasets/dog_dataset
+python -m tools.aprs_annotator --preview --panorama \
+  /home/xiaofeng/datasets/dog_dataset_generated_leveled_test/panoramas/IMG_20261206_140140_318.JPG/leveled_erp.png
 ```
 
-在浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。程序优先按拍摄文件名或 EXIF 时间选择最新 2:1 ERP，缺少拍摄时间时使用文件修改时间。初始 yaw 和 pitch 为 0°。左右方向键调整 yaw，上下方向键调整 pitch，每次移动 1°。按 S 或点击 **保存 RGB** 下载当前 1920×1080 PNG，文件名包含 yaw 和 pitch。投影直接使用原图、52.76° HFOV 和 31.18° VFOV。
+在浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)，在右侧选择本机的真实云台 RGB。参考图保留长宽比。方向键调整 yaw 和 pitch，每次 1°，按住 Shift 为 0.1°。四个角度都可直接输入，按 Enter 应用，也可在数字框内按上下键以 0.1° 步进。HFOV/VFOV 默认为 52.76°/31.18°，启用 **16:9 联动** 后按 `tan(HFOV/2) / tan(VFOV/2) = 16/9` 同步另一轴。
+
+点击 **下载 RGB 和参数** 或按 S，得到含 1920×1080 `rgb.png` 与 `parameters.json` 的 ZIP。仍可使用 `--preview --dataset <目录>` 预览目录中的最新 ERP。
 
 ## 自采 ERP 数据集自动构建
 

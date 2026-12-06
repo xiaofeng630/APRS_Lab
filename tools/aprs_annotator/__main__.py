@@ -67,6 +67,11 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.session_lock:
                     data = session.image(IMAGES[url.path], revision)
                 return self.reply(HTTPStatus.OK, "image/png", data)
+            if not post and url.path == "/view/preview.zip" and isinstance(session, PreviewSession):
+                revision = parse_qs(url.query).get("rev", [""])[0]
+                with self.server.session_lock:
+                    data = session.snapshot(revision)
+                return self.reply(HTTPStatus.OK, "application/zip", data)
             if not post and url.path == "/api/state":
                 with self.server.session_lock:
                     state = session.state()
@@ -111,12 +116,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
     mode.add_argument("--local", action="store_true", help="从目录中的 ERP JPEG 手工创建任务")
-    mode.add_argument("--preview", action="store_true", help="用方向键预览目录中最新拍摄的 ERP 图片")
+    mode.add_argument("--preview", action="store_true", help="交互调整 ERP 投影的朝向和视野")
+    parser.add_argument("--panorama", type=Path, help="预览模式使用指定的 ERP 图片")
     parser.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    if (args.local or args.preview) and args.dataset is None:
-        parser.error("自采和预览模式需要 --dataset 指定全景图目录")
+    if args.panorama is not None and (not args.preview or args.dataset is not None):
+        parser.error("--panorama 仅用于预览，且不能与 --dataset 同时使用")
+    if args.dataset is None and (args.local or (args.preview and args.panorama is None)):
+        parser.error("自采模式需要 --dataset，预览模式需要 --dataset 或 --panorama")
     dataset = (args.dataset or DATASET).resolve()
     default_output = dataset / "annotations" if args.local else OUTPUT
     output = (args.trajectories if args.retry else args.output or default_output).resolve()
@@ -129,7 +137,7 @@ def main():
     with ExitStack() as context:
         if args.preview:
             try:
-                session = PreviewSession(dataset)
+                session = PreviewSession(dataset, args.panorama.resolve() if args.panorama else None)
             except (OSError, ValueError) as error:
                 parser.error(str(error))
             print(f"预览原图 {session.source}", flush=True)

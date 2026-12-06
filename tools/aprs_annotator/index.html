@@ -14,13 +14,31 @@
       <p id="progress">正在读取训练集…</p>
     </header>
     <p id="message" role="status"></p>
-    <section id="preview" class="panel" hidden aria-label="云台视角预览">
-      <div class="panel-heading">
-        <h2 id="preview-pose">Yaw 0° · Pitch 0°</h2>
-        <button type="button" id="preview-save">保存 RGB</button>
+    <section id="preview" hidden aria-label="云台视角预览">
+      <div class="preview-toolbar">
+        <fieldset id="preview-settings">
+          <legend>投影参数</legend>
+          <label>Yaw <input id="preview-yaw" type="number" value="0" step="0.1">°</label>
+          <label>Pitch <input id="preview-pitch" type="number" value="0" step="0.1">°</label>
+          <label>HFOV <input id="preview-hfov" type="number" value="52.76" step="0.1">°</label>
+          <label>VFOV <input id="preview-vfov" type="number" value="31.18" step="0.1">°</label>
+          <label><input type="checkbox" id="preview-link">16:9 联动</label>
+        </fieldset>
+        <button type="button" id="preview-save">下载 RGB 和参数</button>
       </div>
-      <div id="preview-rgb" class="frame rgb"></div>
-      <p class="hint">方向键每次移动 1°。按 S 或点击保存按钮下载当前 PNG。</p>
+      <p class="hint">方向键调整 yaw / pitch，每次 1°。按住 Shift 改为 0.1°。输入参数后按 Enter 应用，按 S 下载。</p>
+      <p id="preview-pose" class="hint reference-note"></p>
+      <div class="preview-comparison">
+        <section class="panel">
+          <div class="panel-heading"><h2>ERP 投影</h2></div>
+          <div id="preview-rgb" class="frame rgb"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-heading"><h2>真实云台 RGB</h2><span id="reference-size" class="reference-note"></span></div>
+          <div id="reference-rgb" class="frame rgb"></div>
+          <label class="hint">加载参考图 <input type="file" id="preview-reference" accept="image/*"></label>
+        </section>
+      </div>
     </section>
     <section id="setup" hidden aria-label="创建自采任务">
       <form id="task-form">
