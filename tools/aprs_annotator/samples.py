@@ -10,10 +10,14 @@ from .session import Session, StaleView
 
 DEFAULT_SAMPLES = "/home/xiaofeng/datasets/dog_dataset/samples"
 SAMPLE_NAME = re.compile(r"sample_\d{6,}")
+PENDING_INITIAL_VIEW = ".initial-view-pending"
 TRAJECTORY_NAME = re.compile(r"trajectory_(\d{3,})")
 
 
-def sample_annotation(sample):
+def sample_annotation(sample, *, allow_pending=False):
+    pending = sample / PENDING_INITIAL_VIEW
+    if not allow_pending and (pending.exists() or pending.is_symlink()):
+        raise ValueError("初始视角更新尚未完成，请先续跑原计划")
     meta = json.loads((sample / "meta.json").read_text(encoding="utf-8"))
     instruction = (sample / "prompt.txt").read_text(encoding="utf-8").strip()
     if (meta["sample_id"] != sample.name or not instruction or instruction != meta["description"]

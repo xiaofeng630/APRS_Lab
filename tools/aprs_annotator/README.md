@@ -51,6 +51,36 @@ sample_000001/
 相对路径、覆盖率和目标框可见比例。每个 `steps` 条目记录动作、动作前后 PT 和观测索引。
 MOVE 增加一帧观测，STOP 复用当前帧。每次新建轨迹都会初始化独立的 EgoSphere 和动作历史。
 
+### 在标注前重新分配初始视角
+
+在项目根目录运行。先规划，确认报告后用同一个 `--report-dir` 应用。
+
+```bash
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.initial_views \
+  --dataset /home/xiaofeng/datasets/dog_dataset/samples --seed 42 --dry-run
+
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.initial_views \
+  --dataset /home/xiaofeng/datasets/dog_dataset/samples --seed 42
+```
+
+`--dry-run` 只写计划和统计，`--sample sample_000001` 只应用这一条。规划始终以输入目录的全体样本为基准。
+单样本写入测试可先把该样本复制到临时目录，再把临时样本目录传给 `--dataset`。
+`--report-dir` 默认是样本目录同级的 `initial_views/`。重跑同一命令会读取原 `plan.json`，
+续跑未完成样本并用 JPEG 指纹验证已完成的样本。改变随机种子、俯仰范围或 STOP 比例时使用新的报告目录。
+
+- 默认随机种子为 42。按全景来源分组，对同源样本分散起始观察方向和目标相对方位。
+- 以初始视线与目标中心方向的三维夹角规划四个区间，目标比例为 15%、25%、35%、25%。
+  受限姿态或可见率约束可使实际分配偏离目标。
+- `--pitch-min` 与 `--pitch-max` 默认为 −90° 和 +90°，可指定更窄的实际安装限位。
+  yaw 连续 360°，规划和渲染均使用云台 0.1° PT 步进。 [海康规格书](https://assets.hikvision.com/prd/public/all/doc/m000065243/HM-TD5537T-7_W_Datasheet_en-US_20221026.pdf#page=2)
+- `--stop-fraction` 默认为 0.05。用已有 BBox 与透视视锥相交的像素面积比例检查目标可见率，
+  在 0°–30° 档保留少量初始可见率 ≥80% 的样本。带已有轨迹或草稿的样本会跳过。
+- 只更新 `initial_rgb.jpg` 和 `meta.json` 中的初始 PT、可见率、球面角距、相对 PT 和方位角，
+  并记录计划和 JPEG 指纹。正式更新与标注服务共用写锁，运行更新前先退出标注器。
+  若中途退出，按原命令续跑后再开始相关样本的标注。
+- `dry_run.json` 记录规划统计，`report.json` 另外记录实际完成和跳过结果。
+  统计包括 yaw、pitch、角距档位、目标相对方向、初始可见率及同源起点间距。
+
 ### 导出动作 SFT
 
 ```bash
