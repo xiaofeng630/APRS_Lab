@@ -9,6 +9,11 @@ import numpy as np
 from camera.hikvision import Observation
 
 
+def erp_pixel_to_angles(x, y, width, height):
+    """Convert continuous ERP pixel-edge coordinates to APRS yaw/pitch degrees."""
+    return (x % width) * 360 / width - 180, 90 - y * 180 / height
+
+
 def erp_to_perspective(panorama, yaw, pitch, width, height, hfov, vfov):
     """采样左缘为 -180° 的 APRS 全景图，返回 RGB 及源像素坐标。"""
     src_h, src_w = panorama.shape[:2]

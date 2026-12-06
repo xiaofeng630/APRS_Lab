@@ -38,6 +38,24 @@ python -m data_builder.prepare \
   --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
 ```
 
+## 自采全景自动目标预标注
+
+独立入口参考 *Beyond Thinking* 附录 A.1 的教师候选目标生成步骤，每张完整 ERP 全景请求一次。教师尝试给出 15～20 个显著目标、空间关联目标和小目标，输出中文搜索描述和归一化目标框。参考图使用原图和 52.76° × 31.18° 云台 FOV 渲染为 1920×1080。上传 JPEG 保留原图画幅和分辨率，去掉拍摄元数据。 [论文附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+python -m tools.aprs_annotator.auto \
+  --dataset /home/xiaofeng/datasets/dog_dataset \
+  --api-config configs/actor.local.json \
+  --base-url "$APRS_REMOTE_BASE_URL" \
+  --model qwen4-max
+```
+
+将 `--api-config` 指向现有教师凭据文件，并设置与该凭据配套的 `APRS_REMOTE_BASE_URL`。使用 `DASHSCOPE_API_KEY` 环境变量时可省略 `--api-config`。每次运行在 `dog_dataset/auto_annotations/run-*/` 下独立保存结果。先查看 `summary.json` 中的候选数量、API 次数、请求耗时及服务端报告的 Token 消耗，再打开每张图对应目录下的 `panorama_boxed.jpg` 和 `annotations.json`。全景图以橙色标显著目标、青色标空间关联目标、粉色标小目标。编号对应 `targets/NN.jpg` 和 `targets/NN.json`，`response.json` 留存教师响应和请求状态。
+
+`bbox_norm_xyxy` 采用全景坐标 [0,1000]，`bbox_pixel_xyxy_segments` 采用原图坐标，右、下边界为开区间，跨接缝的框拆为左右两段。yaw/pitch 按原图中框的中心计算。候选标注留待人工核对目标是否存在、框的位置和描述是否能唯一指向该目标。此入口只生成预标注和人工检查产物。
+
 ## 英文原文与中文译文
 
 任务区同时显示英文原文和简体中文译文。网页启动时读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，可用 `--translations` 指定其他缓存。译文只用于界面，轨迹和 SFT 仍使用原始 `Description`。
