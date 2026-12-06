@@ -56,6 +56,20 @@ python -m tools.aprs_annotator.auto \
 
 `bbox_norm_xyxy` 采用全景坐标 [0,1000]，`bbox_pixel_xyxy_segments` 采用原图坐标，右、下边界为开区间，跨接缝的框拆为左右两段。yaw/pitch 按原图中框的中心计算。候选标注留待人工核对目标是否存在、框的位置和描述是否能唯一指向该目标。此入口只生成预标注和人工检查产物。
 
+### 导出初始与最终视角
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+python -m tools.aprs_annotator.export_samples \
+  --dataset /home/xiaofeng/datasets/dog_dataset \
+  --annotations /home/xiaofeng/datasets/dog_dataset/auto_annotations/run-rwwrqru6
+```
+
+导出读取已有标注和原图。初始视角对准 ERP 中心，最终视角对准原图像素框中心。以原图框内均匀采样估算最终视角的可见比例，保留达到 80% 的目标。每条样例包含 `initial_rgb.jpg`、`final_rgb.jpg` 和 `meta.json`。跨接缝的框在 `meta.json` 中展开为一个连续的 `bbox_xyxy`，其右边界和中心横坐标可超过原图宽度。
+
+默认输出到 `dog_dataset/exported_samples`，其中 `summary.json` 记录每张图及总计的导出和过滤数量。重复导出可通过 `--output` 指定新的或空的目录。
+
 ## 英文原文与中文译文
 
 任务区同时显示英文原文和简体中文译文。网页启动时读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，可用 `--translations` 指定其他缓存。译文只用于界面，轨迹和 SFT 仍使用原始 `Description`。
