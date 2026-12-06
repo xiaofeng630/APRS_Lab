@@ -83,6 +83,8 @@ python -m tools.aprs_annotator.build_dataset \
 
 使用同一输出目录重跑可续接。已经保存的教师标注直接复用；如果仅保存了有效原始响应，程序从响应恢复标注。修改相机参数或门槛会重新生成样本。想使用新教师模型或替换原图时，指定新的输出目录。单张失败会记录原因并继续处理；有失败时命令返回非零状态。`summary.json` 汇总每张图的候选、保留、过滤原因和 API 用量，`this_run` 单列本次新增 API 调用和 Token 消耗。
 
+单图测试可用 `--image` 指定原图。再使用 `--leveling-report` 指向包含原图 SHA-256、拟合向上向量和三维旋转矩阵的测量 JSON，即可先校正球面。教师标注和 RGB 均使用原尺寸的 `leveled_erp.png`，样本元数据保留原图和校正图路径。校正版本使用独立输出目录。
+
 ## 英文原文与中文译文
 
 任务区同时显示英文原文和简体中文译文。网页启动时读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，可用 `--translations` 指定其他缓存。译文只用于界面，轨迹和 SFT 仍使用原始 `Description`。

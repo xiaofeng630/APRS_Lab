@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,58 @@ from tools.aprs_annotator import build_dataset as builder
 
 
 class AutoAnnotatorTest(unittest.TestCase):
+    def test_single_image_uses_leveled_pixels_for_teacher_and_views(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset, output = root / "input", root / "output"
+            dataset.mkdir()
+            raw = dataset / "scene.png"
+            pixels = np.random.default_rng(4).integers(0, 256, (60, 120, 3), dtype=np.uint8)
+            Image.fromarray(pixels).save(raw)
+            Image.new("RGB", (120, 60)).save(dataset / "other.png")
+            fingerprint = sha256(raw.read_bytes()).hexdigest()
+            angle = np.deg2rad(20)
+            sine, cosine = np.sin(angle), np.cos(angle)
+            report = root / "calibration.json"
+            report.write_text(json.dumps({
+                "source_sha256": fingerprint, "fitted_scene_up_original": [0, -cosine, sine],
+                "old_to_leveled_rotation_matrix": [[1, 0, 0], [0, cosine, -sine], [0, sine, cosine]],
+            }))
+            payload = {"status": "completed", "model": "fixture", "output": [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": json.dumps({
+                    "targets": [{"category": "目标", "description": "找到目标", "size_category": "small",
+                                 "target_kind": "small", "related_objects": [], "bbox_norm_xyxy": [450, 450, 550, 550]}]
+                })}]}]}
+            session = MagicMock()
+            session.__enter__.return_value = session
+            session.post.return_value.status_code = 200
+            session.post.return_value.text = json.dumps(payload)
+            args = ["build_dataset", "--image", str(raw), "--leveling-report", str(report),
+                    "--output", str(output), "--rgb-width", "128", "--rgb-height", "72"]
+            with (patch.object(builder, "_session", return_value=session),
+                  patch.object(builder, "remote_connection", return_value=("https://example.test/v1", "fixture")),
+                  patch("sys.argv", args)):
+                self.assertEqual(builder.main(), 0)
+
+            session.post.assert_called_once()
+            group, = (output / "panoramas").iterdir()
+            leveled = group / "leveled_erp.png"
+            with Image.open(leveled) as image:
+                corrected = np.asarray(image)
+            self.assertEqual(corrected.shape, pixels.shape)
+            self.assertFalse(np.array_equal(corrected, pixels))
+            sent = session.post.call_args.kwargs["json"]
+            self.assertEqual(sent, builder.request_body(corrected, builder.DEFAULT_MODEL))
+            sample = group / "samples/01_目标"
+            meta = json.loads((sample / "meta.json").read_text())
+            self.assertEqual(meta["leveled_erp_path"], str(leveled))
+            self.assertEqual(meta["source_image"], str(raw))
+            camera = builder.camera_config(52.76, 31.18, 128, 72, 1)
+            expected_view = builder.rgb_jpeg(corrected, 0, 0, camera)
+            self.assertEqual((sample / "initial_rgb.jpg").read_bytes(), expected_view)
+            self.assertEqual((sample / "final_rgb.jpg").read_bytes(), expected_view)
+            self.assertEqual(sha256(raw.read_bytes()).hexdigest(), fingerprint)
+
     def test_full_erp_request_export_and_resume(self):
         target = {"category": "椅子", "description": "找到柜子旁的椅子", "size_category": "small",
                   "target_kind": "spatial", "related_objects": [{"object": "柜子", "relation": "在柜子旁"}],

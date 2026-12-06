@@ -24,6 +24,7 @@ from memory.projection import erp_pixel_to_angles, erp_to_perspective
 from models.client import _session
 
 from .geometry import HFOV, RGB_SIZE, VFOV, box_visibility
+from .leveling import read_rotation, save_leveled_erp
 from .session import write_json
 
 DEFAULT_MODEL = "qwen4-max"
@@ -188,7 +189,7 @@ def rgb_jpeg(panorama, yaw, pitch, camera):
     return encoded.getvalue()
 
 
-def export_views(panorama, source, annotation, directory, camera, threshold):
+def export_views(panorama, source, annotation, directory, camera, threshold, leveled_path=None):
     destination = directory / "samples"
     settings = {"camera": camera, "min_visible_ratio": threshold}
     manifest = destination / "export.json"
@@ -200,6 +201,9 @@ def export_views(panorama, source, annotation, directory, camera, threshold):
             return previous, True
 
     height, width = panorama.shape[:2]
+    provenance = {"source_image": str(source), "panorama_path": str(leveled_path or source)}
+    if leveled_path is not None:
+        provenance["leveled_erp_path"] = str(leveled_path)
     initial_yaw, initial_pitch = erp_pixel_to_angles(width / 2, height / 2, width, height)
     initial_rgb = None
     retained, filtered = [], []
@@ -226,10 +230,11 @@ def export_views(panorama, source, annotation, directory, camera, threshold):
             (folder / "final_rgb.jpg").write_bytes(rgb_jpeg(panorama, yaw, pitch, camera))
             (folder / "prompt.txt").write_text(target["description"] + "\n", encoding="utf-8")
             write_json(folder / "meta.json", {
-                **target, "sample_id": target["id"], "image_name": source.name, "panorama_path": str(source),
+                **target, "sample_id": target["id"], "image_name": source.name, **provenance,
                 "panorama_size": [width, height], "initial_yaw_deg": initial_yaw,
                 "initial_pitch_deg": initial_pitch, "final_yaw_deg": yaw, "final_pitch_deg": pitch,
-                "visible_ratio_at_final": ratio, **camera,
+                "visible_ratio_at_final": ratio, **camera, "HFOV": camera["hfov_deg"], "VFOV": camera["vfov_deg"],
+                "rgb_width": camera["rgb_size"][0], "rgb_height": camera["rgb_size"][1],
             })
             retained.append(folder.name)
 
@@ -255,7 +260,7 @@ def usage_summary(attempts):
         attempt["record"]["elapsed_seconds"] or 0 for attempt in attempts), 3)}
 
 
-def process_image(path, directory, camera, threshold, request):
+def process_image(path, directory, camera, threshold, request, leveling_report=None):
     start = perf_counter()
     result = {"image": path.name, "status": "failed", "candidates": 0, "valid_candidates": 0, "retained": 0,
               "filtered": 0, "filter_reasons": {}}
@@ -266,9 +271,13 @@ def process_image(path, directory, camera, threshold, request):
         existing = len(attempts)
         data = path.read_bytes()
         fingerprint = {"sha256": sha256(data).hexdigest()}
+        rotation = None
+        if leveling_report is not None:
+            rotation = read_rotation(leveling_report, fingerprint["sha256"])
+            fingerprint["old_to_leveled_rotation_matrix"] = rotation.tolist()
         source = directory / "source.json"
         if source.is_file() and json.loads(source.read_text(encoding="utf-8")) != fingerprint:
-            raise ValueError("原图内容已变化，请使用新的输出目录")
+            raise ValueError("原图内容或球面校正设置已变化，请使用新的输出目录")
         with Image.open(BytesIO(data)) as image:
             width, height = image.size
             if (image.format != IMAGE_FORMATS[path.suffix.lower()] or width != height * 2
@@ -279,12 +288,23 @@ def process_image(path, directory, camera, threshold, request):
             directory.mkdir(exist_ok=True)
             write_json(source, fingerprint)
 
+        leveled_path = None
+        if rotation is not None:
+            leveled_path = directory / "leveled_erp.png"
+            if not leveled_path.is_file():
+                save_leveled_erp(panorama, rotation, leveled_path)
+            with Image.open(leveled_path) as leveled:
+                if leveled.size != (width, height) or leveled.mode != "RGB":
+                    raise ValueError("校正 ERP 的分辨率或色彩模式与原图不一致")
+                panorama = np.asarray(leveled)
+            result.update(source_image=str(path), leveled_erp_path=str(leveled_path))
+
         annotation = cached_annotations(directory, width, height, attempts, request, panorama)
         rejected = annotation["rejected"]
         result.update(model=annotation["model"], annotation_reused=len(attempts) == existing,
                       candidates=len(annotation["targets"]) + len(rejected), valid_candidates=len(annotation["targets"]),
                       filtered=len(rejected), filter_reasons=dict(Counter(item["reason"] for item in rejected)))
-        report, reused = export_views(panorama, path, annotation, directory, camera, threshold)
+        report, reused = export_views(panorama, path, annotation, directory, camera, threshold, leveled_path)
         filtered = Counter(result["filter_reasons"])
         filtered.update(item["reason"] for item in report["filtered"])
         result.update(status="completed", retained=len(report["samples"]), filtered=sum(filtered.values()),
@@ -297,10 +317,14 @@ def process_image(path, directory, camera, threshold, request):
     return result, attempts, attempts[existing:]
 
 
-def build_dataset(dataset, output, camera, threshold, *, model, api_config, base_url, timeout):
+def build_dataset(dataset, output, camera, threshold, *, model, api_config, base_url, timeout,
+                  single_image=None, leveling_report=None):
     if dataset.is_relative_to(output) or output.is_relative_to(dataset):
         raise ValueError("原图与输出必须分开存放")
-    images = sorted(path for path in dataset.iterdir() if path.suffix.lower() in IMAGE_FORMATS
+    if leveling_report is not None and single_image is None:
+        raise ValueError("球面校正报告须配合 --image 指定单张原图")
+    candidates = [single_image] if single_image is not None else dataset.iterdir()
+    images = sorted(path for path in candidates if path.suffix.lower() in IMAGE_FORMATS
                     and path.is_file() and path.resolve().parent == dataset)
     if not images:
         raise ValueError(f"未找到 JPG、JPEG 或 PNG 图片：{dataset}")
@@ -309,6 +333,8 @@ def build_dataset(dataset, output, camera, threshold, *, model, api_config, base
     with lock_directory(output), ExitStack() as stack:
         origin = output / "source.json"
         info = {"dataset": str(dataset)}
+        if single_image is not None:
+            info["image"] = str(single_image)
         if origin.exists():
             if json.loads(origin.read_text(encoding="utf-8")) != info:
                 raise ValueError("输出目录已关联到其他原图目录")
@@ -339,7 +365,8 @@ def build_dataset(dataset, output, camera, threshold, *, model, api_config, base
 
         results, all_attempts, current_attempts = [], [], []
         for path in images:
-            result, attempts, new_attempts = process_image(path, panoramas / path.name, camera, threshold, request)
+            result, attempts, new_attempts = process_image(
+                path, panoramas / path.name, camera, threshold, request, leveling_report)
             results.append(result)
             all_attempts.extend({"record": item["record"]} for item in attempts)
             current_attempts.extend({"record": item["record"]} for item in new_attempts)
@@ -371,7 +398,10 @@ def camera_config(hfov, vfov, width, height, zoom):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, required=True, help="原始全景图目录")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--dataset", type=Path, help="原始全景图目录")
+    inputs.add_argument("--image", type=Path, help="单张原始 ERP 图片")
+    parser.add_argument("--leveling-report", type=Path, help="与 --image 对应的球面校正测量 JSON")
     parser.add_argument("--output", type=Path, required=True, help="独立的输出目录")
     parser.add_argument("--api-config", type=Path, help="默认读取 configs/token_plan.local.json")
     parser.add_argument("--base-url", help="默认使用百炼 Token Plan 的 HTTPS API 地址")
@@ -392,9 +422,12 @@ def main():
         # The input folder is user supplied. Large panoramas use native pixels for projection.
         Image.MAX_IMAGE_PIXELS = None
         output = args.output.resolve()
-        summary = build_dataset(args.dataset.resolve(), output, camera, args.min_visible_ratio,
+        image = args.image.resolve() if args.image else None
+        dataset = image.parent if image else args.dataset.resolve()
+        summary = build_dataset(dataset, output, camera, args.min_visible_ratio,
                                 model=args.model.strip(), api_config=args.api_config,
-                                base_url=args.base_url, timeout=args.timeout)
+                                base_url=args.base_url, timeout=args.timeout,
+                                single_image=image, leveling_report=args.leveling_report)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     print(output / "summary.json")
