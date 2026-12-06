@@ -38,6 +38,15 @@ python -m data_builder.prepare \
   --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
 ```
 
+## 最新全景云台视角预览
+
+```bash
+conda activate qwen_vl
+python -m tools.aprs_annotator --preview --dataset /home/xiaofeng/datasets/dog_dataset
+```
+
+在浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。程序优先按拍摄文件名或 EXIF 时间选择最新 2:1 ERP，缺少拍摄时间时使用文件修改时间。初始 yaw 和 pitch 为 0°。左右方向键调整 yaw，上下方向键调整 pitch，每次移动 1°。按 S 或点击 **保存 RGB** 下载当前 1920×1080 PNG，文件名包含 yaw 和 pitch。投影直接使用原图、52.76° HFOV 和 31.18° VFOV。
+
 ## 自采 ERP 数据集自动构建
 
 ```bash

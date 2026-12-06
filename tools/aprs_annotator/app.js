@@ -12,6 +12,7 @@ const views = {
 let state;
 let pending = false;
 let viewReady = false;
+let previewMoves = Promise.resolve();
 let drawingStart;
 let box;
 const sourceImage = byId("source-image");
@@ -35,6 +36,10 @@ const pct = (value) => value === null ? "—" : `${(100 * value).toFixed(2)}%`;
 
 function updateControls() {
   if (!state || state.done) return;
+  if (state.preview) {
+    byId("preview-save").disabled = pending || !viewReady;
+    return;
+  }
   if (state.setup) {
     byId("setup-controls").disabled = pending || !viewReady;
     byId("start").disabled = !box;
@@ -60,7 +65,21 @@ async function show(next) {
   const previous = state;
   state = next;
   byId("setup").hidden = !next.setup;
-  byId("task").hidden = next.done || next.setup;
+  byId("task").hidden = next.done || next.setup || next.preview;
+  byId("preview").hidden = !next.preview;
+  if (next.preview) {
+    byId("heading").textContent = document.title = "云台视角预览";
+    byId("progress").textContent = next.filename;
+    updateControls();
+    const img = new Image();
+    img.alt = views.rgb;
+    img.src = `/view/rgb?rev=${next.revision}`;
+    await img.decode();
+    byId("preview-rgb").replaceChildren(img);
+    byId("preview-pose").textContent = `Yaw ${angle(next.current.yaw_deg)} · Pitch ${angle(next.current.pitch_deg)}`;
+    viewReady = true;
+    return;
+  }
   if (next.setup) {
     byId("progress").textContent = "自采全景 · 创建任务";
     if (!previous?.setup) byId("task-form").reset();
@@ -267,5 +286,28 @@ for (const button of buttons) {
     run(operation);
   });
 }
+
+function savePreview() {
+  if (!state?.preview || !viewReady || pending) return;
+  const link = document.createElement("a");
+  link.href = byId("preview-rgb").firstElementChild.src;
+  link.download = state.download_name;
+  link.click();
+}
+
+byId("preview-save").addEventListener("click", savePreview);
+document.addEventListener("keydown", (event) => {
+  if (!state?.preview || event.altKey || event.ctrlKey || event.metaKey) return;
+  const directions = {ArrowLeft: "left", ArrowRight: "right", ArrowUp: "up", ArrowDown: "down"};
+  if (Object.hasOwn(directions, event.key)) {
+    event.preventDefault();
+    if (!event.repeat || !pending) {
+      previewMoves = previewMoves.then(() => run("nudge", {direction: directions[event.key]}));
+    }
+  } else if (event.key.toLowerCase() === "s" && !event.repeat) {
+    event.preventDefault();
+    savePreview();
+  }
+});
 
 run();

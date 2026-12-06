@@ -10,10 +10,18 @@
 <body>
   <main>
     <header class="top">
-      <h1>APRS 轨迹标注</h1>
+      <h1 id="heading">APRS 轨迹标注</h1>
       <p id="progress">正在读取训练集…</p>
     </header>
     <p id="message" role="status"></p>
+    <section id="preview" class="panel" hidden aria-label="云台视角预览">
+      <div class="panel-heading">
+        <h2 id="preview-pose">Yaw 0° · Pitch 0°</h2>
+        <button type="button" id="preview-save">保存 RGB</button>
+      </div>
+      <div id="preview-rgb" class="frame rgb"></div>
+      <p class="hint">方向键每次移动 1°。按 S 或点击保存按钮下载当前 PNG。</p>
+    </section>
     <section id="setup" hidden aria-label="创建自采任务">
       <form id="task-form">
         <fieldset id="setup-controls">

@@ -14,6 +14,7 @@ from data_builder.aprs_manual_queue import read_queue
 
 from .local import LocalSession
 from .prepare_retry import TRAJECTORIES
+from .preview import PreviewSession
 from .retry import RetrySession
 from .session import (
     DATASET,
@@ -110,22 +111,29 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--retry", action="store_true", help="专项标注 failed / timed_out 待审核任务")
     mode.add_argument("--local", action="store_true", help="从目录中的 ERP JPEG 手工创建任务")
+    mode.add_argument("--preview", action="store_true", help="用方向键预览目录中最新拍摄的 ERP 图片")
     parser.add_argument("--trajectories", type=Path, default=TRAJECTORIES)
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
-    if args.local and args.dataset is None:
-        parser.error("自采模式需要 --dataset 指定全景图目录")
+    if (args.local or args.preview) and args.dataset is None:
+        parser.error("自采和预览模式需要 --dataset 指定全景图目录")
     dataset = (args.dataset or DATASET).resolve()
     default_output = dataset / "annotations" if args.local else OUTPUT
     output = (args.trajectories if args.retry else args.output or default_output).resolve()
-    if dataset.is_relative_to(output) or (
-            output.is_relative_to(dataset) and (not args.local or output != dataset / "annotations")):
+    if not args.preview and (dataset.is_relative_to(output) or (
+            output.is_relative_to(dataset) and (not args.local or output != dataset / "annotations"))):
         parser.error("标注目录必须位于原始数据集之外")
-    translations = {} if args.local else load_translations(args.translations)
-    if not args.local and not translations:
+    translations = {} if (args.local or args.preview) else load_translations(args.translations)
+    if not (args.local or args.preview or translations):
         print(f"未找到中文译文。可按 README 生成缓存：{args.translations}", flush=True)
     with ExitStack() as context:
-        if args.retry:
+        if args.preview:
+            try:
+                session = PreviewSession(dataset)
+            except (OSError, ValueError) as error:
+                parser.error(str(error))
+            print(f"预览原图 {session.source}", flush=True)
+        elif args.retry:
             queue = read_queue(output)
             if not queue or not queue["ready"]:
                 parser.error("专项待标注清单尚未完成归档和校验")
