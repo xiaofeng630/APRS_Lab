@@ -49,7 +49,8 @@ function updateControls() {
   }
   if (state.sample_mode) {
     byId("sample-picker").disabled = pending;
-    byId("sample-start-controls").disabled = pending || Boolean(state.problem);
+    byId("sample-redo").disabled = pending || !state.can_redo;
+    byId("sample-expert").disabled = byId("sample-blind").disabled = pending || !viewReady || Boolean(state.problem);
     byId("sample-move-controls").disabled = pending || !viewReady || Boolean(state.problem) || state.stopped;
     if (state.sample_setup) return;
   }
@@ -83,19 +84,16 @@ async function show(next) {
   byId("sample-controls").hidden = !next.sample_mode;
   if (next.sample_mode) {
     const select = byId("sample-file");
-    select.replaceChildren(...next.samples.map(({id, saved, drafts}) => new Option(
-      `${id} · 已保存 ${saved}${drafts ? " · 有草稿" : ""}`, id)));
+    select.replaceChildren(...next.samples.map(({id, saved, draft, legacy}) => new Option(
+      `${id} · ${legacy ? "旧格式待迁移" : saved ? (draft ? "已完成，重标中" : "已完成") : draft ? "标注中" : "待标注"}`, id)));
     select.value = next.filename;
-    byId("sample-form").hidden = !next.sample_setup;
+    const migration = next.legacy_count ? ` · 旧格式待迁移 ${next.legacy_count}` : "";
+    const redo = next.reannotating ? " · 重标草稿" : "";
+    byId("progress").textContent = `已完成 ${next.completed} / ${next.total} · ${next.filename}${redo}${migration}`;
+    byId("sample-status").hidden = !next.sample_setup;
+    byId("sample-redo").hidden = !next.can_redo;
     if (next.sample_setup) {
-      byId("progress").textContent = next.filename;
       byId("sample-description").textContent = next.instruction ?? "";
-      byId("sample-reference-poses").textContent = next.default_initial
-        ? `默认初始 ${orientation(next.default_initial)} · 目标参考 ${orientation(next.final)}` : "";
-      byId("sample-initial-mode").value = "default";
-      byId("sample-yaw").value = next.default_initial?.yaw_deg ?? 0;
-      byId("sample-pitch").value = next.default_initial?.pitch_deg ?? 0;
-      updateSampleInitial();
       if (next.problem) message(next.problem, true);
       updateControls();
       return;
@@ -144,9 +142,8 @@ async function show(next) {
     if (!next.retry) byId("progress").textContent = `已处理全部 ${next.total} 条训练样本`;
     return;
   }
-  if (next.sample_mode) byId("progress").textContent = `${next.filename} · ${next.trajectory}`;
-  else if (next.local) byId("progress").textContent = `${next.filename} · 任务 ${next.row + 1}`;
-  else if (!next.retry) byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
+  if (!next.sample_mode && next.local) byId("progress").textContent = `${next.filename} · 任务 ${next.row + 1}`;
+  else if (!next.sample_mode && !next.retry) byId("progress").textContent = `第 ${next.row + 1} / ${next.total} 条 · Parquet 行 ${next.row}`;
   byId("retry-task").hidden = !next.retry;
   if (next.retry) byId("retry-task").textContent = `${next.split} · Parquet 行 ${next.row} · ${next.bucket}`;
   byId("instruction").textContent = next.instruction ?? "—";
@@ -156,9 +153,10 @@ async function show(next) {
   byId("instruction-zh").textContent = next.instruction_zh || "暂无中文译文";
   byId("initial").textContent = orientation(next.initial);
   byId("current").textContent = orientation(next.current);
-  byId("final-stat").hidden = !next.sample_mode;
+  byId("final-stat").hidden = !next.sample_mode || !next.display.target_view;
   byId("final").textContent = orientation(next.final);
   byId("sample-move-form").hidden = !next.sample_mode;
+  byId("sample-mode-controls").hidden = !next.sample_mode;
   if (next.sample_mode && next.current) {
     byId("move-yaw").value = Number(next.current.yaw_deg.toFixed(6));
     byId("move-pitch").value = Number(next.current.pitch_deg.toFixed(6));
@@ -169,7 +167,9 @@ async function show(next) {
     ? `${pct(next.box_visibility)}（STOP 需达到 ${pct(next.threshold)}）`
     : next.retry ? `${pct(next.box_visibility)}（参考 ${pct(next.threshold)}）` : pct(next.box_visibility);
   byId("visibility-stat").hidden = !next.display.visibility;
-  byId("mode").textContent = next.display.panorama ? "完整全景" : "盲搜";
+  byId("mode").textContent = next.sample_mode
+    ? (next.display.panorama || next.display.target || next.display.target_view ? "专家引导" : "盲搜索")
+    : next.display.panorama ? "完整全景" : "盲搜";
   byId("hint").textContent = next.stopped ? "已记录 STOP。可保存轨迹或撤销确认。"
     : "点击图中任意位置移动。青色轮廓表示当前视野。";
   byId("views").hidden = Boolean(next.problem);
@@ -187,7 +187,7 @@ async function show(next) {
     ? "保存轨迹" : next.local ? "保存并新建任务" : "保存并进入下一条";
   updateControls();
   if (next.problem) {
-    message(`当前任务无法加载：${next.problem}。${next.retry ? "" : "可跳过此任务。"}`, true);
+    message(`当前任务无法加载：${next.problem}。${next.retry || next.sample_mode ? "" : "可跳过此任务。"}`, true);
     return;
   }
   if (next.current) {
@@ -317,29 +317,20 @@ byId("task-form").addEventListener("submit", (event) => {
   });
 });
 
-function updateSampleInitial() {
-  const manual = byId("sample-initial-mode").value === "manual";
-  for (const label of document.querySelectorAll(".sample-manual")) {
-    label.hidden = !manual;
-    label.querySelector("input").disabled = !manual;
-  }
-}
 byId("sample-file").addEventListener("change", (event) =>
   run("select_sample", {filename: event.target.value}));
-byId("sample-initial-mode").addEventListener("change", updateSampleInitial);
-byId("sample-form").addEventListener("submit", (event) => {
-  event.preventDefault();
-  run("start_sample", {
-    initial_mode: byId("sample-initial-mode").value,
-    yaw: byId("sample-yaw").valueAsNumber,
-    pitch: byId("sample-pitch").valueAsNumber,
-  });
+byId("sample-redo").addEventListener("click", () => {
+  if (window.confirm("重新标注此样本？新轨迹保存成功后才会替换原轨迹。")) {
+    run("redo_sample", {confirmed: true});
+  }
 });
+byId("sample-expert").addEventListener("click", () => run("sample_mode", {expert: true}));
+byId("sample-blind").addEventListener("click", () => run("sample_mode", {expert: false}));
 byId("sample-move-form").addEventListener("submit", (event) => {
   event.preventDefault();
   const yaw = byId("move-yaw").valueAsNumber;
   const pitch = byId("move-pitch").valueAsNumber;
-  run("move", {u: (yaw + 180) / 360, v: (90 - pitch) / 180});
+  run("move", {u: (yaw + 180) / 360, v: (90 - pitch) / 180, fine: true});
 });
 
 byId("panorama").addEventListener("click", (event) => {

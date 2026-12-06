@@ -68,23 +68,10 @@
         <legend>自采样本</legend>
         <label>切换样本 <select id="sample-file"></select></label>
       </fieldset>
-      <form id="sample-form" hidden>
+      <div id="sample-status" hidden>
         <p id="sample-description" class="hint"></p>
-        <p id="sample-reference-poses" class="hint"></p>
-        <fieldset id="sample-start-controls">
-          <legend>新建轨迹</legend>
-          <label>初始视角
-            <select id="sample-initial-mode">
-              <option value="default">样本默认</option>
-              <option value="manual">手动设置</option>
-              <option value="random">球面随机</option>
-            </select>
-          </label>
-          <label class="sample-manual" hidden>初始 yaw <input id="sample-yaw" type="number" min="-180" max="180" step="any" required></label>
-          <label class="sample-manual" hidden>初始 pitch <input id="sample-pitch" type="number" min="-90" max="90" step="any" required></label>
-          <button class="primary" type="submit">开始新轨迹</button>
-        </fieldset>
-      </form>
+        <button type="button" id="sample-redo" hidden>重新标注</button>
+      </div>
     </section>
     <section id="task" hidden aria-label="当前任务">
       <div class="task">
@@ -120,6 +107,10 @@
           </form>
           <fieldset id="options">
             <legend>显示辅助</legend>
+            <div id="sample-mode-controls" hidden>
+              <button type="button" id="sample-expert">专家引导</button>
+              <button type="button" id="sample-blind">盲搜索</button>
+            </div>
             <label><input type="checkbox" name="panorama">完整原始全景图</label>
             <label><input type="checkbox" name="target">目标真值框与中心</label>
             <label><input type="checkbox" name="target_view">目标参考视角</label>

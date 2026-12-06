@@ -15,7 +15,7 @@ from PIL import Image
 
 from .build_dataset import MIN_VISIBLE_RATIO, camera_config, rgb_jpeg
 from .geometry import HFOV, RGB_SIZE, VFOV, box_visibility
-from .samples import DEFAULT_SAMPLES, PENDING_INITIAL_VIEW, SAMPLE_NAME, TRAJECTORY_NAME, sample_annotation
+from .samples import DEFAULT_SAMPLES, DRAFT, PENDING_INITIAL_VIEW, SAMPLE_NAME, TRAJECTORY, TRAJECTORY_NAME, sample_annotation
 from .session import atomic_write, output_lock, write_json
 
 CAMERA = camera_config(HFOV, VFOV, *RGB_SIZE, 1)
@@ -96,6 +96,12 @@ def allocate_quota(total):
 
 
 def trajectory_protection(folder):
+    for name in (TRAJECTORY, DRAFT):
+        candidate = folder / name
+        if candidate.is_symlink():
+            return "unreadable_trajectory"
+        if candidate.exists():
+            return "existing_trajectory"
     root = folder / "trajectories"
     if root.is_symlink():
         return "unreadable_trajectory"

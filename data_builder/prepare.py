@@ -37,7 +37,7 @@ def image_identity(path):
 def prepare_manual(source, output, *, samples=False):
     """Use the pre-action RGB and EgoSphere for each saved human label."""
     if samples:
-        paths = sorted(source.glob("sample_*/trajectories/trajectory_*/trajectory.json"))
+        paths = sorted(source.glob("sample_*/trajectory/trajectory.json"))
     else:
         origin = json.loads((source / "source.json").read_text(encoding="utf-8"))
         require(origin.get("mode") == "local_erp", "expected a local ERP annotation directory")
@@ -50,9 +50,10 @@ def prepare_manual(source, output, *, samples=False):
         scene = doc["annotation"]["image_path"]
         trajectory = f"local_{path.parent.name}"
         if samples:
-            sample = path.parent.parent.parent.name
-            trajectory = f"local_{sample}_{path.parent.name}"
-            require(doc["sample_id"] == sample and doc["trajectory_id"] == trajectory,
+            sample = path.parent.parent.name
+            trajectory = f"local_{sample}"
+            previous_id = re.fullmatch(re.escape(trajectory) + r"_trajectory_\d{3,}", doc["trajectory_id"])
+            require(doc["sample_id"] == sample and (doc["trajectory_id"] == trajectory or previous_id),
                     f"trajectory provenance mismatch: {path}")
             scene = doc["scene_id"]
         instruction = doc["instruction"]

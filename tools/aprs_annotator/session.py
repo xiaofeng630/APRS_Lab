@@ -181,9 +181,12 @@ class Session:
     def memory_image(self):
         return self.scene.memory.rgb
 
+    def observe(self, orientation, index):
+        return self.scene.observe(orientation, index)
+
     def capture(self, doc, orientation):
         index = len(doc["observations"])
-        rgb = self.scene.observe(orientation, index)
+        rgb = self.observe(orientation, index)
         images = {
             "rgb": f"frames/{index:06d}_rgb.png",
             "egosphere": f"frames/{index:06d}_egosphere.png",
@@ -213,7 +216,7 @@ class Session:
                 for item in observations:
                     if not all((self.directory / item[key]).is_file() for key in ("rgb", "egosphere")):
                         raise OSError("已保存的观测图像缺失，请检查标注目录")
-                    scene.observe(item["orientation"], item["index"])
+                    self.observe(item["orientation"], item["index"])
             else:
                 self.clean_frames(self.doc)
                 doc = deepcopy(self.doc)
@@ -269,6 +272,9 @@ class Session:
     def click_move(self, current, u, v):
         return move_to(current, u, v)
 
+    def requested_move(self, current, request):
+        return self.click_move(current, request.get("u"), request.get("v"))
+
     def apply(self, request):
         self.ensure_scene()
         if request.get("revision") != self.revision:
@@ -308,7 +314,7 @@ class Session:
             action = {"action": "stop"}
             step = {"index": len(steps), "observation_index": current["index"], "before": before}
             if operation == "move":
-                desired, action, after = self.click_move(before, request.get("u"), request.get("v"))
+                desired, action, after = self.requested_move(before, request)
                 if action["delta_theta"] == action["delta_phi"] == 0:
                     raise ValueError("点击位置不足以产生有效移动")
                 step["requested_center"] = desired

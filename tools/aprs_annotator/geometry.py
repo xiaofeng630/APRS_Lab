@@ -29,8 +29,8 @@ def pose(yaw, pitch):
     return {"yaw_deg": yaw, "pitch_deg": pitch}
 
 
-def move_to(current, u, v, action_space=None):
-    """Convert normalized display coordinates to the nearest reachable integer move."""
+def move_to(current, u, v, action_space=None, *, fine=False):
+    """Convert normalized display coordinates to the nearest reachable PTZ move."""
     if not all(type(value) in (int, float) and 0 <= value <= 1 for value in (u, v)):
         raise ValueError("点击坐标必须在全景图内")
     yaw, pitch = current["yaw_deg"], current["pitch_deg"]
@@ -39,6 +39,11 @@ def move_to(current, u, v, action_space=None):
     dy = 180 if dy == -180 else dy
     dp = round(desired["pitch_deg"] - pitch)
     dp = max(math.ceil(-90 - pitch), min(math.floor(90 - pitch), dp))
+    if fine:
+        dy = round(pan_delta(desired["yaw_deg"], yaw), 1)
+        dy = 180 if dy == -180 else dy
+        dp = round((desired["pitch_deg"] - pitch), 1)
+        dp = max(math.ceil(-900 - 10 * pitch) / 10, min(math.floor(900 - 10 * pitch) / 10, dp))
     if action_space is not None:
         yaws, pitches = action_space
         dy = min(yaws, key=lambda offset: (abs(pan_delta(desired["yaw_deg"], yaw + offset)), abs(offset)))
@@ -101,9 +106,10 @@ class Scene:
         rgb, _, _ = erp_to_perspective(self.panorama, yaw, pitch, *self.rgb_size, self.hfov, self.vfov)
         return rgb
 
-    def observe(self, orientation, index):
+    def observe(self, orientation, index, *, rgb=None):
         yaw, pitch = orientation["yaw_deg"], orientation["pitch_deg"]
-        rgb = self.render_rgb(orientation)
+        if rgb is None:
+            rgb = self.render_rgb(orientation)
         view = Observation(rgb, yaw, pitch, 1.0, self.hfov, self.vfov, *self.rgb_size, "", index)
         if self.teacher_metrics:
             history, poses = self.memory.mask, self.memory.trajectory

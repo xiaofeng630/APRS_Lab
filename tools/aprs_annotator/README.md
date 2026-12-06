@@ -23,33 +23,45 @@ export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
   --dataset /home/xiaofeng/datasets/dog_dataset/samples
 ```
 
-`--samples` 默认读取上面的目录。启动时优先恢复最近编辑的草稿，否则优先选择未保存过轨迹的样本。
-样本下拉列表显示已保存条数和草稿状态。切换样本会保留当前草稿，回到原样本即可续标。
-保存当前轨迹后，点击 **开始新轨迹** 可为同一个样本创建下一条，起点可选样本默认 PT、手动 PT 或球面随机 PT。
+`--samples` 默认读取上面的目录。打开工具会跳过已完成和待迁移的样本，优先恢复未完成样本的最新草稿。
+顶部显示已完成数、总数和待迁移数。可随时用下拉列表切换样本，回来继续草稿。
+起点直接读取样本 `meta.json` 中的初始 PT 和 `initial_rgb.jpg`，首帧 RGB 与 EgoSphere 采用同一张初始图。
 
-点击交互全景或输入 yaw、pitch 移动，沿用原有 1° 动作步进。每次移动会更新当前 RGB 和历史 EgoSphere，
-并自动保存草稿。目标框可见比例达到 80% 后可按 **确认找到（STOP）**，再按 **保存轨迹**。
-也可在至少一步 MOVE 后保存搜索片段，此时轨迹没有 STOP 标签。**撤销上一步** 撤销刚才的动作，
-**重置当前任务** 将当前草稿还原到该轨迹的起点。显示辅助中的完整全景、目标框和最终参考 RGB 只供人工查看。
+可点击交互全景按 1° 步进移动，也可输入 yaw、pitch 按 0.1° 步进微调。每步更新当前 RGB 和历史 EgoSphere，
+并自动保存草稿。**专家引导** 打开完整全景、目标框和最终参考图，**盲搜索** 关闭这些辅助。
+目标框可见比例达到 80% 后可按 **确认找到（STOP）**，再按 **保存轨迹**，工具自动进入下一个待标样本。
+也可保存至少一步 MOVE 的搜索片段。**撤销上一步** 撤销刚才的动作，**重置当前任务** 回到样本初始 PT。
 投影为 1920×1080，HFOV 52.76°，VFOV 31.18°。
+
+如需重标，从下拉列表选中已完成样本，点击 **重新标注** 并确认。
+重标草稿单独暂存在隐藏的 `.trajectory-draft/`，保存成功后才原子替换正式轨迹。
+重标过程中继续保留并导出原正式版本。
 
 ```text
 sample_000001/
-└── trajectories/
-    ├── trajectory_001/
-    │   ├── trajectory.json
-    │   └── frames/
-    │       ├── 000000_rgb.png
-    │       ├── 000000_egosphere.png
-    │       └── ...
-    └── trajectory_002/
+└── trajectory/
+    ├── trajectory.json
+    └── frames/
+        ├── 000000_rgb.png
+        ├── 000000_egosphere.png
         └── ...
 ```
 
-`trajectory.json` 沿用人工标注的 schema 1，记录状态、样本与轨迹编号、起点模式、目标描述和框、
-初始及参考 PT、相机参数和显示辅助的启用步号。每个 `observations` 条目记录 PT、RGB/EgoSphere
-相对路径、覆盖率和目标框可见比例。每个 `steps` 条目记录动作、动作前后 PT 和观测索引。
-MOVE 增加一帧观测，STOP 复用当前帧。每次新建轨迹都会初始化独立的 EgoSphere 和动作历史。
+`trajectory.json` 沿用人工标注 schema 1，记录样本、状态、目标描述和框、初始与参考 PT、
+相机参数和显示辅助的启用步号。`observations` 记录 PT、RGB/EgoSphere 路径、覆盖率和目标可见率，
+`steps` 记录动作、动作前后 PT 和对应观测索引。MOVE 增加观测，STOP 复用当前观测。
+
+### 旧目录迁移
+
+发现 `trajectories/trajectory_*/trajectory.json` 时，工具标记为旧格式待迁移并保留原件。
+先停止标注器，核对旧记录的状态、步数、初始 PT 与逐帧图像。
+
+- 只有零步草稿时，可将原 `trajectories/` 改名为 `.trajectories-legacy/`。再次启动后，
+  工具会用样本的初始 JPEG 和 PT 开始标注。
+- 有已保存记录时，人工选定一条正式轨迹并核对其帧文件，把该轨迹目录完整复制为样本的 `trajectory/`。
+  原 `trajectories/` 保留。检查新版进度和 SFT 导出后再决定如何归档旧目录。
+- 有已经记录 MOVE 的草稿时，先保留原件并核对初始图像和动作。含动作的旧草稿需要单独核验后再决定续标或重标，
+  以避免将旧首帧与当前样本起点混用。
 
 ### 在标注前重新分配初始视角
 
@@ -90,7 +102,7 @@ MOVE 增加一帧观测，STOP 复用当前帧。每次新建轨迹都会初始�
 ```
 
 输出使用空目录，生成 `local_sft.jsonl` 和 LLaMA-Factory 的 `dataset_info.json`，注册名为 `local_sft`。
-只导出已保存的轨迹，每步一条 ShareGPT 样本。模型输入为动作前的当前 RGB、该步 EgoSphere 和目标描述，
+只导出各样本 `trajectory/` 中的正式轨迹，每步一条 ShareGPT 样本。模型输入为动作前的当前 RGB、该步 EgoSphere 和目标描述，
 助手标签为相对 PT 的 MOVE JSON 或 STOP JSON，沿用 `datasets/action_sft/hos_train.jsonl` 的动作监督格式。
 完整全景、目标框和最终参考 RGB 均留在标注端。不同目标若来自同一原始全景图，会共享 `scene_id`，
 划分训练集和验证集时可按该字段分组。无人工推理文本时只导出动作标签。已有的空间推理配置需要独立提供推理标注。
