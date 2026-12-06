@@ -143,7 +143,17 @@ def parse_targets(text, width, height):
                 raise ValueError("超过候选目标数量上限")
             target = target_annotation(item, width, height)
             identity = (target["category"], tuple(map(tuple, target["bbox_pixel_xyxy_segments"])))
-            if identity in seen:
+            duplicate = False
+            for previous in targets:
+                intersection = sum(max(0, min(a[2], b[2])-max(a[0], b[0])) *
+                                   max(0, min(a[3], b[3])-max(a[1], b[1]))
+                                   for a in target['bbox_pixel_xyxy_segments']
+                                   for b in previous['bbox_pixel_xyxy_segments'])
+                areas = [sum((b[2]-b[0])*(b[3]-b[1]) for b in t['bbox_pixel_xyxy_segments'])
+                         for t in (target, previous)]
+                if intersection / (sum(areas)-intersection) > .85:
+                    duplicate = True
+            if identity in seen or duplicate:
                 raise ValueError("同类别及像素框重复")
         except ValueError as error:
             rejected.append({"response_index": index, "reason": str(error)})

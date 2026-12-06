@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 
 import cv2
 import numpy as np
+from memory.projection import _sample_large_erp
 from PIL import Image
 
 
@@ -40,7 +41,8 @@ def rotate_erp(panorama, old_to_leveled):
         source_lat = np.arctan2(-oy, np.hypot(ox, oz))
         u = ((source_lon / (2 * np.pi) + 0.5) * width - 0.5).astype(np.float32)
         v = np.clip((0.5 - source_lat / np.pi) * height - 0.5, 0, height - 1).astype(np.float32)
-        leveled[rows] = cv2.remap(panorama, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        leveled[rows] = (cv2.remap(panorama, u, v, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+                         if max(width, height) < 32767 else _sample_large_erp(panorama, u, v))
     return leveled
 
 

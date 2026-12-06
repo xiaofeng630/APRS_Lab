@@ -148,3 +148,28 @@ datasets/manual_annotations/aprs/
 - `observations` 为每次取景保存朝向、图像相对路径、累计覆盖率和目标框可见比例。第一帧是初始观测，其后的帧是每次 MOVE 后的观测。PNG 为干净图像，训练 EgoSphere 以初始 yaw 为中心。
 - `steps` 记录每条动作的 `before`、`after`、`observation_index` 和 `result_observation_index`，MOVE 另有 `requested_center`。动作格式是 `{"action":"move","delta_theta":17,"delta_phi":-8}` 或 `{"action":"stop"}`。
 - 转换为 SFT 样本时，每个 step 用 `observation_index` 取移动前或确认时的 RGB 和 EgoSphere，加上轨迹的 `instruction` 作为输入，以 `action` 作为标签。STOP 的输入和结果观测相同。末尾只有 MOVE 的轨迹不会产生 STOP 标签。
+
+批量自采数据正式入口（在项目根目录运行）：
+
+```bash
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.batch \
+  --dataset /home/xiaofeng/datasets/dog_dataset \
+  --output /home/xiaofeng/datasets/dog_dataset_generated
+```
+
+`--limit 2` 用于小批验证；去掉后处理全部图片。同一输出目录重复运行恢复校正、教师响应和完整样本。
+`--timeout 180` 为单次 API 超时秒数，`--retries 2` 为额外重试次数。
+`--api-config`、`--base-url`、`--model` 沿用原教师配置，默认 qwen4-max。
+`--hfov 52.76 --vfov 31.18 --rgb-width 1920 --rgb-height 1080 --min-visible-ratio 0.8`
+控制固定 1× 相机和筛选阈值。改变相机、教师或提示词需使用新的输出目录。
+
+水平估计使用 8 个 90° 透视方向的长线段球面反投影，RANSAC 及加权 SVD
+拟合现场竖直方向。至少 12 条内点、3 个方向、35% 加权共识及小于 1° 中位残差
+才自动接受；不足则写入 failed 并停止该图后续处理。0.25° 以内直接保存原像素。
+这是结构线索估计，可信度是线段共识比例，并非统计概率；待审核图片需人工检查。
+
+正式样本位于 `samples/sample_000001/`，每份包含完整 panorama.png（优先硬链接）、
+两个干净 RGB、UTF-8 prompt.txt 和带校正报告的 meta.json。
+`panoramas` 保留校正报告、完整 ERP 和可恢复的透视缓存；`annotations` 保留原始
+教师请求日志及解析 JSON；`failed` 保留失败/待审核报告；summary.json 每张处理后更新。
+输出目录写锁防止并发编号冲突，原图 SHA-256 隔离同名文件并共享完全相同的输入。
