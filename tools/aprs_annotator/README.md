@@ -38,37 +38,43 @@ python -m data_builder.prepare \
   --output /home/xiaofeng/datasets/dog_dataset/annotations/sft
 ```
 
-## 自采全景自动目标预标注
-
-独立入口参考 *Beyond Thinking* 附录 A.1 的教师候选目标生成步骤，每张完整 ERP 全景请求一次。教师尝试给出 15～20 个显著目标、空间关联目标和小目标，输出中文搜索描述和归一化目标框。参考图使用原图和 52.76° × 31.18° 云台 FOV 渲染为 1920×1080。上传 JPEG 保留原图画幅和分辨率，去掉拍摄元数据。 [论文附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
+## 自采 ERP 数据集自动构建
 
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
 conda activate qwen_vl
-python -m tools.aprs_annotator.auto \
+python -m tools.aprs_annotator.build_dataset \
   --dataset /home/xiaofeng/datasets/dog_dataset \
+  --output /home/xiaofeng/datasets/dog_dataset_generated \
   --api-config configs/actor.local.json \
-  --base-url "$APRS_REMOTE_BASE_URL" \
-  --model qwen4-max
+  --base-url "$APRS_REMOTE_BASE_URL"
 ```
 
-将 `--api-config` 指向现有教师凭据文件，并设置与该凭据配套的 `APRS_REMOTE_BASE_URL`。使用 `DASHSCOPE_API_KEY` 环境变量时可省略 `--api-config`。每次运行在 `dog_dataset/auto_annotations/run-*/` 下独立保存结果。先查看 `summary.json` 中的候选数量、API 次数、请求耗时及服务端报告的 Token 消耗，再打开每张图对应目录下的 `panorama_boxed.jpg` 和 `annotations.json`。全景图以橙色标显著目标、青色标空间关联目标、粉色标小目标。编号对应 `targets/NN.jpg` 和 `targets/NN.json`，`response.json` 留存教师响应和请求状态。
+输入目录顶层支持 JPG、JPEG 和 PNG，采用扩展名与文件格式一致、方向正常的 2:1 ERP 图片。默认教师为 Qwen4-Max。可用 `--api-config` 指定现有凭据文件，或设置 `DASHSCOPE_API_KEY`，并提供与凭据配套的 HTTPS API 地址。教师每张图尝试提出 15～20 个目标。发送的 JPEG 去掉拍摄元数据并保留完整全景，宽度最高为 6080 像素。透视投影直接采样原图。 [Beyond Thinking 附录 A.1](https://arxiv.org/html/2605.09146v1#A1.SS1)
 
-`bbox_norm_xyxy` 采用全景坐标 [0,1000]，`bbox_pixel_xyxy_segments` 采用原图坐标，右、下边界为开区间，跨接缝的框拆为左右两段。yaw/pitch 按原图中框的中心计算。候选标注留待人工核对目标是否存在、框的位置和描述是否能唯一指向该目标。此入口只生成预标注和人工检查产物。
+初始视角对准 ERP 中心，最终视角对准原图像素框中心。归一化框范围为 [0,1000]，原图像素框的右、下边界为开区间。跨接缝时 `bbox_xyxy` 展开为一个连续框，右边界和中心横坐标可超过原图宽度，同时保留拆分的像素框。以原图目标框内均匀采样估算可见比例，保留达到门槛的目标。
 
-### 导出初始与最终视角
+可用 `--hfov`、`--vfov`、`--rgb-width`、`--rgb-height`、`--zoom`、`--min-visible-ratio` 调整相机和过滤参数。默认值分别为 52.76°、31.18°、1920、1080、1.0 和 0.8。固定倍率按比例缩放针孔焦距，元数据同时记录基准 FOV 和实际有效 FOV。
 
-```bash
-cd /home/xiaofeng/workspace/APRS_Lab
-conda activate qwen_vl
-python -m tools.aprs_annotator.export_samples \
-  --dataset /home/xiaofeng/datasets/dog_dataset \
-  --annotations /home/xiaofeng/datasets/dog_dataset/auto_annotations/run-rwwrqru6
+```text
+<output>/
+├── source.json
+├── summary.json
+└── panoramas/
+    └── <原图文件名>/
+        ├── source.json                 # 原图 SHA-256
+        ├── attempts/000001.json        # API 记录及原始响应
+        ├── annotations.json            # 解析后的目标及无效候选
+        └── samples/
+            ├── export.json             # 导出参数、样例目录和可见比例过滤明细
+            └── <编号>_<类别>/
+                ├── initial_rgb.jpg
+                ├── final_rgb.jpg
+                ├── prompt.txt
+                └── meta.json
 ```
 
-导出读取已有标注和原图。初始视角对准 ERP 中心，最终视角对准原图像素框中心。以原图框内均匀采样估算最终视角的可见比例，保留达到 80% 的目标。每条样例包含 `initial_rgb.jpg`、`final_rgb.jpg` 和 `meta.json`。跨接缝的框在 `meta.json` 中展开为一个连续的 `bbox_xyxy`，其右边界和中心横坐标可超过原图宽度。
-
-默认输出到 `dog_dataset/exported_samples`，其中 `summary.json` 记录每张图及总计的导出和过滤数量。重复导出可通过 `--output` 指定新的或空的目录。
+使用同一输出目录重跑可续接。已经保存的教师标注直接复用；如果仅保存了有效原始响应，程序从响应恢复标注。修改相机参数或门槛会重新生成样本。想使用新教师模型或替换原图时，指定新的输出目录。单张失败会记录原因并继续处理；有失败时命令返回非零状态。`summary.json` 汇总每张图的候选、保留、过滤原因和 API 用量，`this_run` 单列本次新增 API 调用和 Token 消耗。
 
 ## 英文原文与中文译文
 

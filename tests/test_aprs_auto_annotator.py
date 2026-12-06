@@ -1,4 +1,4 @@
-"""Exercise the local preannotation entry point with a recorded-shape response."""
+"""Exercise the local panorama builder with mocked teacher replies."""
 
 import base64
 import io
@@ -8,21 +8,24 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 from PIL import Image
 
-from tools.aprs_annotator import auto
+from memory.projection import erp_to_perspective
+from tools.aprs_annotator import build_dataset as builder
 
 
 class AutoAnnotatorTest(unittest.TestCase):
-    def test_full_erp_request_and_seam_box_output(self):
+    def test_full_erp_request_export_and_resume(self):
         target = {"category": "椅子", "description": "找到柜子旁的椅子", "size_category": "small",
                   "target_kind": "spatial", "related_objects": [{"object": "柜子", "relation": "在柜子旁"}],
-                  "bbox_norm_xyxy": [950, 400, 50, 600]}
+                  "bbox_norm_xyxy": [970, 460, 30, 540]}
         payload = {
             "status": "completed", "model": "fixture",
             "output": [{"type": "message", "role": "assistant", "content": [
                 {"type": "output_text", "text": json.dumps({"targets": [
                     target, target, {**target, "bbox_norm_xyxy": [10, 900, 30, 100]},
+                    {**target, "bbox_norm_xyxy": [0, 10, 1000, 990]},
                 ]})},
             ]}],
             "usage": {"input_tokens": 90, "output_tokens": 10, "total_tokens": 100},
@@ -33,35 +36,69 @@ class AutoAnnotatorTest(unittest.TestCase):
         session.post.return_value.text = json.dumps(payload)
 
         with tempfile.TemporaryDirectory() as temporary:
-            dataset = Path(temporary)
-            for filename in ("first.JPG", "second.JPG"):
-                Image.new("RGB", (200, 100), "green").save(dataset / filename)
-            checksums = {path: path.read_bytes() for path in dataset.glob("*.JPG")}
-            with (patch.object(auto, "_session", return_value=session),
-                  patch.object(auto, "remote_connection", return_value=("https://example.test/v1", "fixture-token")),
-                  patch("sys.argv", ["auto", "--dataset", str(dataset)])):
-                self.assertEqual(auto.main(), 0)
+            dataset, output = Path(temporary) / "source", Path(temporary) / "output"
+            dataset.mkdir()
+            sizes = {"first.JPG": (200, 100), "second.png": (240, 120), "third.jpeg": (128, 64)}
+            for filename, size in sizes.items():
+                Image.new("RGB", size, "green").save(dataset / filename)
+            (dataset / "broken.jpeg").write_text("unreadable")
+            original = {path: path.read_bytes() for path in dataset.iterdir()}
+            args = ["build_dataset", "--dataset", str(dataset), "--output", str(output)]
 
-            self.assertEqual(session.post.call_count, 2)
-            for call in session.post.call_args_list:
+            with (patch.object(builder, "_session", return_value=session),
+                  patch.object(builder, "remote_connection", return_value=("https://example.test/v1", "fixture-token")),
+                  patch("sys.argv", args)):
+                self.assertEqual(builder.main(), 1)
+
+            self.assertEqual(session.post.call_count, 3)
+            for call, size in zip(session.post.call_args_list, sizes.values(), strict=True):
                 contents = call.kwargs["json"]["input"][0]["content"]
                 encoded = contents[1]["image_url"].split(",", 1)[1]
                 with Image.open(io.BytesIO(base64.b64decode(encoded))) as upload:
-                    self.assertEqual(upload.size, (200, 100))
+                    self.assertEqual(upload.size, size)
 
-            summary_path, = (dataset / "auto_annotations").glob("run-*/summary.json")
-            summary = json.loads(summary_path.read_text())
-            self.assertEqual(summary["usage"]["requests"], 2)
-            self.assertEqual(summary["usage"]["total_tokens"], 200)
-            for path, contents in checksums.items():
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual((summary["completed_images"], summary["failed_images"]), (3, 1))
+            self.assertEqual((summary["candidates"], summary["retained"], summary["filtered"]), (12, 3, 9))
+            self.assertEqual(summary["usage"]["requests"], 3)
+            self.assertEqual(summary["usage"]["total_tokens"], 300)
+            self.assertEqual(summary["filter_reasons"]["visible_ratio_below_threshold"], 3)
+            for path, contents in original.items():
                 self.assertEqual(path.read_bytes(), contents)
-                output = summary_path.parent / path.name
-                info = json.loads((output / "annotations.json").read_text())
-                self.assertFalse(info["target_count_met"])
-                self.assertEqual(len(info["rejected"]), 2)
-                target_file = json.loads((output / "targets/01.json").read_text())
-                self.assertEqual(target_file["bbox_pixel_xyxy_segments"], [[190, 40, 200, 60], [0, 40, 10, 60]])
-                self.assertEqual(target_file["center"], {"yaw_deg": -180, "pitch_deg": 0})
-                for filename, size in (("panorama_boxed.jpg", (200, 100)), ("targets/01.jpg", (1920, 1080))):
-                    with Image.open(output / filename) as image:
-                        self.assertEqual(image.size, size)
+
+            group = output / "panoramas/first.JPG"
+            raw = json.loads((group / "attempts/000001.json").read_text())
+            self.assertEqual(json.loads(raw["raw"]), payload)
+            annotation = json.loads((group / "annotations.json").read_text())
+            self.assertEqual(len(annotation["rejected"]), 2)
+            sample = group / "samples/01_椅子"
+            meta = json.loads((sample / "meta.json").read_text())
+            self.assertEqual(meta["bbox_pixel_xyxy_segments"], [[194, 46, 200, 54], [0, 46, 6, 54]])
+            self.assertEqual(meta["bbox_center_xy"], [200, 50])
+            self.assertEqual((meta["initial_yaw_deg"], meta["final_yaw_deg"]), (0, -180))
+            self.assertEqual((sample / "prompt.txt").read_text().strip(), target["description"])
+            for name in ("initial_rgb.jpg", "final_rgb.jpg"):
+                with Image.open(sample / name) as frame:
+                    self.assertEqual(frame.size, (1920, 1080))
+
+            # Recover the parsed cache from the raw response and rebuild with a different fixed camera.
+            (group / "annotations.json").unlink()
+            with (patch.object(builder, "remote_connection") as connect,
+                  patch("sys.argv", [*args, "--zoom", "1.2", "--rgb-width", "320", "--rgb-height", "180"])):
+                self.assertEqual(builder.main(), 1)
+                connect.assert_not_called()
+            self.assertTrue((group / "annotations.json").is_file())
+            meta = json.loads((sample / "meta.json").read_text())
+            self.assertEqual(meta["zoom"], 1.2)
+            self.assertLess(meta["hfov_deg"], meta["base_hfov_deg"])
+            with Image.open(sample / "final_rgb.jpg") as frame:
+                self.assertEqual(frame.size, (320, 180))
+            summary = json.loads((output / "summary.json").read_text())
+            self.assertEqual(summary["usage"]["requests"], 3)
+            self.assertEqual(summary["this_run"]["usage"]["requests"], 0)
+
+    def test_projection_above_opencv_size_limit(self):
+        image = np.zeros((2, 32768, 3), dtype=np.uint8)
+        image[:, 0] = 200
+        rgb, _, _ = erp_to_perspective(image, -180, 0, 1, 1, 52.76, 31.18)
+        self.assertEqual(rgb.tolist(), [[[100, 100, 100]]])

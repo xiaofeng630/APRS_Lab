@@ -48,7 +48,7 @@ def move_to(current, u, v, action_space=None):
     return desired, action, pose(pan_delta(yaw + dy, 0), pitch + dp)
 
 
-def box_visibility(row, yaw, pitch):
+def box_visibility(row, yaw, pitch, *, hfov=HFOV, vfov=VFOV):
     """Sample equal-area cells in the original ERP pixel box against the view frustum."""
     u = (np.arange(256) + 0.5) / 256
     lon = ((row["Box_X"] + row["Box_W"] * u) / row["Img_W"] - 0.5) * math.tau
@@ -59,8 +59,8 @@ def box_visibility(row, yaw, pitch):
     forward = np.cos(lat) * np.cos(heading)
     y = sp * forward - cp * np.sin(lat)
     z = cp * forward + sp * np.sin(lat)
-    return float(np.mean((z > 0) & (abs(x) <= z * math.tan(math.radians(HFOV / 2)))
-                         & (abs(y) <= z * math.tan(math.radians(VFOV / 2)))))
+    return float(np.mean((z > 0) & (abs(x) <= z * math.tan(math.radians(hfov / 2)))
+                         & (abs(y) <= z * math.tan(math.radians(vfov / 2)))))
 
 
 class Scene:

@@ -27,8 +27,28 @@ def erp_to_perspective(panorama, yaw, pitch, width, height, hfov, vfov):
 
     map_x = ((lon / math.tau + 0.5) * src_w - 0.5).astype(np.float32)
     map_y = np.clip((0.5 - lat / np.pi) * src_h - 0.5, 0, src_h - 1).astype(np.float32)
-    rgb = cv2.remap(panorama, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    if max(src_h, src_w, width, height) < 32767:
+        rgb = cv2.remap(panorama, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+    else:
+        rgb = _sample_large_erp(panorama, map_x, map_y)
     return rgb, map_x, map_y
+
+
+def _sample_large_erp(panorama, map_x, map_y):
+    """Bilinear sampling above OpenCV remap's signed 16-bit image size limit."""
+    height, width = panorama.shape[:2]
+    rgb = np.empty((*map_x.shape, 3), dtype=np.uint8)
+    for start in range(0, len(map_x), 64):
+        rows = slice(start, start + 64)
+        x, y = map_x[rows], map_y[rows]
+        x0, y0 = np.floor(x).astype(np.intp), np.floor(y).astype(np.intp)
+        dx, dy = (x - x0)[..., None], (y - y0)[..., None]
+        x0 %= width
+        x1, y1 = (x0 + 1) % width, np.minimum(y0 + 1, height - 1)
+        top = panorama[y0, x0] * (1 - dx) + panorama[y0, x1] * dx
+        bottom = panorama[y1, x0] * (1 - dx) + panorama[y1, x1] * dx
+        rgb[rows] = np.rint(top * (1 - dy) + bottom * dy).astype(np.uint8)
+    return rgb
 
 
 def perspective_to_erp(
