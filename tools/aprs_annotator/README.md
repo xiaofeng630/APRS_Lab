@@ -173,3 +173,16 @@ datasets/manual_annotations/aprs/
 `panoramas` 保留校正报告、完整 ERP 和可恢复的透视缓存；`annotations` 保留原始
 教师请求日志及解析 JSON；`failed` 保留失败/待审核报告；summary.json 每张处理后更新。
 输出目录写锁防止并发编号冲突，原图 SHA-256 隔离同名文件并共享完全相同的输入。
+
+为待审核图片生成静态人工检查材料（不调用 API、不批准图片）：
+
+```bash
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.review_materials \
+  --output /home/xiaofeng/datasets/dog_dataset_generated
+```
+
+打开输出下的 `review/README.md`，或直接查看各目录的 `perspective_comparison.jpg`。
+每行是一个方向，左列原图、右列候选校正，黄色线为固定水平/竖直参照；
+检查多个方向的门框、立柱、墙角是否竖直。`panorama_before_after.jpg` 提供全景总览。
+这些均为缩略检查图，不改变原图、校正缓存或训练样本；
+`decision.json` 供记录结论，重跑保留已有记录，修改它不会自动放行样本。
