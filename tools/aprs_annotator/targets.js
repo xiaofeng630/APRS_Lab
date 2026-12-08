@@ -27,7 +27,8 @@ function message(text, error = false) {
 function record() {
   return {
     status: state.status, floor: state.floor, room: state.room, scene_id: state.scene_id,
-    targets: state.targets.map(({ id, category, description, bbox_xyxy }) => ({ id, category, description, bbox_xyxy }))
+    targets: state.targets.map(({ id, category, description, bbox_xyxy, description_model, description_reviewed }) =>
+      ({ id, category, description, bbox_xyxy, description_model, description_reviewed }))
   };
 }
 
@@ -57,6 +58,7 @@ function updateControls() {
   $("next").disabled = busy || index === state.images.length - 1;
   $("images").disabled = busy;
   $("save").disabled = busy;
+  $("review").disabled = busy;
   $("delete").disabled = busy || !selected;
   $("undo").disabled = busy || !undo.length;
   $("done").disabled = busy;
@@ -84,14 +86,15 @@ function renderState() {
 }
 
 function renderTargets() {
-  const saved = state.targets.filter((target) => target.eligible).length;
+  const saved = state.targets.filter((target) => target.eligible && target.description).length;
   $("counts").textContent = `${state.targets.length} 个 · ${saved} 个有效`;
-  const items = state.targets.map((target) => {
+  const items = state.targets.map((target, index) => {
     const li = document.createElement("li"), button = document.createElement("button");
     const title = document.createElement("span"), ratio = document.createElement("span");
-    title.textContent = explicitCategory(target.category) || target.description;
-    ratio.textContent = percent(target.visible_ratio_at_final);
-    ratio.className = target.eligible ? "good" : "warning";
+    title.textContent = `${index + 1}. ${explicitCategory(target.category) || target.description || "待补描述"}`;
+    ratio.textContent = !target.description ? "待补描述" : target.description_model && !target.description_reviewed
+      ? "待审核" : percent(target.visible_ratio_at_final);
+    ratio.className = target.eligible && target.description && !ratio.textContent.startsWith("待") ? "good" : "warning";
     button.setAttribute("aria-current", String(target.id === selected));
     button.title = target.description;
     button.append(title, ratio);
@@ -110,6 +113,10 @@ function loadEditor(id = null) {
   $("editor-title").textContent = selected ? "编辑目标" : "新目标";
   $("category").value = explicitCategory(target?.category);
   $("description").value = target?.description ?? "";
+  const needsReview = Boolean(target?.description_model && !target.description_reviewed);
+  $("review").hidden = !needsReview;
+  $("description-status").textContent = !target ? "" : !target.description ? "待补描述" :
+    target.description_model ? `${target.description_model} 生成 · ${needsReview ? "待审核" : "已审核"}` : "人工描述";
   renderTargets();
   paint();
   queuePreview();
@@ -183,17 +190,28 @@ async function commit(draft, id, { remember = true, preserveEditor = false } = {
   else loadEditor(id);
 }
 
-function saveTarget() {
+function saveTarget(review = false) {
   if (!box) return message("请先在全景图上绘制目标框。", true);
   if (!$("target-form").reportValidity()) return;
   const id = selected ?? crypto.randomUUID().replaceAll("-", "");
-  const target = { id, bbox_xyxy: box, category: $("category").value, description: $("description").value };
+  const previous = state.targets.find((entry) => entry.id === selected);
+  const description = $("description").value.trim();
+  const target = { id, bbox_xyxy: box, category: $("category").value, description };
+  if (previous?.description_model && description === previous.description) {
+    if (String(box) !== String(previous.bbox_xyxy)) target.description = "";
+    else {
+      target.description_model = previous.description_model;
+      target.description_reviewed = review || previous.description_reviewed;
+    }
+  }
   const draft = record();
   draft.targets = selected ? draft.targets.map((entry) => entry.id === selected ? target : entry) : [...draft.targets, target];
   perform(async () => {
-    await commit({ ...draft, ...sceneDraft(), status: "todo" }, id);
+    const status = previous && String(box) === String(previous.bbox_xyxy) ? state.status : "todo";
+    await commit({ ...draft, ...sceneDraft(), status }, id);
     const saved = state.targets.find((entry) => entry.id === id);
-    message(saved.eligible ? "目标已保存。" : "目标已保存。最终可见率不足 80%，导出时跳过该目标。");
+    message(!saved.description ? "目标框已保存，正式导出前需要补充描述。" :
+      saved.eligible ? "目标已保存。" : "目标已保存。最终可见率不足 80%，导出时跳过该目标。");
   });
 }
 
@@ -367,12 +385,18 @@ function paint() {
     }
   }
 
-  for (const target of state.targets) {
+  for (const [index, target] of state.targets.entries()) {
     if (target.id !== selected) {
-      rect(target.bbox_xyxy, explicitCategory(target.category), target.eligible ? "#a4eacb" : "#ffd28a", false);
+      const category = explicitCategory(target.category);
+      rect(target.bbox_xyxy, category ? `${index + 1}. ${category}` : String(index + 1),
+           target.eligible ? "#a4eacb" : "#ffd28a", false);
     }
   }
-  if (box) rect(box, $("category").value.trim(), "#8beaff", true);
+  if (box) {
+    const index = state.targets.findIndex((target) => target.id === selected) + 1;
+    const category = $("category").value.trim();
+    rect(box, [index || "", category].filter(Boolean).join(" "), "#8beaff", true);
+  }
   $("zoom").textContent = `${(100 * scale / fitScale).toFixed(0)}% 视图`;
 }
 
@@ -479,6 +503,7 @@ $("images").onchange = (event) => navigate(event.target.value);
 $("done").onclick = () => changeStatus("done", true);
 $("skip").onclick = () => changeStatus(state.status === "skipped" ? "todo" : "skipped", state.status !== "skipped");
 $("target-form").onsubmit = (event) => { event.preventDefault(); saveTarget(); };
+$("review").onclick = () => saveTarget(true);
 $("scene-form").onsubmit = (event) => {
   event.preventDefault();
   perform(async () => {

@@ -33,14 +33,15 @@ class HumanTargetsTest(unittest.TestCase):
                          {key: value.strip() if key == "category" else value
                           for key, value in target.items() if key != "visible_ratio_at_final"})
 
-    def test_category_is_optional_but_box_and_description_are_required(self):
+    def test_box_is_required_while_category_and_description_are_optional(self):
         target = {"id": "a" * 32, "description": "找到白色标牌。", "bbox_xyxy": [20, 15, 24, 19]}
         for draft in (target, {**target, "category": "  "}):
             self.assertEqual(clean_draft({"status": "done", "targets": [draft]})["targets"][0]["category"],
                              DEFAULT_CATEGORY)
-        for invalid in ({**target, "description": " "}, {**target, "bbox_xyxy": None}):
-            with self.assertRaises(ValueError):
-                clean_draft({"status": "done", "targets": [invalid]})
+        self.assertEqual(clean_draft({"status": "done", "targets": [{**target, "description": " "}]})
+                         ["targets"][0]["description"], "")
+        with self.assertRaises(ValueError):
+            clean_draft({"status": "done", "targets": [{**target, "bbox_xyxy": None}]})
 
     def test_category_suggestions_keep_saved_categories_after_deletion_and_restart(self):
         with TemporaryDirectory() as temporary:

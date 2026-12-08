@@ -69,6 +69,8 @@ canvas.panning { cursor: grabbing; }
 label { display: grid; gap: 3px; color: var(--muted); font-size: 12px; margin-bottom: 7px; }
 input, textarea { width: 100%; min-width: 0; font-size: 14px; }
 textarea { resize: vertical; }
+#description-status { color: var(--muted); font-size: 12px; margin: 0 0 7px; }
+#description-status:empty { display: none; }
 #targets { list-style: none; padding: 0; margin: 0; max-height: 23vh; overflow: auto; }
 #targets button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px; margin: 2px 0; }
 #targets button span:first-child { text-overflow: ellipsis; overflow: hidden; }

@@ -44,9 +44,11 @@
         <form id="target-form">
           <label>类别（可选）<input id="category" maxlength="120" list="category-suggestions" autocomplete="off" placeholder="可输入或选择历史类别"></label>
           <datalist id="category-suggestions"></datalist>
-          <label>完整描述<textarea id="description" maxlength="1200" required rows="2" placeholder="例如 找到玻璃门上方发绿光的安全出口标牌。"></textarea></label>
+          <label>完整描述（可稍后补充）<textarea id="description" maxlength="1200" rows="2" placeholder="例如 找到玻璃门上方发绿光的安全出口标牌。"></textarea></label>
+          <p id="description-status"></p>
           <div class="actions">
             <button id="save" type="submit" class="primary">保存目标</button>
+            <button id="review" type="button" hidden>审核通过</button>
             <button id="delete" type="button">删除</button>
             <button id="undo" type="button" title="撤销 Ctrl+Z">撤销</button>
           </div>

@@ -76,12 +76,16 @@ def clean_draft(body):
         if not isinstance(key, str) or not TARGET_ID.fullmatch(key) or key in ids:
             raise ValueError("目标编号无效或重复")
         ids.add(key)
-        description = clean_text(target.get("description"), "目标描述", 1200)
+        description = clean_text(target.get("description", ""), "目标描述", 1200, optional=True)
         if "<image>" in description or "<|" in description:
             raise ValueError("目标描述含有保留标记")
         category = clean_text(target.get("category", ""), "类别", 120, optional=True)
-        cleaned.append({"id": key, "category": category or DEFAULT_CATEGORY,
-                        "description": description, "bbox_xyxy": list(parse_box(target.get("bbox_xyxy")))})
+        entry = {"id": key, "category": category or DEFAULT_CATEGORY,
+                 "description": description, "bbox_xyxy": list(parse_box(target.get("bbox_xyxy")))}
+        if description and target.get("description_model"):
+            entry.update(description_model=clean_text(target["description_model"], "描述模型", 120),
+                         description_reviewed=target.get("description_reviewed") is True)
+        cleaned.append(entry)
     return {"status": status, "targets": cleaned,
             **{key: clean_text(body.get(key, ""), label, 120, optional=True)
                for key, label in (("floor", "楼层"), ("room", "房间"), ("scene_id", "场景 ID"))}}
@@ -143,7 +147,8 @@ class TargetStore:
             doc = self.docs.get(image, {})
             targets = doc.get("targets", [])
             catalog.append({"name": image, "status": doc.get("status", "todo"), "targets": len(targets),
-                            "eligible": sum(geometry(tuple(target["bbox_xyxy"]))["eligible"] for target in targets)})
+                            "eligible": sum(bool(target["description"]) and geometry(tuple(target["bbox_xyxy"]))["eligible"]
+                                            for target in targets)})
         doc = self.docs.get(name, {"revision": 0, "status": "todo", "targets": [],
                                    "floor": "", "room": "", "scene_id": ""})
         categories = sorted(set().union(*(saved_categories(record) for record in self.docs.values())))
@@ -269,9 +274,13 @@ def export_samples(store, samples, seed):
             for index, raw in enumerate(doc["targets"], 1):
                 info = geometry(tuple(raw["bbox_xyxy"]))
                 identity = raw["id"]
-                fingerprint = sha256(json.dumps([doc["source_sha256"], raw, scene], sort_keys=True).encode()).hexdigest()
+                content = {key: raw[key] for key in ("id", "category", "description", "bbox_xyxy")}
+                fingerprint = sha256(json.dumps([doc["source_sha256"], content, scene], sort_keys=True).encode()).hexdigest()
                 row = {"image": image, "target_id": identity, "visible_ratio_at_final": info["visible_ratio_at_final"]}
                 results.append(row)
+                if not raw["description"]:
+                    row.update(status="missing_description")
+                    continue
                 if identity in existing:
                     sample_id, old_fingerprint = existing[identity]
                     row.update(sample_id=sample_id, status=("existing" if old_fingerprint == fingerprint
