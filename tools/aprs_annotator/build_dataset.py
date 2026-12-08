@@ -86,6 +86,17 @@ def text_field(item, key):
     return value.strip()
 
 
+def pixel_box_geometry(box, width, height):
+    """Describe a pixel box whose exclusive right edge may wrap past the ERP width."""
+    left, top, right, bottom = box
+    segments = [[left, top, min(right, width), bottom], [0, top, right - width, bottom]]
+    center = [(left + right) / 2, (top + bottom) / 2]
+    yaw, pitch = erp_pixel_to_angles(*center, width, height)
+    return {"bbox_xyxy": box, "bbox_center_xy": center,
+            "bbox_pixel_xyxy_segments": [segment for segment in segments if segment[0] < segment[2]],
+            "center": {"yaw_deg": yaw, "pitch_deg": pitch}}
+
+
 def target_annotation(target, width, height):
     if not isinstance(target, dict):
         raise ValueError("候选目标必须为对象")
@@ -117,18 +128,12 @@ def target_annotation(target, width, height):
     if left_px == width:
         left_px, right_px = 0, right_px - width
     right_px = min(right_px, left_px + width)
-    segments = [[left_px, top_px, min(right_px, width), bottom_px],
-                [0, top_px, right_px - width, bottom_px]]
     pixel_box = [left_px, top_px, right_px, bottom_px]
-    center = [(left_px + right_px) / 2, (top_px + bottom_px) / 2]
-    yaw, pitch = erp_pixel_to_angles(*center, width, height)
     return {
         "category": text_field(target, "category"), "description": text_field(target, "description"),
         "size_category": size, "target_kind": kind, "related_objects": related,
         "bbox_norm_xyxy": box, "bbox_wraps_seam": wraps,
-        "bbox_pixel_xyxy_segments": [segment for segment in segments if segment[0] < segment[2]],
-        "bbox_xyxy": pixel_box, "bbox_center_xy": center,
-        "center": {"yaw_deg": yaw, "pitch_deg": pitch},
+        **pixel_box_geometry(pixel_box, width, height),
     }
 
 

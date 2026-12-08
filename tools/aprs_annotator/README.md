@@ -13,6 +13,44 @@ python -m tools.aprs_annotator
 
 在 Ubuntu 浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。工具使用环境中已有的 NumPy、OpenCV、Pillow、PyArrow 和 Python 标准库。默认读取 `/home/xiaofeng/datasets/APRS_dataset/data/train.parquet`，根据 `image_path` 读取全景图。可用 `--dataset`、`--output`、`--port` 调整数据集根目录、标注目录和本地端口。同一个输出目录同时只允许一个服务写入。
 
+## 人工标注全景图目标
+
+从仓库根目录启动，在浏览器打开 [http://127.0.0.1:8766](http://127.0.0.1:8766)。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.targets annotate
+```
+
+默认读取 `/home/xiaofeng/datasets/dog_dataset/panoramas_new` 的 6080×3040 PNG，
+原始人工标注保存在同级的 `human_annotations/<全景图文件名>.json`。每次保存实时写盘，
+重新打开会恢复上次选择的图片及已保存目标。可用 `--dataset`、`--annotations`、
+`--image <文件名>` 和 `--port` 选择其他输入、标注目录或端口。
+
+1. 左键拖出目标紧贴可见边缘的 BBox。滚轮围绕指针缩放，按住空格拖动、右键拖动或切换到 **拖动** 模式平移。跨缝目标先点 **居中接缝**，然后跨过虚线连续拖一个框。存档使用原图像素，跨缝框的右边界可超过 6080。
+2. 填写类别和能明确定位目标的完整描述。右侧自动显示最终 PT、1920×1080 透视图和可见率。可见率低于 80% 的目标可保存和修改，导出时会跳过。小目标沿用相同的可见率条件。
+3. 点 **保存目标** 持久化。可以点击现有框或目标列表修改类别、描述，或重画它的框。删除及撤销作用于当前图片。可在 **场景信息** 填写楼层、房间和场景 ID。同一场景 ID 会随样本进入后续搜索轨迹，留空时使用该图 SHA-256。
+4. 点 **完成此图** 才将图片纳入导出，**跳过此图** 会保留已存目标，回来可恢复。修改或删除目标后重新标记完成。工具提醒先保存未提交的修改，或按 Esc 放弃后切换图片。
+
+- `F` 适应画布，`M` 居中接缝，`[` 和 `]` 切换图片。
+- `N` 新建，`Ctrl+S` 保存，`Delete` 删除当前目标，`Ctrl+Z` 撤销一次已保存的操作，`Esc` 放弃当前未提交修改。Mac 可用 Command 代替 Ctrl。编辑文字时 `Ctrl+Z` 沿用文本撤销。
+
+完成后退出目标标注服务，再在同一环境追加正式样本。
+
+```bash
+/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_annotator.targets export
+```
+
+默认追加到 `/home/xiaofeng/datasets/dog_dataset/samples`。导出复用 HFOV 52.76°、
+VFOV 31.18° 和现有受约束随机初始视角分配器，默认种子 42，通过 `--seed` 调整。
+新样本按现有最大编号继续递增，样本内的 `panorama.png` 与来源 PNG 使用硬链接，
+因此 `--samples` 目录需与来源全景图位于同一文件系统。对应目标及场景信息保存在 `meta.json`，
+标注来源为 `human`。结果写入标注目录的 `export_summary.json`。
+
+同一批重跑可安全续接。已经导出的目标如有修改，报告会记录对应旧样本和变更状态。
+如需用更新后的原始标注重新构建，传入独立的 `--samples <新目录>`。正式样本可直接交给下节的搜索轨迹标注器。
+
 ## 为自采样本标注搜索轨迹
 
 在项目根目录启动，浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。

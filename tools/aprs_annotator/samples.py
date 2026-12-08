@@ -48,6 +48,7 @@ def sample_annotation(sample, *, allow_pending=False):
         raise ValueError("缺少有效的原始全景图指纹")
     return {
         "sample_id": sample.name, "source_sha256": scene, "image_path": f"{sample.name}/panorama.png",
+        **({"scene_id": meta["scene_id"]} if meta.get("annotation_source") == "human" and meta.get("scene_id") else {}),
         "Img_W": width, "Img_H": height, "Description": instruction,
         "Pt_Theta": meta["initial_yaw_deg"], "Pt_Phi": meta["initial_pitch_deg"],
         "Box_X": x0, "Box_Y": y0, "Box_W": x1 - x0, "Box_H": y1 - y0,
@@ -179,7 +180,7 @@ class SampleSession(Session):
                     raise ValueError("草稿的样本或初始 PT 与当前元数据不一致")
             else:
                 self.doc.update(sample_id=name, trajectory_id=f"local_{name}",
-                                scene_id=self.details["source_sha256"], initial_mode="default",
+                                scene_id=self.details.get("scene_id", self.details["source_sha256"]), initial_mode="default",
                                 stop_visible_fraction=self.stop_threshold)
                 if redo:
                     self.doc["replaces_sha256"] = file_digest(trajectory_file(sample / TRAJECTORY))

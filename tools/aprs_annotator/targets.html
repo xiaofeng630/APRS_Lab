@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>全景目标标注</title>
+  <link rel="stylesheet" href="/targets.css">
+  <script src="/targets.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div><h1>全景目标标注</h1><p id="progress">正在读取照片…</p></div>
+    <div class="navigation">
+      <button id="previous" aria-label="上一张" title="上一张 [">‹</button>
+      <select id="images" aria-label="选择全景图"></select>
+      <button id="next" aria-label="下一张" title="下一张 ]">›</button>
+      <button id="skip">跳过此图</button>
+      <button id="done" class="primary">完成此图</button>
+    </div>
+  </header>
+  <main>
+    <section class="workspace" aria-label="全景工作区">
+      <div class="toolbar">
+        <button id="draw-mode" aria-pressed="true">画框</button>
+        <button id="pan-mode" aria-pressed="false">拖动</button>
+        <button id="reset" title="适应画布 F">适应画布</button>
+        <button id="seam" title="居中接缝 M">居中接缝</button>
+        <span id="zoom"></span>
+      </div>
+      <canvas id="canvas" tabindex="0" aria-label="ERP 全景画布"></canvas>
+      <div class="canvas-footer">
+        <span>滚轮缩放 · 空格＋拖动平移</span>
+        <span>接缝居中后，跨过虚线连续画框</span>
+      </div>
+    </section>
+    <aside class="sidebar" aria-label="目标编辑">
+      <section>
+        <div class="section-head"><h2>最终视角</h2><span>52.76° × 31.18° · 1920×1080</span></div>
+        <div class="preview"><img id="rgb" alt="目标中心的透视图" hidden><span id="preview-empty">画框或选择目标查看预览</span></div>
+        <div class="preview-info"><span id="pt">—</span><strong id="visibility">—</strong></div>
+      </section>
+      <section>
+        <div class="section-head"><h2 id="editor-title">新目标</h2><button id="new" title="新建目标 N">新建</button></div>
+        <form id="target-form">
+          <label>类别<input id="category" maxlength="120" required placeholder="例如 安全出口标牌"></label>
+          <label>完整描述<textarea id="description" maxlength="1200" required rows="2" placeholder="例如 找到玻璃门上方发绿光的安全出口标牌。"></textarea></label>
+          <div class="actions">
+            <button id="save" type="submit" class="primary">保存目标</button>
+            <button id="delete" type="button">删除</button>
+            <button id="undo" type="button" title="撤销 Ctrl+Z">撤销</button>
+          </div>
+        </form>
+      </section>
+      <section>
+        <div class="section-head"><h2>已标注目标</h2><span id="counts"></span></div>
+        <ul id="targets"></ul>
+      </section>
+      <details id="scene">
+        <summary>场景信息（可选）</summary>
+        <form id="scene-form">
+          <div class="scene-fields">
+            <label>楼层<input id="floor" maxlength="120"></label>
+            <label>房间<input id="room" maxlength="120"></label>
+          </div>
+          <label>场景 ID<input id="scene-id" maxlength="120"></label>
+          <button type="submit">保存场景</button>
+        </form>
+      </details>
+      <p id="message" role="status" aria-live="polite"></p>
+    </aside>
+  </main>
+</body>
+</html>
