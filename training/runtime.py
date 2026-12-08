@@ -8,7 +8,9 @@ from configs.paths import ROOT, image_path
 LORA_200_CONFIGS = ("train_action_200", "train_spatial_200")
 EXP001_CONFIG = "exp001_qwen3vl2b_hos_lora_r64"
 EXP003_CONFIG = "exp003_qwen3vl4b_hos_lora"
+EXP004_CONFIG = "exp004_qwen3vl4b_dog_lora"
 HOS_LORA_EXPERIMENTS = {EXP001_CONFIG: "EXP001", EXP003_CONFIG: "EXP003"}
+LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, EXP004_CONFIG: "EXP004"}
 EXP003_SMOKE_ALPHA = {16: 32, 32: 64, 64: 64}
 
 
@@ -36,8 +38,9 @@ def load_config(name):
     import yaml
 
     config = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
-    if name == EXP003_CONFIG:
-        config = {**load_config(EXP001_CONFIG), **config}
+    parent = {EXP003_CONFIG: EXP001_CONFIG, EXP004_CONFIG: EXP003_CONFIG}.get(name)
+    if parent:
+        config = {**load_config(parent), **config}
     for field in ("dataset_dir", "output_dir"):
         config[field] = str(ROOT / config[field])
     return config

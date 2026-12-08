@@ -250,6 +250,43 @@ python -m training.train_lora train --config exp003_qwen3vl4b_hos_lora
 
 评估服务使用配套的 4B 基座和 `aprs_qwen3_vl` 模板。服务发布 `Qwen3-VL-4B-Instruct` 和 `aprs-exp003` 后，可运行 `python -m evaluation.offline --model base4b`、`python -m evaluation.offline --model exp003`，再用 `python -m evaluation.compare --models base4b exp003` 对比。实机评估也接受 `--model exp003`。评估某次试训 Adapter 时，可用 `--served-model` 指定该 Adapter 的服务名，并用 `--model-revision` 标注 Rank 或 Checkpoint。
 
+### EXP004 自采数据 4B BF16 LoRA
+
+使用 `qwen_vl` 环境、原始本地 Qwen3-VL-4B-Instruct 和
+`/home/xiaofeng/datasets/APRS_Dog_SFT_v1`。加载 `dog_train`（355 条）和
+`dog_val`（23 条），`dog_test`（24 条）留作独立评估。沿用 EXP003 的模板、双图处理、
+65,536–737,280 像素预算和 2048 Token 上限。配置使用 BF16、LoRA Rank 16、
+Alpha 32、学习率 1e-4、Batch Size 1、梯度累积 8、5 个 Epoch 和种子 42。
+视觉编码器和投影层冻结，每轮保存一个可续训的 Checkpoint 并执行验证。
+
+```bash
+conda activate qwen_vl
+exp_config=exp004_qwen3vl4b_dog_lora
+python -m training.train_lora prepare --config "$exp_config"
+python -m training.train_lora smoke --config "$exp_config"
+```
+
+冒烟测试通过同一 SFT 处理器计算 Train 和 Val 的实际视觉 Token 和序列长度，
+优先选取负载较高的各 16 条，执行两次完整优化器更新并验证。报告同时记录 CUDA 分配和
+预留峰值、NVML 显存采样、实际视觉 Token、耗时、Loss 以及适配器重载结果。
+默认输出目录为 `outputs/training/EXP004_qwen3vl4b_dog_lora-smoke/`。
+再次试训可用 `--output-dir` 指定独立空目录。
+
+启动正式训练及从第一轮 Checkpoint 续训的命令分别为：
+
+```bash
+exp_config=exp004_qwen3vl4b_dog_lora
+exp_dir=outputs/training/EXP004_qwen3vl4b_dog_lora
+python -m training.train_lora train --config "$exp_config"
+# 中断后使用已有的最新完整 Checkpoint。以下以第一轮为例。
+python -m training.train_lora train --config "$exp_config" \
+  --resume "$exp_dir/checkpoints/attempt-0001/checkpoint-45"
+```
+
+按当前 Train 大小，每轮预计 45 次优化器更新，总计 225 次。正式输出保存生效配置、
+数据指纹、训练及验证指标和曲线、逐次运行日志、环境记录及适配器。续训使用同一配置、数据、
+基座和依赖，生成独立尝试目录。试训产物不进入正式训练的恢复流程。
+
 ### EXP002 完整 HOS 全参微调
 
 EXP002 对 Qwen3-VL-2B-Instruct 的视觉编码器、连接层和语言模型做 BF16 全参微调，关闭量化和 Offload。默认双卡 ZeRO-3、单卡 Batch Size 1、Global Batch Size 8、梯度累积 4、学习率 `1e-5`、Cosine Scheduler、Warmup Ratio `0.03`、Gradient Checkpointing 和 SDPA。每轮 270 次优化器更新，默认 3 轮共 810 次，`--epochs 6` 对应 1,620 次。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。

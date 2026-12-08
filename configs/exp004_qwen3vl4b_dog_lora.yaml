@@ -1,0 +1,11 @@
+# EXP003 overrides for the first self-captured dataset run.
+dataset_dir: /home/xiaofeng/datasets/APRS_Dog_SFT_v1
+dataset: dog_train
+eval_dataset: dog_val
+output_dir: outputs/training/EXP004_qwen3vl4b_dog_lora
+
+lora_rank: 16
+lora_alpha: 32
+num_train_epochs: 5.0
+eval_strategy: epoch
+save_strategy: epoch

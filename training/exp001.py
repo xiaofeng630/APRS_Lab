@@ -1,6 +1,7 @@
 """Local records and immutable output locations for HOS BF16 LoRA runs."""
 
 import json
+from math import ceil
 import os
 import shutil
 import signal
@@ -47,7 +48,11 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def dataset_manifest(directory):
+def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
+    if experiment_id == "EXP004":
+        from .exp004 import dataset_manifest as dog_manifest
+
+        return dog_manifest(directory)
     registry = directory / "dataset_info.json"
     split_report = directory / "split_report.json"
     report = json.loads(split_report.read_text())
@@ -91,7 +96,7 @@ def update_registry(root, status, *, experiment_id=EXPERIMENT_ID):
 
 def prepare(config, *, experiment_id=EXPERIMENT_ID):
     root = Path(config["output_dir"])
-    dataset_manifest(Path(config["dataset_dir"]))
+    dataset_manifest(Path(config["dataset_dir"]), experiment_id=experiment_id)
     root.parent.mkdir(parents=True, exist_ok=True)
     status = update_registry(root, "prepared", experiment_id=experiment_id)
     print(f"{experiment_id} registry status: {status}", flush=True)
@@ -150,7 +155,7 @@ def verify_saved_adapter(config, output):
     return {"adapter_reload_verified": True, "processor_reload_verified": True, "reloaded_lora_tensors": len(loaded)}
 
 
-def save_results(root, output, attempt, config):
+def save_results(root, output, attempt, config, train_samples):
     metrics = root / "metrics" / attempt
     metrics.mkdir()
     for file in output.iterdir():
@@ -159,7 +164,7 @@ def save_results(root, output, attempt, config):
     required = ADAPTER_FILES | {"train_results.json", "eval_results.json"}
     if not all((output / name).is_file() for name in required):
         raise RuntimeError(f"Missing final adapter, processor, tokenizer or metrics in {output}")
-    steps = SPLIT_SIZES["train"] // (config["per_device_train_batch_size"] * config["gradient_accumulation_steps"])
+    steps = ceil(ceil(train_samples / config["per_device_train_batch_size"]) / config["gradient_accumulation_steps"])
     for epoch in range(1, int(config["num_train_epochs"]) + 1):
         checkpoints = (root / "checkpoints").glob(f"attempt-*/checkpoint-{epoch * steps}")
         if not any(complete_checkpoint(checkpoint) for checkpoint in checkpoints):
@@ -225,7 +230,7 @@ def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
                     ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
                 revisions = {"versions": {name: version(name) for name in VERSIONS},
                              "base_model": model_record(config)}
-                manifest = dataset_manifest(Path(config["dataset_dir"]))
+                manifest = dataset_manifest(Path(config["dataset_dir"]), experiment_id=experiment_id)
                 if resume:
                     saved = yaml.safe_load((root / "config.yaml").read_text())
                     if ({**saved, "output_dir": str(root)} != config
@@ -239,13 +244,18 @@ def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
                     raise RuntimeError("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
                 gpu = torch.cuda.get_device_properties(0)
                 record["gpu"] = {"name": gpu.name, "total_memory_bytes": gpu.total_memory}
+                if experiment_id == "EXP004":
+                    from .exp004 import GpuMemory
+
+                    with GpuMemory() as gpu_probe:
+                        record["gpu_environment"] = gpu_probe.environment
                 torch.cuda.reset_peak_memory_stats()
                 write_json(root / "metadata.json", metadata)
                 train(effective, callbacks=[checks])
                 record["trainable_parameters"] = checks.trainable
-                if experiment_id == "EXP003":
+                if experiment_id in ("EXP003", "EXP004"):
                     record.update(checks.base_report)
-                save_results(root, output, attempt, config)
+                save_results(root, output, attempt, config, manifest["splits"]["train"]["samples"])
                 record["status"] = "completed"
             except BaseException as error:
                 record.update(status="failed", error=f"{type(error).__name__}: {error}")
