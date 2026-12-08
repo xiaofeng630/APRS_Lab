@@ -102,9 +102,10 @@ python -m evaluation.dog_rollout
 
 默认排除 `dog_train` 样本以及训练用全景的其他目标，评测其余已构建目标。每个目标按已有初始 PT 启动，
 最多执行 10 步。模型预测 STOP 时停止，当时目标可见率达到 80% 才算有效 STOP。
-自采评测使用原始 EgoSphere 和与之对应的提示词。`manifest.json` 记录提示词原文及指纹。
-打开 `outputs/evaluation/exp004/nontrain-plain-ego/index.html` 可逐步查看 RGB、EgoSphere、动作与姿态。
-同目录同配置重跑会跳过已完成轨迹。旧版 `nontrain` 留作独立结果。
+正式评测使用原始 EgoSphere，并从 `dog_train.jsonl` 读取微调时的 System Prompt。`manifest.json` 记录提示词原文及指纹。
+打开 `outputs/evaluation/exp004/nontrain/index.html` 可逐步查看 RGB、EgoSphere、动作与姿态。
+同目录同配置重跑会跳过已完成轨迹。使用 `--prompt-mode plain-ego` 可对照去除叠加说明的提示词，
+默认输出到独立的 `nontrain-plain-ego` 目录。
 用 `--sample sample_000101 --output <新目录>` 可试跑单个目标。
 要用同一起点对照基座，可在新的输出目录中通过 `--models exp004 base4b` 运行两个模型。
 
