@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APRS 闭环评测回放</title>
+<style>
+  :root {color-scheme:dark; font:15px/1.5 system-ui,sans-serif; color:#eaf0ec; background:#141918}
+  * {box-sizing:border-box}
+  body {margin:0 auto; max-width:1440px; padding:24px clamp(14px,3vw,36px)}
+  h1,h2,p,figure {margin:0}
+  h1 {font-size:23px} h2 {font-size:17px}
+  .bar,.controls,.readout {display:flex; align-items:center; flex-wrap:wrap; gap:10px}
+  .bar,.readout {justify-content:space-between}
+  .bar {border-bottom:1px solid #3a4641; padding-bottom:14px}
+  .controls {padding:13px 0}
+  label {display:flex; align-items:center; gap:7px}
+  select,button {background:#232c28; color:inherit; font:inherit; border:1px solid #526059; border-radius:5px; padding:6px 10px}
+  button:not(:disabled) {cursor:pointer}
+  button:disabled {opacity:.45}
+  button[aria-current="step"],#play {border-color:#9bdbbf; color:#b2edce}
+  .muted,figcaption {color:#adbbb4}
+  .views {display:grid; grid-template-columns:1.7fr 1fr; align-items:start; gap:14px; margin:14px 0}
+  figure img {display:block; width:100%; aspect-ratio:16/9; object-fit:contain; background:#101413}
+  #egosphere {aspect-ratio:2/1}
+  figcaption {margin-bottom:6px; font-size:13px}
+  #steps {list-style:none; display:flex; gap:6px; flex-wrap:wrap; margin:9px 0 13px; padding:0}
+  #action {color:#b2edce; overflow-wrap:anywhere; white-space:pre-wrap}
+  #error {color:#ffd39e}
+  @media(max-width:730px) {.views {grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<header class="bar"><h1>APRS 闭环评测回放</h1><p id="summary" class="muted"></p></header>
+<main>
+  <div class="controls">
+    <label>模型 <select id="model"></select></label>
+    <label>样本 <select id="sample"></select></label>
+  </div>
+  <p id="instruction"></p>
+  <div class="views">
+    <figure><figcaption id="rgb-label">RGB</figcaption><a id="full-rgb" target="_blank"><img id="rgb" alt="当前 RGB"></a></figure>
+    <figure><figcaption>截至当前画面的 EgoSphere</figcaption><a id="full-egosphere" target="_blank"><img id="egosphere" alt="截至当前画面的空间记忆"></a></figure>
+  </div>
+  <div class="readout">
+    <div><h2 id="title"></h2><p id="pose" class="muted"></p></div>
+    <div>
+      <button id="previous">上一步</button>
+      <button id="play">播放</button>
+      <button id="next">下一步</button>
+    </div>
+  </div>
+  <ol id="steps" aria-label="轨迹步骤"></ol>
+  <p id="action"></p>
+  <p id="error"></p>
+</main>
+<script id="trajectory-data" type="application/json">__TRAJECTORY_DATA__</script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const data = JSON.parse($("trajectory-data").textContent);
+const names = {exp004:"EXP004 微调",base4b:"原始 4B 基座"};
+const endings = {step_limit:"达到 10 步上限",invalid_action:"动作无效",api_error:"推理服务异常"};
+let current = 0;
+let playing = null;
+
+function run() {return data[$("model").value];}
+function track() {return run().tracks[$("sample").value];}
+function stop() {
+  clearInterval(playing);
+  playing = null;
+  $("play").textContent = "播放";
+}
+function selectModel() {
+  const old = $("sample").value;
+  $("sample").replaceChildren(...Object.keys(run().tracks).map((key) => new Option(key,key)));
+  if (old in run().tracks) $("sample").value = old;
+  selectSample();
+}
+function selectSample() {
+  stop();
+  current = 0;
+  render();
+}
+function render() {
+  const doc = track(), summary = run().summary;
+  const step = doc.steps[current - 1];
+  const observation = doc.observations[step?.result_observation_index ?? 0];
+  const pt = observation.orientation;
+  const ending = doc.end_reason === "model_stop"
+    ? (doc.metrics.valid_stop ? "有效 STOP" : "过早 STOP")
+    : endings[doc.end_reason];
+  $("summary").textContent = `已完成 ${summary.samples}/${summary.planned} · 有效 STOP ${summary.valid_stops}`;
+  $("instruction").textContent = doc.instruction;
+  $("rgb-label").textContent = step?.action?.action === "move" ? "动作执行后的 RGB" : step ? "当前 RGB · 视角保持" : "初始 RGB";
+  for (const image of ["rgb","egosphere"]) {
+    const path = `${$("model").value}/${doc.sample_id}/${observation[image]}`;
+    $(image).src = path;
+    $("full-" + image).href = path;
+  }
+  $("title").textContent = current ? `第 ${current} 步${current === doc.steps.length ? " · " + ending : ""}` : "初始观察";
+  $("pose").textContent = `Yaw ${pt.yaw_deg.toFixed(1)}° · Pitch ${pt.pitch_deg.toFixed(1)}° · 目标可见 ${(observation.box_visible_fraction * 100).toFixed(1)}%`;
+  $("action").textContent = step?.raw_response ? "模型输出  " + step.raw_response : "";
+  $("error").textContent = step?.error ?? "";
+  $("steps").replaceChildren(...Array.from({length:doc.steps.length + 1},(_,index)=>{
+    const item = document.createElement("li"), button = document.createElement("button");
+    const action = doc.steps[index - 1]?.action?.action?.toUpperCase() ?? "未执行";
+    button.textContent = index ? `${index} ${action}` : "0 初始";
+    if (index === current) button.setAttribute("aria-current","step");
+    button.onclick = () => {stop(); current = index; render();};
+    item.append(button);
+    return item;
+  }));
+  $("previous").disabled = current === 0;
+  $("next").disabled = current === doc.steps.length;
+}
+function advance(direction) {
+  stop();
+  current = Math.max(0,Math.min(track().steps.length,current + direction));
+  render();
+}
+$("model").replaceChildren(...Object.keys(data).map((key)=>new Option(names[key],key)));
+$("model").onchange = selectModel;
+$("sample").onchange = selectSample;
+$("previous").onclick = () => advance(-1);
+$("next").onclick = () => advance(1);
+$("play").onclick = () => {
+  if (playing !== null) {stop();return;}
+  const max = track().steps.length;
+  if (current === max) {current = 0;render();}
+  $("play").textContent = "暂停";
+  playing = setInterval(() => {current++;render();if(current === max)stop();},1150);
+};
+document.addEventListener("keydown",(event)=>{
+  if (event.target.matches("select,button")) return;
+  if (event.key === "ArrowLeft") advance(-1);
+  if (event.key === "ArrowRight") advance(1);
+});
+selectModel();
+</script>
+</body>
+</html>

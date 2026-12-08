@@ -74,6 +74,38 @@ vllm serve "$base_model" --host 127.0.0.1 --port 9001 \
 
 EXP002 完成后可用其 `final_model/` 替换基座启动命令的权重路径，并将服务名设为 `aprs-exp002`。自定义动作模型用 `--model <标识> --served-model <服务名>`，预设也可覆盖 `--served-model`。评估先检查 `/models`，逐条核对响应的模型 ID。服务别名与实际权重的对应关系由部署方提供，可用 `--model-revision` 记录权重版本或校验值。指定其他端点用 `--base-url <地址>/v1`。本地模式使用回环地址，远程模式用 `--backend remote` 和 HTTPS。API 密钥可通过 `APRS_EVAL_API_KEY` 设置。
 
+### 自采数据闭环评测
+
+服务在第一个终端启动。以下命令用 `qwen_vl` 的 vLLM，`env -u PYTHONPATH` 避免载入训练用的 Transformers 覆盖层。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
+adapter="$PWD/outputs/training/EXP004_qwen3vl4b_dog_lora/final_adapter"
+env -u PYTHONPATH HF_HUB_OFFLINE=1 vllm serve "$base" \
+  --host 127.0.0.1 --port 9002 --served-model-name Qwen3-VL-4B-Instruct \
+  --dtype bfloat16 --max-model-len 2048 --enforce-eager \
+  --gpu-memory-utilization 0.82 --max-num-seqs 1 \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --generation-config vllm \
+  --enable-lora --max-lora-rank 16 --lora-modules "aprs-exp004=$adapter"
+```
+
+在第二个终端从仓库根目录运行：
+
+```bash
+conda activate qwen_vl
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+python -m evaluation.dog_rollout
+```
+
+默认排除 `dog_train` 样本以及训练用全景的其他目标，评测其余已构建目标。每个目标按已有初始 PT 启动，
+最多执行 10 步。模型预测 STOP 时停止，当时目标可见率达到 80% 才算有效 STOP。
+打开 `outputs/evaluation/exp004/nontrain/index.html` 可逐步查看真实保存的模拟 RGB、EgoSphere、动作与姿态。
+同目录重跑会跳过已完成的轨迹。用 `--sample sample_000101 --output <新目录>` 可试跑单个目标。
+要用同一起点对照基座，可在新的输出目录中通过 `--models exp004 base4b` 运行两个模型。
+
 ### HOS 离线评估
 
 ```bash
