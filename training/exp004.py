@@ -12,13 +12,15 @@ from data_builder.prepare import read_jsonl
 SPLIT_SIZES = {"train": 355, "val": 23, "test": 24}
 
 
-def dataset_manifest(directory):
+def dataset_manifest(directory, *, overlay=False):
     from .exp001 import sha256
 
     registry = directory / "dataset_info.json"
     statistics = directory / "statistics.json"
     registrations = json.loads(registry.read_text())
     stats = json.loads(statistics.read_text())
+    if stats["camera"].get("egosphere_render", "raw") != ("overlay" if overlay else "raw"):
+        raise ValueError(f"Unexpected Dog SFT EgoSphere rendering mode: {directory}")
     manifest = {"dataset_dir": str(directory), "split_seed": stats["seed"], "dataset_info_sha256": sha256(registry),
                 "statistics_sha256": sha256(statistics), "splits": {}}
     owners = {}
@@ -49,11 +51,11 @@ def dataset_manifest(directory):
     return manifest
 
 
-def select_smoke_data(config, directory, output):
+def select_smoke_data(config, directory, output, *, overlay=False):
     from .audit import audit_config
     from .exp001 import write_json
 
-    report, candidates = audit_config(config, dog=True)
+    report, candidates = audit_config(config, dog=True, overlay=overlay)
     source = Path(config["dataset_dir"])
     registry = json.loads((source / "dataset_info.json").read_text())
     selection = {}

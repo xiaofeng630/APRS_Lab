@@ -59,7 +59,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 const data = JSON.parse($("trajectory-data").textContent);
-const names = {exp004:"EXP004 微调",base4b:"原始 4B 基座"};
+const names = {exp004:"EXP004 微调",exp005:"EXP005 微调",base4b:"原始 4B 基座"};
 const endings = {step_limit:"达到 10 步上限",invalid_action:"动作无效",api_error:"推理服务异常"};
 let current = 0;
 let playing = null;

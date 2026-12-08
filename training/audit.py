@@ -5,19 +5,28 @@ import json
 from collections import Counter
 from pathlib import Path
 
-from .runtime import EXP004_CONFIG, LORA_EXPERIMENTS, inference_args, load_config, register_template, setup_local_runtime
+from .runtime import (
+    DOG_LORA_EXPERIMENTS,
+    EXP005_CONFIG,
+    LORA_EXPERIMENTS,
+    inference_args,
+    load_config,
+    register_template,
+    setup_local_runtime,
+)
 
 
-def audit_config(config, *, dog=False):
+def audit_config(config, *, dog=False, overlay=False):
     import torch
     from llamafactory.data import get_template_and_fix_tokenizer
     from llamafactory.data.processor.supervised import SupervisedDatasetProcessor
     from llamafactory.model import load_tokenizer
 
-    from data_builder.prepare import read_jsonl, require
     from configs.paths import CONVERSION_DIR, RAW_ROOT, image_path
+    from data_builder.prepare import read_jsonl, require
     from models.actions import parse_action
     from models.prompts import SYSTEM
+
     from .exp001 import SPLIT_SIZES, dataset_manifest
 
     torch.set_num_threads(2)
@@ -36,7 +45,7 @@ def audit_config(config, *, dog=False):
     if dog:
         from .exp004 import dataset_manifest as dog_manifest
 
-        manifest = dog_manifest(directory)
+        manifest = dog_manifest(directory, overlay=overlay)
         splits = ("train", "val")
     else:
         manifest = dataset_manifest(directory)
@@ -119,7 +128,7 @@ def main():
     args = parser.parse_args()
     setup_local_runtime()
     config = load_config(args.config)
-    report, _ = audit_config(config, dog=args.config == EXP004_CONFIG)
+    report, _ = audit_config(config, dog=args.config in DOG_LORA_EXPERIMENTS, overlay=args.config == EXP005_CONFIG)
     experiment_id = LORA_EXPERIMENTS.get(args.config)
     filename = f"{experiment_id}_token_audit.json" if experiment_id else "token_audit.json"
     output = args.output or Path(config["output_dir"]).parent / filename

@@ -22,6 +22,8 @@ import yaml
 from configs.paths import CONVERSION_DIR, RAW_ROOT, ROOT
 from data_builder.prepare import read_jsonl
 
+from .runtime import DOG_LORA_EXPERIMENTS
+
 EXPERIMENT_ID = "EXP001"
 VERSIONS = ("llamafactory", "torch", "transformers", "accelerate", "peft", "datasets", "bitsandbytes")
 SPLIT_SIZES = {"train": 2160, "val": 287, "test": 321}
@@ -49,10 +51,10 @@ def timestamp():
 
 
 def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
-    if experiment_id == "EXP004":
+    if experiment_id in DOG_LORA_EXPERIMENTS.values():
         from .exp004 import dataset_manifest as dog_manifest
 
-        return dog_manifest(directory)
+        return dog_manifest(directory, overlay=experiment_id == "EXP005")
     registry = directory / "dataset_info.json"
     split_report = directory / "split_report.json"
     report = json.loads(split_report.read_text())
@@ -244,7 +246,7 @@ def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
                     raise RuntimeError("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
                 gpu = torch.cuda.get_device_properties(0)
                 record["gpu"] = {"name": gpu.name, "total_memory_bytes": gpu.total_memory}
-                if experiment_id == "EXP004":
+                if experiment_id in DOG_LORA_EXPERIMENTS.values():
                     from .exp004 import GpuMemory
 
                     with GpuMemory() as gpu_probe:
@@ -253,7 +255,7 @@ def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
                 write_json(root / "metadata.json", metadata)
                 train(effective, callbacks=[checks])
                 record["trainable_parameters"] = checks.trainable
-                if experiment_id in ("EXP003", "EXP004"):
+                if experiment_id == "EXP003" or experiment_id in DOG_LORA_EXPERIMENTS.values():
                     record.update(checks.base_report)
                 save_results(root, output, attempt, config, manifest["splits"]["train"]["samples"])
                 record["status"] = "completed"

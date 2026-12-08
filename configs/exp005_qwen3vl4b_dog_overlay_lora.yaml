@@ -1,0 +1,3 @@
+# Same base, image budget, template and training settings as EXP004.
+dataset_dir: /home/xiaofeng/datasets/APRS_Dog_SFT_v2_overlay
+output_dir: outputs/training/EXP005_qwen3vl4b_dog_overlay_lora

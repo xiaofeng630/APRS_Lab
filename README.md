@@ -322,6 +322,52 @@ python -m training.train_lora train --config "$exp_config" \
 数据指纹、训练及验证指标和曲线、逐次运行日志、环境记录及适配器。续训使用同一配置、数据、
 基座和依赖，生成独立尝试目录。试训产物不进入正式训练的恢复流程。
 
+### EXP005 自采数据 EgoSphere 空间标记对照
+
+EXP005 从原始 Qwen3-VL-4B-Instruct 训练，继承 EXP004 的 BF16 LoRA 超参数与图像预算。
+它使用独立的 `/home/xiaofeng/datasets/APRS_Dog_SFT_v2_overlay`。清单、当前 RGB、目标描述、
+动作标签及划分沿用 v1，只对动作前的 EgoSphere 调用 `EgoSphere.render()`。回放只读取
+已标注的局部 RGB 和对应姿态，包含当前及更早的观测，轨迹线终止于当前朝向。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+python -m data_builder.dog_overlay --previews outputs/evaluation/exp005/overlay_previews
+python -m training.audit --config exp005_qwen3vl4b_dog_overlay_lora
+python -m training.train_lora train --config exp005_qwen3vl4b_dog_overlay_lora
+```
+
+数据构建只接受尚不存在的输出目录，已经生成数据时可直接运行后续命令。
+训练结果和续训 Checkpoint 在 `outputs/training/EXP005_qwen3vl4b_dog_overlay_lora`。
+续训时在同一条训练命令后加 `--resume <本实验的完整 Checkpoint>`。
+
+训练完成后，在第一个终端从仓库根目录启动模型服务：
+
+```bash
+conda activate qwen_vl
+base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
+adapter="$PWD/outputs/training/EXP005_qwen3vl4b_dog_overlay_lora/final_adapter"
+env -u PYTHONPATH HF_HUB_OFFLINE=1 vllm serve "$base" \
+  --host 127.0.0.1 --port 9002 --served-model-name Qwen3-VL-4B-Instruct \
+  --dtype bfloat16 --max-model-len 2048 --enforce-eager \
+  --gpu-memory-utilization 0.82 --max-num-seqs 1 \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --generation-config vllm \
+  --enable-lora --max-lora-rank 16 --lora-modules "aprs-exp005=$adapter"
+```
+
+在第二个终端从仓库根目录运行：
+
+```bash
+conda activate qwen_vl
+python -m evaluation.dog_rollout --egosphere-mode overlay
+```
+
+评测沿用 EXP004 的非训练样本筛选、初始姿态、10 步上限和有效 STOP 判定。
+结果在 `outputs/evaluation/exp005/nontrain/index.html`，页面展示的是送入模型预处理前的 EgoSphere。
+EXP004 原命令继续使用纯视觉记忆。需要在 overlay 条件下评测原始基座时，可用
+`--models base4b --output outputs/evaluation/exp005/nontrain-base4b`。
+
 ### EXP002 完整 HOS 全参微调
 
 EXP002 对 Qwen3-VL-2B-Instruct 的视觉编码器、连接层和语言模型做 BF16 全参微调，关闭量化和 Offload。默认双卡 ZeRO-3、单卡 Batch Size 1、Global Batch Size 8、梯度累积 4、学习率 `1e-5`、Cosine Scheduler、Warmup Ratio `0.03`、Gradient Checkpointing 和 SDPA。每轮 270 次优化器更新，默认 3 轮共 810 次，`--epochs 6` 对应 1,620 次。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。

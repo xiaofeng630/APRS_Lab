@@ -103,7 +103,7 @@ def initial_rgb(sample, metadata):
         return np.asarray(image.convert("RGB"))
 
 
-def capture(doc, directory, scene, orientation, rgb=None):
+def capture(doc, directory, scene, orientation, rgb=None, *, overlay=False):
     observations = doc["observations"]
     index = len(observations)
     previous = scene.current if observations else None
@@ -119,7 +119,8 @@ def capture(doc, directory, scene, orientation, rgb=None):
                                            and not close_pose(current, history[-1])),
                    **coverage_metrics(scene.current, previous, seen)}
     images = []
-    for kind, pixels in (("rgb", rgb), ("egosphere", scene.memory.rgb)):
+    memory_rgb = scene.memory.render() if overlay else scene.memory.rgb
+    for kind, pixels in (("rgb", rgb), ("egosphere", memory_rgb)):
         observation[kind] = f"frames/{index:06d}_{kind}.png"
         images.append(save_input_image(directory / observation[kind], pixels))
     observations.append(observation)

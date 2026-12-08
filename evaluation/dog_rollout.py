@@ -1,16 +1,17 @@
 """Run closed-loop local PTZ evaluation on targets outside the Dog SFT train split."""
 
 import argparse
-from collections import Counter
-from hashlib import sha256
 import json
+from collections import Counter
+from functools import partial
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
 
 from camera.hikvision import pan_delta
-from data_builder.dog_teacher import CAMERA, capture, initial_rgb, trajectory_metrics
+from data_builder.dog_teacher import capture, initial_rgb, trajectory_metrics
 from data_builder.prepare import read_jsonl
 from data_builder.teacher import lock_directory
 from models.inference import check_service, infer_action
@@ -22,7 +23,8 @@ from tools.aprs_annotator.session import atomic_write, write_json
 from . import OUTPUT, utc_now
 
 DOG_SFT = Path("/home/xiaofeng/datasets/APRS_Dog_SFT_v1")
-MODELS = {"exp004": "aprs-exp004", "base4b": "Qwen3-VL-4B-Instruct"}
+DOG_OVERLAY_SFT = DOG_SFT.with_name("APRS_Dog_SFT_v2_overlay")
+MODELS = {"exp004": "aprs-exp004", "exp005": "aprs-exp005", "base4b": "Qwen3-VL-4B-Instruct"}
 MAX_STEPS = 10
 
 
@@ -75,7 +77,7 @@ def select_samples(source, sft):
     return eligible, selection, training_prompt
 
 
-def run_sample(source, output, name, entry, model, request):
+def run_sample(source, output, name, entry, model, request, *, overlay=False):
     sample = source / name
     directory = output / model / name
     (directory / "frames").mkdir(parents=True, exist_ok=True)
@@ -88,7 +90,7 @@ def run_sample(source, output, name, entry, model, request):
     doc = {"sample_id": name, "scene_id": row["source_sha256"], "instruction": row["Description"],
            "initial_orientation": initial, "target_orientation": pose(row["Box_Theta"], row["Box_Phi"]),
            "observations": [], "steps": []}
-    capture(doc, directory, scene, initial, initial_rgb(sample, json.loads(payload)))
+    capture(doc, directory, scene, initial, initial_rgb(sample, json.loads(payload)), overlay=overlay)
     reason = "step_limit"
     destination = directory / "trajectory.json"
     for index in range(MAX_STEPS):
@@ -96,7 +98,12 @@ def run_sample(source, output, name, entry, model, request):
         pt = before["orientation"]
         with Image.open(directory / before["rgb"]) as image:
             rgb = np.asarray(image.convert("RGB"))
-        reply = request(rgb, scene.memory.rgb, row["Description"], pan=pt["yaw_deg"], tilt=pt["pitch_deg"])
+        if overlay:
+            with Image.open(directory / before["egosphere"]) as image:
+                memory_rgb = np.asarray(image.convert("RGB"))
+        else:
+            memory_rgb = scene.memory.rgb
+        reply = request(rgb, memory_rgb, row["Description"], pan=pt["yaw_deg"], tilt=pt["pitch_deg"])
         step = {"index": index, "observation_index": before["index"], "result_observation_index": before["index"],
                 "before": pt, "after": pt, "action": None, "raw_response": reply.diagnostics.get("content"),
                 "api": {"requested": True, "usage": reply.usage, "elapsed_seconds": reply.elapsed_seconds,
@@ -115,7 +122,7 @@ def run_sample(source, output, name, entry, model, request):
             break
         step["action"].update(delta_theta=action.delta_theta, delta_phi=action.delta_phi)
         next_pose = pose(pan_delta(action.target_pan, 0), action.target_tilt)
-        capture(doc, directory, scene, next_pose)
+        capture(doc, directory, scene, next_pose, overlay=overlay)
         step.update(after=next_pose, result_observation_index=doc["observations"][-1]["index"])
         write_json(destination, doc)
     doc["end_reason"] = reason
@@ -128,6 +135,8 @@ def run_sample(source, output, name, entry, model, request):
 
 def publish_view(output, plan, completed):
     report = {key: plan[key] for key in ("selection", "models", "max_steps", "system_prompt_sha256")}
+    if "egosphere_mode" in plan:
+        report["egosphere_mode"] = plan["egosphere_mode"]
     report.update(updated_at=utc_now(), summaries={})
     view = {}
     for model in plan["models"]:
@@ -149,10 +158,20 @@ def publish_view(output, plan, completed):
 
 
 def run(args):
-    source, sft = args.source.resolve(strict=True), args.sft.resolve(strict=True)
+    overlay = args.egosphere_mode == "overlay"
+    if ("exp005" in args.models and not overlay) or ("exp004" in args.models and overlay):
+        raise ValueError("EXP005 使用 overlay，EXP004 使用 raw。请分别运行评测。")
+    source = args.source.resolve(strict=True)
+    sft = (args.sft or (DOG_OVERLAY_SFT if overlay else DOG_SFT)).resolve(strict=True)
+    if read_json(sft / "statistics.json")["camera"].get("egosphere_render", "raw") != args.egosphere_mode:
+        raise ValueError("评测渲染模式与 SFT 数据集不一致")
     training_mode = args.prompt_mode == "training"
+    if overlay and not training_mode:
+        raise ValueError("overlay 模式须复用训练集提示词")
     folder = "nontrain" if training_mode else "nontrain-plain-ego"
-    output = (args.output or OUTPUT / "exp004" / folder).resolve()
+    output = (args.output or OUTPUT / ("exp005" if overlay else "exp004") / folder).resolve()
+    if overlay and output.is_relative_to((OUTPUT / "exp004").resolve()):
+        raise ValueError("overlay 评测须使用独立于 EXP004 的目录")
     if any(output.is_relative_to(path) or path.is_relative_to(output) for path in (source.parent, sft)):
         raise ValueError("评测结果目录须与原始数据目录分开")
     eligible, selection, training_prompt = select_samples(source, sft)
@@ -169,6 +188,8 @@ def run(args):
             "models": list(dict.fromkeys(args.models)), "max_steps": MAX_STEPS,
             "system_prompt": prompt, "system_prompt_sha256": sha256(prompt.encode()).hexdigest(),
             "base_url": args.base_url, "samples": {name: eligible[name] for name in names}}
+    if overlay:
+        plan["egosphere_mode"] = args.egosphere_mode
     print(f"样本 {selection['source_samples']}，排除训练及同全景 {selection['excluded_train_or_same_panorama']}，"
           f"可用 {len(eligible)}，本次 {len(names)}", flush=True)
 
@@ -200,12 +221,11 @@ def run(args):
             connection = {"base_url": args.base_url, "served_model": MODELS[model]}
             check_service(**connection)
 
-            def request(*inputs, **pose_args):
-                return infer_action(*inputs, **pose_args, **connection, strict_response=True, timeout=args.timeout,
-                                    temperature=0.0, top_p=1.0, max_tokens=64, system_prompt=prompt)
+            request = partial(infer_action, **connection, strict_response=True, timeout=args.timeout,
+                              temperature=0.0, top_p=1.0, max_tokens=64, system_prompt=prompt)
 
             for name in missing:
-                doc = run_sample(source, output, name, eligible[name], model, request)
+                doc = run_sample(source, output, name, eligible[name], model, request, overlay=overlay)
                 completed[model][name] = doc
                 print(model, name, doc["end_reason"], len(doc["steps"]),
                       f"{doc['metrics']['final_box_visible_fraction']:.1%}", flush=True)
@@ -218,16 +238,20 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(DEFAULT_SAMPLES))
-    parser.add_argument("--sft", type=Path, default=DOG_SFT)
+    parser.add_argument("--sft", type=Path, help="默认按 EgoSphere 模式选择对应 Dog SFT 数据集")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-url", default="http://127.0.0.1:9002/v1")
-    parser.add_argument("--models", nargs="+", choices=MODELS, default=["exp004"])
+    parser.add_argument("--models", nargs="+", choices=MODELS)
+    parser.add_argument("--egosphere-mode", choices=("raw", "overlay"), default="raw",
+                        help="raw 使用纯视觉记忆，overlay 使用与 EXP005 训练相同的标记")
     parser.add_argument("--prompt-mode", choices=("training", "plain-ego"), default="training",
                         help="默认复用训练集 System Prompt，plain-ego 用于提示词对照")
     parser.add_argument("--sample", action="append", help="可重复指定，默认选择全部非训练样本")
     parser.add_argument("--limit", type=int, help="仅运行排序后的前 N 条")
     parser.add_argument("--timeout", type=float, default=120)
     args = parser.parse_args()
+    if args.models is None:
+        args.models = ["exp005" if args.egosphere_mode == "overlay" else "exp004"]
     if args.limit is not None and args.limit <= 0:
         parser.error("--limit 须为正整数")
     try:

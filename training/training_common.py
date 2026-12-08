@@ -19,7 +19,15 @@ from transformers import TrainerCallback
 
 from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
-from .runtime import EXP003_CONFIG, EXP003_SMOKE_ALPHA, EXP004_CONFIG, LORA_EXPERIMENTS, load_config, register_template
+from .runtime import (
+    DOG_LORA_EXPERIMENTS,
+    EXP003_CONFIG,
+    EXP003_SMOKE_ALPHA,
+    EXP005_CONFIG,
+    LORA_EXPERIMENTS,
+    load_config,
+    register_template,
+)
 
 SPATIAL_TARGET = re.compile(
     r"<reasoning>\n(?P<reasoning>.+?)\n</reasoning>\n\n<answer>\n(?P<action>[^\n]+)\n</answer>",
@@ -46,7 +54,7 @@ class TrainingChecks(TrainerCallback):
         self.visual_tokens = set()
         self.losses = []
         self.experiment_id = experiment_id
-        self.detailed = experiment_id in ("EXP003", "EXP004")
+        self.detailed = experiment_id == "EXP003" or experiment_id in DOG_LORA_EXPERIMENTS.values()
         self.gpu_memory = None
         self.phase_memory = {}
         self.config = config
@@ -280,8 +288,8 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     name = getattr(args, "config", default_config)
     experiment_id = LORA_EXPERIMENTS.get(name)
     exp003 = name == EXP003_CONFIG
-    exp004 = name == EXP004_CONFIG
-    detailed = exp003 or exp004
+    dog = name in DOG_LORA_EXPERIMENTS
+    detailed = exp003 or dog
     smoke = args.mode == "smoke"
     rank = getattr(args, "lora_rank", None)
     if rank is not None and not (exp003 and smoke):
@@ -289,9 +297,9 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     if detailed and smoke and args.resume:
         parser.error(f"{experiment_id} smoke requires a fresh run to verify optimizer updates")
     config = load_config(name)
-    if exp004 and ((config["dataset"], config["eval_dataset"]) != ("dog_train", "dog_val")
-                   or config.get("do_predict") or config.get("adapter_name_or_path") or config.get("quantization_bit")):
-        parser.error("EXP004 requires Dog train/val and the unquantized base model without a preloaded adapter")
+    if dog and ((config["dataset"], config["eval_dataset"]) != ("dog_train", "dog_val")
+                or config.get("do_predict") or config.get("adapter_name_or_path") or config.get("quantization_bit")):
+        parser.error(f"{experiment_id} requires Dog train/val and the unquantized base model without a preloaded adapter")
     if args.mode == "prepare":
         if not experiment_id or args.output_dir or args.resume:
             parser.error("prepare requires a LoRA experiment config and no output or resume override")
@@ -372,12 +380,12 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         output.mkdir(parents=True, exist_ok=True)
         with ExitStack() as stack:
             try:
-                if exp004:
+                if dog:
                     from .exp004 import GpuMemory, select_smoke_data
 
                     stack.enter_context(capture_log(output / "smoke.log"))
-                    directory = stack.enter_context(TemporaryDirectory(prefix="aprs-exp004-smoke-"))
-                    config = select_smoke_data(config, Path(directory), output)
+                    directory = stack.enter_context(TemporaryDirectory(prefix=f"aprs-{experiment_id.lower()}-smoke-"))
+                    config = select_smoke_data(config, Path(directory), output, overlay=name == EXP005_CONFIG)
                     checks.gpu_memory = stack.enter_context(GpuMemory())
                     torch.cuda.reset_peak_memory_stats()
                 with (output / "smoke_config.json").open("x") as file:
