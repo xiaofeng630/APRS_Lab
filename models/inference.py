@@ -144,11 +144,11 @@ def check_service(*, model: str = MODEL_NAME, api_key: str | None = None,
 
 
 def build_messages(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str,
-                   *, model: str = MODEL_NAME) -> list[dict]:
+                   *, model: str = MODEL_NAME, system_prompt: str | None = None) -> list[dict]:
     if not target.strip() or "<image>" in target or "<|" in target:
         raise ValueError("目标描述不能为空，也不能包含图像占位符或模板标记")
     return [
-        {"role": "system", "content": load_system_prompt(model)},
+        {"role": "system", "content": load_system_prompt(model) if system_prompt is None else system_prompt},
         {"role": "user", "content": [
             {"type": "text", "text": "Current observation: "},
             _training_image(current_rgb),
@@ -165,7 +165,7 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                  model: str = MODEL_NAME, max_tokens: int | None = None, temperature: float = 0.0,
                  top_p: float | None = None, base_url: str | None = None,
                  backend: str = "local", served_model: str | None = None,
-                 strict_response: bool = False) -> Inference:
+                 strict_response: bool = False, system_prompt: str | None = None) -> Inference:
     """发送按训练顺序排列的双图，返回原始响应和经过物理校验的动作。"""
     pan, tilt = _pose(pan, tilt)
     if hfov is not None or vfov is not None:
@@ -174,7 +174,7 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
     if not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("推理超时须为正的有限秒数")
     endpoint, key = _connection(backend, base_url, api_key)
-    messages = build_messages(current_rgb, egosphere_rgb, target, model=model)
+    messages = build_messages(current_rgb, egosphere_rgb, target, model=model, system_prompt=system_prompt)
     parameters = generation_parameters(model, max_tokens=max_tokens, temperature=temperature, top_p=top_p)
     requested_model = served_model or model
     actual_model, usage = requested_model, None

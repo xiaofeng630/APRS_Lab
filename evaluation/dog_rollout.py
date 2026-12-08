@@ -14,6 +14,7 @@ from data_builder.dog_teacher import CAMERA, capture, initial_rgb, trajectory_me
 from data_builder.prepare import read_jsonl
 from data_builder.teacher import lock_directory
 from models.inference import check_service, infer_action
+from models.prompts import SYSTEM_PLAIN_EGOSPHERE
 from tools.aprs_annotator.geometry import Scene, pose
 from tools.aprs_annotator.samples import DEFAULT_SAMPLES, SAMPLE_NAME, sample_annotation
 from tools.aprs_annotator.session import atomic_write, write_json
@@ -121,7 +122,7 @@ def run_sample(source, output, name, entry, model, request):
 
 
 def publish_view(output, plan, completed):
-    report = {key: plan[key] for key in ("selection", "models", "max_steps")}
+    report = {key: plan[key] for key in ("selection", "models", "max_steps", "system_prompt_sha256")}
     report.update(updated_at=utc_now(), summaries={})
     view = {}
     for model in plan["models"]:
@@ -158,6 +159,8 @@ def run(args):
     selection["selected_samples"] = len(names)
     plan = {"source": str(source), "sft": str(sft), "selection": selection,
             "models": list(dict.fromkeys(args.models)), "max_steps": MAX_STEPS,
+            "system_prompt": SYSTEM_PLAIN_EGOSPHERE,
+            "system_prompt_sha256": sha256(SYSTEM_PLAIN_EGOSPHERE.encode()).hexdigest(),
             "base_url": args.base_url, "samples": {name: eligible[name] for name in names}}
     print(f"样本 {selection['source_samples']}，排除训练及同全景 {selection['excluded_train_or_same_panorama']}，"
           f"可用 {len(eligible)}，本次 {len(names)}", flush=True)
@@ -188,7 +191,7 @@ def run(args):
 
             def request(*inputs, **pose_args):
                 return infer_action(*inputs, **pose_args, **connection, strict_response=True, timeout=args.timeout,
-                                    temperature=0.0, top_p=1.0, max_tokens=64)
+                                    temperature=0.0, top_p=1.0, max_tokens=64, system_prompt=SYSTEM_PLAIN_EGOSPHERE)
 
             for name in missing:
                 doc = run_sample(source, output, name, eligible[name], model, request)
@@ -205,7 +208,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, default=Path(DEFAULT_SAMPLES))
     parser.add_argument("--sft", type=Path, default=DOG_SFT)
-    parser.add_argument("--output", type=Path, default=OUTPUT / "exp004" / "nontrain")
+    parser.add_argument("--output", type=Path, default=OUTPUT / "exp004" / "nontrain-plain-ego")
     parser.add_argument("--base-url", default="http://127.0.0.1:9002/v1")
     parser.add_argument("--models", nargs="+", choices=MODELS, default=["exp004"])
     parser.add_argument("--sample", action="append", help="可重复指定，默认选择全部非训练样本")
