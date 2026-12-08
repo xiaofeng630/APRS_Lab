@@ -67,6 +67,30 @@ VFOV 31.18° 和现有受约束随机初始视角分配器，默认种子 42，�
 同一批重跑可安全续接。已经导出的目标如有修改，报告会记录对应旧样本和变更状态。
 如需用更新后的原始标注重新构建，传入独立的 `--samples <新目录>`。正式样本可直接交给下节的搜索轨迹标注器。
 
+### 以人工框为参考复核整张全景
+
+人工框只作为参考时，退出标注服务，运行 `refine_targets`。Qwen4-Max 先看完整 ERP，
+再决定保留、调整、删除或新增目标。提示词使用随机初始方向和 52.76° × 31.18° 小视场下的主动搜索设定，
+要求目标易于区分、描述能脱离全景朝向使用，并允许细致的小目标。候选会用同一套投影检查最终可见率。
+
+```bash
+python -m tools.aprs_annotator.refine_targets
+```
+
+默认读取 `human_annotations`，将候选写入同级的 `human_annotations_refined`。
+每张图最多请求一次，已保存的候选可继续审核，重跑会跳过这些图片。
+`refinement_summary.json` 逐项列出参考编号、保留、调框、删除、新增和筛选原因。
+可用 `--image <文件名>` 只处理一张，也可用 `--output <目录>` 单独试跑。
+
+审核时把候选目录传给现有标注器。候选图片初始为待完成，逐图审核后点 **完成此图**。
+退出服务后将同一候选目录传给样本导出。
+
+```bash
+refined=/home/xiaofeng/datasets/dog_dataset/human_annotations_refined
+python -m tools.aprs_annotator.targets annotate --annotations "$refined"
+python -m tools.aprs_annotator.targets export --annotations "$refined"
+```
+
 ## 为自采样本标注搜索轨迹
 
 在项目根目录启动，浏览器打开 [http://127.0.0.1:8765](http://127.0.0.1:8765)。

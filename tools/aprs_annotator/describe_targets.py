@@ -70,7 +70,7 @@ def crop_target(image, box):
     return crop
 
 
-def request_body(image, numbered, model, crops):
+def request_body(image, numbered, model, crops, *, prompt=PROMPT):
     w, h = image.size
     overlay = image.resize((w // 2, h // 2), Image.Resampling.LANCZOS)
     draw = ImageDraw.Draw(overlay)
@@ -93,7 +93,7 @@ def request_body(image, numbered, model, crops):
         if target["category"] != DEFAULT_CATEGORY:
             item["human_category_hint"] = target["category"]
         coordinates.append(item)
-    parts = [text_part(PROMPT + "\n原图尺寸和目标坐标：" + json.dumps(
+    parts = [text_part(prompt + "\n原图尺寸和目标坐标：" + json.dumps(
                  {"width": w, "height": h, "targets": coordinates}, ensure_ascii=False)),
              text_part("完整 ERP"), image_part(image), text_part("编号 BBox 图"), image_part(overlay)]
     if crops != "none":
@@ -109,9 +109,13 @@ def request_body(image, numbered, model, crops):
     return {"model": model, "enable_thinking": True, "input": [{"role": "user", "content": parts}]}
 
 
-def parse_descriptions(text, numbers):
+def parse_reply(text):
     fence = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", text.strip(), re.DOTALL | re.IGNORECASE)
-    result = parse_json(fence[1] if fence else text)
+    return parse_json(fence[1] if fence else text)
+
+
+def parse_descriptions(text, numbers):
+    result = parse_reply(text)
     if not isinstance(result, dict) or set(result) != {"targets"} or not isinstance(result["targets"], list):
         raise ValueError("模型结果须包含 targets 列表")
     descriptions = {}
@@ -140,6 +144,20 @@ def parse_descriptions(text, numbers):
 def target_key(target):
     fields = [target["id"], target["bbox_xyxy"], target["category"]]
     return sha256(json.dumps(fields, ensure_ascii=False).encode()).hexdigest()
+
+
+def teacher_request(stack, args):
+    connection = None
+
+    def request(body):
+        nonlocal connection
+        if connection is None:
+            config = args.api_config or (TOKEN_PLAN_CONFIG if TOKEN_PLAN_CONFIG.is_file() else None)
+            endpoint, key = remote_connection(config, args.base_url)
+            connection = stack.enter_context(_session(key)), endpoint, key
+        return request_once(*connection, body, args.timeout)
+
+    return request
 
 
 def describe_image(store, name, cache, args, request):
@@ -211,15 +229,7 @@ def main():
             store = TargetStore(dataset, annotations, args.image)
             cache = annotations / ".description_cache"
             cache.mkdir(exist_ok=True)
-            connection = None
-
-            def request(body):
-                nonlocal connection
-                if connection is None:
-                    config = args.api_config or (TOKEN_PLAN_CONFIG if TOKEN_PLAN_CONFIG.is_file() else None)
-                    endpoint, key = remote_connection(config, args.base_url)
-                    connection = stack.enter_context(_session(key)), endpoint, key
-                return request_once(*connection, body, args.timeout)
+            request = teacher_request(stack, args)
 
             rows = []
             for name in store.docs:

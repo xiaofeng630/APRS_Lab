@@ -97,20 +97,7 @@ def pixel_box_geometry(box, width, height):
             "center": {"yaw_deg": yaw, "pitch_deg": pitch}}
 
 
-def target_annotation(target, width, height):
-    if not isinstance(target, dict):
-        raise ValueError("候选目标必须为对象")
-    kind, size = target.get("target_kind"), target.get("size_category")
-    if kind not in KINDS or size not in SIZES:
-        raise ValueError("目标种类或大小类别无效")
-    relations = target.get("related_objects")
-    if (not isinstance(relations, list) or any(not isinstance(item, dict) for item in relations)
-            or (kind == "spatial" and not relations)):
-        raise ValueError("空间关联物体格式无效")
-    related = [{"object": text_field(item, "object"), "relation": text_field(item, "relation")}
-               for item in relations]
-
-    box = target.get("bbox_norm_xyxy")
+def normalized_pixel_box(box, width, height):
     if (not isinstance(box, list) or len(box) != 4
             or not all(type(value) in (int, float) and 0 <= value <= BOX_SCALE for value in box)):
         raise ValueError("归一化 BBox 必须包含四个 [0,1000] 坐标")
@@ -128,11 +115,27 @@ def target_annotation(target, width, height):
     if left_px == width:
         left_px, right_px = 0, right_px - width
     right_px = min(right_px, left_px + width)
-    pixel_box = [left_px, top_px, right_px, bottom_px]
+    return [left_px, top_px, right_px, bottom_px]
+
+
+def target_annotation(target, width, height):
+    if not isinstance(target, dict):
+        raise ValueError("候选目标必须为对象")
+    kind, size = target.get("target_kind"), target.get("size_category")
+    if kind not in KINDS or size not in SIZES:
+        raise ValueError("目标种类或大小类别无效")
+    relations = target.get("related_objects")
+    if (not isinstance(relations, list) or any(not isinstance(item, dict) for item in relations)
+            or (kind == "spatial" and not relations)):
+        raise ValueError("空间关联物体格式无效")
+    related = [{"object": text_field(item, "object"), "relation": text_field(item, "relation")}
+               for item in relations]
+    box = target.get("bbox_norm_xyxy")
+    pixel_box = normalized_pixel_box(box, width, height)
     return {
         "category": text_field(target, "category"), "description": text_field(target, "description"),
         "size_category": size, "target_kind": kind, "related_objects": related,
-        "bbox_norm_xyxy": box, "bbox_wraps_seam": wraps,
+        "bbox_norm_xyxy": box, "bbox_wraps_seam": box[0] > box[2],
         **pixel_box_geometry(pixel_box, width, height),
     }
 

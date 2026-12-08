@@ -27,8 +27,8 @@ function message(text, error = false) {
 function record() {
   return {
     status: state.status, floor: state.floor, room: state.room, scene_id: state.scene_id,
-    targets: state.targets.map(({ id, category, description, bbox_xyxy, description_model, description_reviewed }) =>
-      ({ id, category, description, bbox_xyxy, description_model, description_reviewed }))
+    targets: state.targets.map(({ id, category, description, bbox_xyxy, bbox_model, description_model, description_reviewed }) =>
+      ({ id, category, description, bbox_xyxy, bbox_model, description_model, description_reviewed }))
   };
 }
 
@@ -115,8 +115,9 @@ function loadEditor(id = null) {
   $("description").value = target?.description ?? "";
   const needsReview = Boolean(target?.description_model && !target.description_reviewed);
   $("review").hidden = !needsReview;
-  $("description-status").textContent = !target ? "" : !target.description ? "待补描述" :
+  const descriptionStatus = !target ? "" : !target.description ? "待补描述" :
     target.description_model ? `${target.description_model} 生成 · ${needsReview ? "待审核" : "已审核"}` : "人工描述";
+  $("description-status").textContent = target?.bbox_model ? `教师生成的框 · ${descriptionStatus}` : descriptionStatus;
   renderTargets();
   paint();
   queuePreview();
@@ -195,10 +196,12 @@ function saveTarget(review = false) {
   if (!$("target-form").reportValidity()) return;
   const id = selected ?? crypto.randomUUID().replaceAll("-", "");
   const previous = state.targets.find((entry) => entry.id === selected);
+  const sameBox = previous && String(box) === String(previous.bbox_xyxy);
   const description = $("description").value.trim();
   const target = { id, bbox_xyxy: box, category: $("category").value, description };
+  if (sameBox && previous.bbox_model) target.bbox_model = previous.bbox_model;
   if (previous?.description_model && description === previous.description) {
-    if (String(box) !== String(previous.bbox_xyxy)) target.description = "";
+    if (!sameBox) target.description = "";
     else {
       target.description_model = previous.description_model;
       target.description_reviewed = review || previous.description_reviewed;
@@ -207,7 +210,7 @@ function saveTarget(review = false) {
   const draft = record();
   draft.targets = selected ? draft.targets.map((entry) => entry.id === selected ? target : entry) : [...draft.targets, target];
   perform(async () => {
-    const status = previous && String(box) === String(previous.bbox_xyxy) ? state.status : "todo";
+    const status = sameBox ? state.status : "todo";
     await commit({ ...draft, ...sceneDraft(), status }, id);
     const saved = state.targets.find((entry) => entry.id === id);
     message(!saved.description ? "目标框已保存，正式导出前需要补充描述。" :

@@ -85,6 +85,8 @@ def clean_draft(body):
         if description and target.get("description_model"):
             entry.update(description_model=clean_text(target["description_model"], "描述模型", 120),
                          description_reviewed=target.get("description_reviewed") is True)
+        if target.get("bbox_model"):
+            entry["bbox_model"] = clean_text(target["bbox_model"], "目标框模型", 120)
         cleaned.append(entry)
     return {"status": status, "targets": cleaned,
             **{key: clean_text(body.get(key, ""), label, 120, optional=True)
