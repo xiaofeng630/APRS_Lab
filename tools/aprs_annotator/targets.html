@@ -42,7 +42,8 @@
       <section>
         <div class="section-head"><h2 id="editor-title">新目标</h2><button id="new" title="新建目标 N">新建</button></div>
         <form id="target-form">
-          <label>类别<input id="category" maxlength="120" required placeholder="例如 安全出口标牌"></label>
+          <label>类别（可选）<input id="category" maxlength="120" list="category-suggestions" autocomplete="off" placeholder="可输入或选择历史类别"></label>
+          <datalist id="category-suggestions"></datalist>
           <label>完整描述<textarea id="description" maxlength="1200" required rows="2" placeholder="例如 找到玻璃门上方发绿光的安全出口标牌。"></textarea></label>
           <div class="actions">
             <button id="save" type="submit" class="primary">保存目标</button>

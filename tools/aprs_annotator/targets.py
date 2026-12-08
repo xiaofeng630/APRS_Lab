@@ -28,6 +28,7 @@ from .session import StaleView, output_lock, write_json
 DATASET_ROOT = Path(DEFAULT_SAMPLES).parent
 ERP_SIZE = (6080, 3040)
 THRESHOLD = base.MIN_VISIBLE_RATIO
+DEFAULT_CATEGORY = "未分类"
 STATUSES = ("todo", "done", "skipped")
 STATIC = {"/": ("targets.html", "text/html"), "/targets.js": ("targets.js", "text/javascript"),
           "/targets.css": ("targets.css", "text/css")}
@@ -78,11 +79,17 @@ def clean_draft(body):
         description = clean_text(target.get("description"), "目标描述", 1200)
         if "<image>" in description or "<|" in description:
             raise ValueError("目标描述含有保留标记")
-        cleaned.append({"id": key, "category": clean_text(target.get("category"), "类别", 120),
+        category = clean_text(target.get("category", ""), "类别", 120, optional=True)
+        cleaned.append({"id": key, "category": category or DEFAULT_CATEGORY,
                         "description": description, "bbox_xyxy": list(parse_box(target.get("bbox_xyxy")))})
     return {"status": status, "targets": cleaned,
             **{key: clean_text(body.get(key, ""), label, 120, optional=True)
                for key, label in (("floor", "楼层"), ("room", "房间"), ("scene_id", "场景 ID"))}}
+
+
+def saved_categories(doc):
+    return (set(doc.get("category_history", []))
+            | {target["category"] for target in doc.get("targets", [])}) - {DEFAULT_CATEGORY}
 
 
 def check_panorama(image, path):
@@ -139,7 +146,9 @@ class TargetStore:
                             "eligible": sum(geometry(tuple(target["bbox_xyxy"]))["eligible"] for target in targets)})
         doc = self.docs.get(name, {"revision": 0, "status": "todo", "targets": [],
                                    "floor": "", "room": "", "scene_id": ""})
+        categories = sorted(set().union(*(saved_categories(record) for record in self.docs.values())))
         return {**doc, "image": name, "images": catalog, "size": ERP_SIZE, "min_visible_ratio": THRESHOLD,
+                "category_suggestions": categories, "default_category": DEFAULT_CATEGORY,
                 "targets": [{**target, **geometry(tuple(target["bbox_xyxy"]))} for target in doc["targets"]]}
 
     def select(self, name):
@@ -160,7 +169,8 @@ class TargetStore:
         if current and current["source_sha256"] != fingerprint:
             raise ValueError("全景图已变更，无法保存旧标注")
         new = {**draft, "schema_version": 1, "annotation_source": "human", "image": name,
-               "source_sha256": fingerprint, "revision": current.get("revision", 0) + 1}
+               "source_sha256": fingerprint, "revision": current.get("revision", 0) + 1,
+               "category_history": sorted(saved_categories(current) | saved_categories(draft))}
         write_json(self.record_path(name), new)
         self.docs[name] = new
         return self.state(name)

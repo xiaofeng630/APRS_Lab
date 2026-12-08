@@ -35,9 +35,13 @@ function sceneDraft() {
   return { floor: $("floor").value.trim(), room: $("room").value.trim(), scene_id: $("scene-id").value.trim() };
 }
 
+function explicitCategory(category) {
+  return category === state.default_category ? "" : category ?? "";
+}
+
 function editorDirty() {
   const saved = state.targets.find((target) => target.id === selected);
-  return $("category").value.trim() !== (saved?.category ?? "") ||
+  return explicitCategory($("category").value.trim()) !== explicitCategory(saved?.category) ||
     $("description").value.trim() !== (saved?.description ?? "") ||
     String(box) !== String(saved?.bbox_xyxy ?? null);
 }
@@ -72,6 +76,7 @@ function renderState() {
     `${String(i + 1).padStart(2, "0")}  ${image.name} · ${displayStatus[image.status]}`, image.name));
   $("images").replaceChildren(...options);
   $("images").value = state.image;
+  $("category-suggestions").replaceChildren(...state.category_suggestions.map((category) => new Option(category)));
   $("floor").value = state.floor;
   $("room").value = state.room;
   $("scene-id").value = state.scene_id;
@@ -84,7 +89,7 @@ function renderTargets() {
   const items = state.targets.map((target) => {
     const li = document.createElement("li"), button = document.createElement("button");
     const title = document.createElement("span"), ratio = document.createElement("span");
-    title.textContent = target.category;
+    title.textContent = explicitCategory(target.category) || target.description;
     ratio.textContent = percent(target.visible_ratio_at_final);
     ratio.className = target.eligible ? "good" : "warning";
     button.setAttribute("aria-current", String(target.id === selected));
@@ -103,7 +108,7 @@ function loadEditor(id = null) {
   selected = target?.id ?? null;
   box = target?.bbox_xyxy ?? null;
   $("editor-title").textContent = selected ? "编辑目标" : "新目标";
-  $("category").value = target?.category ?? "";
+  $("category").value = explicitCategory(target?.category);
   $("description").value = target?.description ?? "";
   renderTargets();
   paint();
@@ -364,7 +369,7 @@ function paint() {
 
   for (const target of state.targets) {
     if (target.id !== selected) {
-      rect(target.bbox_xyxy, target.category, target.eligible ? "#a4eacb" : "#ffd28a", false);
+      rect(target.bbox_xyxy, explicitCategory(target.category), target.eligible ? "#a4eacb" : "#ffd28a", false);
     }
   }
   if (box) rect(box, $("category").value.trim(), "#8beaff", true);

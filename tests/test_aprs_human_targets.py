@@ -1,6 +1,10 @@
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 
-from tools.aprs_annotator.targets import clean_draft, geometry, parse_box
+from PIL import Image
+
+from tools.aprs_annotator.targets import DEFAULT_CATEGORY, ERP_SIZE, TargetStore, clean_draft, geometry, parse_box
 
 
 class HumanTargetsTest(unittest.TestCase):
@@ -28,3 +32,31 @@ class HumanTargetsTest(unittest.TestCase):
         self.assertEqual(draft["targets"][0],
                          {key: value.strip() if key == "category" else value
                           for key, value in target.items() if key != "visible_ratio_at_final"})
+
+    def test_category_is_optional_but_box_and_description_are_required(self):
+        target = {"id": "a" * 32, "description": "找到白色标牌。", "bbox_xyxy": [20, 15, 24, 19]}
+        for draft in (target, {**target, "category": "  "}):
+            self.assertEqual(clean_draft({"status": "done", "targets": [draft]})["targets"][0]["category"],
+                             DEFAULT_CATEGORY)
+        for invalid in ({**target, "description": " "}, {**target, "bbox_xyxy": None}):
+            with self.assertRaises(ValueError):
+                clean_draft({"status": "done", "targets": [invalid]})
+
+    def test_category_suggestions_keep_saved_categories_after_deletion_and_restart(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dataset, annotations = root / "panoramas", root / "annotations"
+            dataset.mkdir()
+            annotations.mkdir()
+            Image.new("RGB", ERP_SIZE).save(dataset / "first.png")
+            (dataset / "second.png").hardlink_to(dataset / "first.png")
+            store = TargetStore(dataset, annotations)
+            target = {"id": "a" * 32, "category": " 标牌 ", "description": "找到白色标牌。",
+                      "bbox_xyxy": [20, 15, 24, 19]}
+            body = {"image": "first.png", "revision": 0, "status": "todo", "targets": [target]}
+            store.save(body)
+            self.assertEqual(store.state("second.png")["category_suggestions"], ["标牌"])
+            store.save({**body, "revision": 1, "targets": [{**target, "category": ""}]})
+            resumed = TargetStore(dataset, annotations)
+            self.assertEqual(resumed.state("first.png")["targets"][0]["category"], DEFAULT_CATEGORY)
+            self.assertEqual(resumed.state("second.png")["category_suggestions"], ["标牌"])
