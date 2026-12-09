@@ -368,6 +368,47 @@ python -m evaluation.dog_rollout --egosphere-mode overlay
 EXP004 原命令继续使用纯视觉记忆。需要在 overlay 条件下评测原始基座时，可用
 `--models base4b --output outputs/evaluation/exp005/nontrain-base4b`。
 
+### 闭环评测离线统计与配对对比
+
+在仓库根目录读取两个已保存的 Dog rollout 结果。默认对比 EXP004 和 EXP005，无需启动模型服务。
+
+```bash
+conda activate qwen_vl
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+python -m evaluation.rollout_compare \
+  --left-run outputs/evaluation/exp004/nontrain --left-model exp004 \
+  --right-run outputs/evaluation/exp005/nontrain --right-model exp005 \
+  --output outputs/evaluation/comparisons/exp004_vs_exp005
+```
+
+`--output` 使用一个尚不存在的目录。归档迁移后，可以用 `--left-sft` 和 `--right-sft` 指定各自的
+SFT 目录，程序读取其中的划分注册和相机参数。val/test 按注册清单中的唯一 `trajectory_id` 匹配，不含
+同全景的额外样本。val+test 合并两者后重新统计。报告另含其余非训练样本和全体非训练样本。
+`tasks.csv` 中的 `panorama_split` 用于区分同全景额外样本与未登记全景。
+
+- **配对与审计**。按 `sample_id` 核对计划、划分、初始和目标 PT、相机参数、终止原因和轨迹索引。
+  目录中额外出现的轨迹、缺失或不一致的任务都会列出。汇总采用两边均通过核对的同一批样本。
+  存在配对异常时，程序仍写出审计和可用结果，并返回非零退出码。历史请求参数若未保存，报告会区分
+  代码中的设置与无法核验的实际运行配置。
+- **MOVE、决策和 STOP**。初始视角为 MOVE 0，参与 TDR、最高可见率与首次发现步数。
+  每次产生一个后继观测的 MOVE 计 1，含零位移 MOVE。每条推理请求计一次决策，含 STOP 和终止于
+  解析或 API 错误的请求。STOP 不计 MOVE，每条任务最多一次。比较表同时给出所有、成功和共同成功
+  任务的 MOVE 与决策均值。首次发现取首次达到 80% 的观测所对应的 MOVE 次数，只在已发现任务中平均。
+- **结果与失败**。SR 为最终 STOP 且该时刻可见率 ≥80% 的任务比例，TDR 为任一观测可见率 ≥80%
+  的任务比例。最高可见率先按任务取最大值再平均。STOP Precision 为成功数除以 STOP 数，发现后成功率
+  为成功数除以发现数。错误 STOP、耗尽决策预算、HTTP 请求超时、无效动作和其他 API 错误分别计数。
+- **视野重叠**。在 720×360 ERP 上按记录的 PT 和 FOV 重投影针孔视野掩码。用纬度边界正弦之差加权，
+  计算当前视野与此前视野并集的交集面积除以当前视野面积。初始视角只加入并集。首次发现所对应的
+  MOVE 仍计入搜索阶段，从下一次 MOVE 起计入发现后阶段。组均值按对应阶段的 MOVE 汇总，
+  无 MOVE 时为 N/A。
+- **旋转与延迟**。累计旋转量取执行前后 PT 的最短环形 yaw 差和实际 pitch 差的绝对值之和。
+  单步耗时按请求计权，单任务总耗时加总该任务的 HTTP 请求时间，含 STOP 和失败请求，再按任务平均。
+  缺失的用时不填零。缺少可见率时尝试用通过原始指纹核对的样本标注、FOV 和保存的 PT 重建。
+  无法可靠计算的数据在 JSON 中为 `null`，在 CSV 和 Markdown 中为 `N/A`。
+
+输出包括 `summary.json`、`metrics.csv`、`metrics.md`、`tasks.csv`、`success_discovery.png`、
+`search_steps.png`、`overlap_rotation.png` 和 `visibility/` 下的分页逐任务曲线。
+
 ### EXP002 完整 HOS 全参微调
 
 EXP002 对 Qwen3-VL-2B-Instruct 的视觉编码器、连接层和语言模型做 BF16 全参微调，关闭量化和 Offload。默认双卡 ZeRO-3、单卡 Batch Size 1、Global Batch Size 8、梯度累积 4、学习率 `1e-5`、Cosine Scheduler、Warmup Ratio `0.03`、Gradient Checkpointing 和 SDPA。每轮 270 次优化器更新，默认 3 轮共 810 次，`--epochs 6` 对应 1,620 次。数据、Prompt、模板、双图顺序、像素预算和 Cutoff 沿用 EXP001。
