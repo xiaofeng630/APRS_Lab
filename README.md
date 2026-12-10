@@ -133,7 +133,21 @@ python -m data_builder.hos_fov
 
 每套包含 `hos_{train,val,test}.jsonl`、`dataset_info.json`、对应的 `trajectories/{train,val,test}.jsonl`、`rejected_trajectories.jsonl` 和 `statistics.json`。轨迹元数据保留原始全景图路径及哈希、目标描述、初始和逐步姿态、官方动作及原始推理。训练清单只监督 MOVE 和 STOP 的 JSON 动作。超出最短角度范围的官方环形 yaw 转动编码成到达同一记录姿态的最短等价角，原始动作仍记录在元数据中。覆盖率基于叠加前的有效像素掩码，报告包含逐步均值和各轨迹末步均值。
 
-现有 BF16 LoRA 入口可选 `python -m training.train_lora --config hos_large_fov_lora` 或 `--config hos_small_fov_lora`。两项继承同一个 `lora` 配置，各自使用独立的训练输出目录。
+### EXP006 / EXP007 双 FOV 4B BF16 LoRA
+
+EXP006 使用小 FOV，EXP007 使用大 FOV。两项继承 EXP003 的未量化 Qwen3-VL-4B-Instruct、Rank 64、Alpha 64、Dropout 0.05、Cutoff 2048、图像预算和优化器。单卡训练和验证批大小均为 1，梯度累积 8，有效训练批大小 8。启用非重入梯度检查点，冻结视觉塔和投影器。两项都训练 3 轮，每轮 200 个优化器步，按轮验证 loss 并保存可续训 Checkpoint。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+source /home/xiaofeng/miniconda3/etc/profile.d/conda.sh
+conda activate qwen_vl
+env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  python -m training.train_lora train --config hos_small_fov_lora
+```
+
+大 FOV 使用 `--config hos_large_fov_lora`。云服务器目录不同时，可用 `APRS_HOS_FOV_MODEL_PATH` 指定模型目录，用 `APRS_HOS_FOV_DATASET_ROOT` 指定两个正式 FOV 数据集的父目录。保持单卡、批大小 1 和梯度累积 8 可维持相同的有效批大小。训练前可用 `python -m training.audit --config hos_small_fov_lora` 或对应的大 FOV 配置验证双图样本与动作标签。
+
+各实验独立保存到 `outputs/training/EXP006_qwen3vl4b_hos_small_fov_lora_r64` 或 `outputs/training/EXP007_qwen3vl4b_hos_large_fov_lora_r64`。完整日志、配置快照、数据指纹、每轮 Checkpoint、训练和验证曲线、验证 loss 汇总及最终 Adapter 均由正式入口保存。
 
 ### HOS 离线评估
 

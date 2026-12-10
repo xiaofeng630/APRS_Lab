@@ -24,6 +24,7 @@ from .runtime import (
     EXP003_CONFIG,
     EXP003_SMOKE_ALPHA,
     EXP005_CONFIG,
+    HOS_FOV_LORA_EXPERIMENTS,
     LORA_EXPERIMENTS,
     load_config,
     register_template,
@@ -290,6 +291,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     exp003 = name == EXP003_CONFIG
     dog = name in DOG_LORA_EXPERIMENTS
     detailed = exp003 or dog
+    fov = name in HOS_FOV_LORA_EXPERIMENTS
     smoke = args.mode == "smoke"
     rank = getattr(args, "lora_rank", None)
     if rank is not None and not (exp003 and smoke):
@@ -309,7 +311,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         return
     if experiment_id and not smoke and args.output_dir:
         parser.error(f"{experiment_id} formal runs use the fixed experiment directory")
-    if detailed and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
+    if (detailed or fov) and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
                       for backend in ("DEEPSPEED", "FSDP")):
         parser.error(f"{experiment_id} requires DeepSpeed and FSDP to be disabled")
     if "LOCAL_RANK" not in os.environ:
@@ -325,7 +327,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     if experiment_id and (detailed or not smoke):
         if os.environ.get("WORLD_SIZE") != "1":
             parser.error(f"{experiment_id} uses one GPU")
-    if detailed and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False)):
+    if (detailed or fov) and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False)):
         parser.error(f"{experiment_id} requires a CUDA GPU with native BF16 support")
     if experiment_id and not smoke:
         from .exp001 import run_formal

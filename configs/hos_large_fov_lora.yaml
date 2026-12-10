@@ -1,2 +1,4 @@
 dataset_dir: /home/xiaofeng/datasets/HOS_SFT_LargeFOV
-output_dir: outputs/training/hos_large_fov_lora
+output_dir: outputs/training/EXP007_qwen3vl4b_hos_large_fov_lora_r64
+eval_strategy: epoch
+prediction_loss_only: true

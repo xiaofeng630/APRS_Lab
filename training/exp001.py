@@ -11,7 +11,7 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fcntl import LOCK_EX, LOCK_NB, flock
-from hashlib import file_digest
+from hashlib import file_digest, sha256 as new_sha256
 from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
@@ -22,7 +22,7 @@ import yaml
 from configs.paths import CONVERSION_DIR, RAW_ROOT, ROOT
 from data_builder.prepare import read_jsonl
 
-from .runtime import DOG_LORA_EXPERIMENTS
+from .runtime import DOG_LORA_EXPERIMENTS, HOS_FOV_LORA_EXPERIMENTS
 
 EXPERIMENT_ID = "EXP001"
 VERSIONS = ("llamafactory", "torch", "transformers", "accelerate", "peft", "datasets", "bitsandbytes")
@@ -55,6 +55,8 @@ def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
         from .exp004 import dataset_manifest as dog_manifest
 
         return dog_manifest(directory, overlay=experiment_id == "EXP005")
+    if experiment_id in HOS_FOV_LORA_EXPERIMENTS.values():
+        return fov_dataset_manifest(directory, experiment_id)
     registry = directory / "dataset_info.json"
     split_report = directory / "split_report.json"
     report = json.loads(split_report.read_text())
@@ -70,6 +72,48 @@ def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
                 or report["splits"][split]["samples"] != count or len(read_jsonl(path)) != count):
             raise ValueError(f"Unexpected HOS dataset registration or size: {path}")
         manifest["splits"][split] = {**report["splits"][split], "path": str(path), "sha256": sha256(path)}
+    return manifest
+
+
+def fov_dataset_manifest(directory, experiment_id):
+    directory = directory.resolve(strict=True)
+    registry = directory / "dataset_info.json"
+    statistics = directory / "statistics.json"
+    registrations = json.loads(registry.read_text())
+    report = json.loads(statistics.read_text())
+    expected_size = [960, 540] if experiment_id == HOS_FOV_LORA_EXPERIMENTS["hos_small_fov_lora"] else [960, 720]
+    if report["scope"] != "full paired HOS FOV" or report["camera"]["rgb_size"] != expected_size:
+        raise ValueError(f"{experiment_id} requires the matching full HOS FOV dataset: {directory}")
+    manifest = {"dataset_dir": str(directory), "dataset_info_sha256": sha256(registry),
+                "statistics_sha256": sha256(statistics), "camera": report["camera"], "splits": {}}
+    seen_scenes = set()
+    for split in SPLIT_SIZES:
+        path = directory / f"hos_{split}.jsonl"
+        rows = read_jsonl(path)
+        entry = report["splits"][split]
+        scenes = {row["scene_id"] for row in rows}
+        if (registrations[f"hos_{split}"] != {"file_name": path.name, "formatting": "sharegpt",
+                                             "columns": {"messages": "conversations", "system": "system",
+                                                         "images": "images"}}
+                or len(rows) != entry["samples"] or scenes != set(entry["scene_ids"]) or scenes & seen_scenes
+                or len({row["sample_id"] for row in rows}) != len(rows)):
+            raise ValueError(f"Unexpected FOV dataset registration, size or scenes: {path}")
+        seen_scenes.update(scenes)
+        image_hash = new_sha256()
+        for row in rows:
+            folder = Path("images") / split / row["trajectory_id"]
+            expected = [(folder / f"{row['step']:06d}_{kind}.png").as_posix() for kind in ("rgb", "egosphere")]
+            if row["images"] != expected:
+                raise ValueError(f"Invalid FOV image order or paths: {row['sample_id']}")
+            for relative in expected:
+                media = directory / relative
+                if not media.is_relative_to(directory / "images" / split) or media.resolve(strict=True) != media:
+                    raise ValueError(f"Expected a local FOV image: {media}")
+                image_hash.update(f"{relative} {sha256(media)}\n".encode())
+        manifest["splits"][split] = {
+            **entry, "path": str(path), "sha256": sha256(path), "images_sha256": image_hash.hexdigest(),
+            "trajectory_metadata_sha256": sha256(directory / "trajectories" / f"{split}.jsonl"),
+        }
     return manifest
 
 

@@ -8,6 +8,7 @@ from pathlib import Path
 from .runtime import (
     DOG_LORA_EXPERIMENTS,
     EXP005_CONFIG,
+    HOS_FOV_LORA_EXPERIMENTS,
     LORA_EXPERIMENTS,
     inference_args,
     load_config,
@@ -16,7 +17,7 @@ from .runtime import (
 )
 
 
-def audit_config(config, *, dog=False, overlay=False):
+def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
     import torch
     from llamafactory.data import get_template_and_fix_tokenizer
     from llamafactory.data.processor.supervised import SupervisedDatasetProcessor
@@ -42,13 +43,14 @@ def audit_config(config, *, dog=False, overlay=False):
     start = tokenizer.convert_tokens_to_ids("<|vision_start|>")
     counts = Counter()
     directory = Path(config["dataset_dir"])
+    fov = experiment_id in HOS_FOV_LORA_EXPERIMENTS.values()
     if dog:
         from .exp004 import dataset_manifest as dog_manifest
 
         manifest = dog_manifest(directory, overlay=overlay)
         splits = ("train", "val")
     else:
-        manifest = dataset_manifest(directory)
+        manifest = dataset_manifest(directory, experiment_id=experiment_id)
         splits = SPLIT_SIZES
     report = {"cutoff_len": data_args.cutoff_len, "splits": {}}
     seen_scenes = set()
@@ -65,11 +67,12 @@ def audit_config(config, *, dog=False, overlay=False):
             require(step >= 0 and (trajectory, step) not in steps, f"Invalid sample key: {context}")
             scenes.add(scene)
             steps.add((trajectory, step))
-            if dog:
-                require(trajectory.startswith("local_sample_"), f"Invalid Dog SFT trajectory: {context}")
+            if dog or fov:
+                if dog:
+                    require(trajectory.startswith("local_sample_"), f"Invalid Dog SFT trajectory: {context}")
                 images = [(directory / name).resolve(strict=True) for name in row["images"]]
                 require(len(images) == 2 and images[0].name.endswith("_rgb.png")
-                        and images[1].name.endswith("_egosphere.png"), f"Wrong Dog SFT image order: {context}")
+                        and images[1].name.endswith("_egosphere.png"), f"Wrong RGB/EgoSphere order: {context}")
             else:
                 prefix, trajectory_scene, task = trajectory.split("_")
                 require(prefix == "hos" and int(trajectory_scene) == scene, f"Invalid sample key: {context}")
@@ -128,8 +131,9 @@ def main():
     args = parser.parse_args()
     setup_local_runtime()
     config = load_config(args.config)
-    report, _ = audit_config(config, dog=args.config in DOG_LORA_EXPERIMENTS, overlay=args.config == EXP005_CONFIG)
     experiment_id = LORA_EXPERIMENTS.get(args.config)
+    report, _ = audit_config(config, dog=args.config in DOG_LORA_EXPERIMENTS, overlay=args.config == EXP005_CONFIG,
+                             experiment_id=experiment_id)
     filename = f"{experiment_id}_token_audit.json" if experiment_id else "token_audit.json"
     output = args.output or Path(config["output_dir"]).parent / filename
     output.parent.mkdir(parents=True, exist_ok=True)

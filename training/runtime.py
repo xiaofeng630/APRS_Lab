@@ -7,14 +7,14 @@ from copy import deepcopy
 from configs.paths import ROOT, image_path
 
 LORA_200_CONFIGS = ("train_action_200", "train_spatial_200")
-HOS_FOV_LORA_CONFIGS = ("hos_large_fov_lora", "hos_small_fov_lora")
+HOS_FOV_LORA_EXPERIMENTS = {"hos_small_fov_lora": "EXP006", "hos_large_fov_lora": "EXP007"}
 EXP001_CONFIG = "exp001_qwen3vl2b_hos_lora_r64"
 EXP003_CONFIG = "exp003_qwen3vl4b_hos_lora"
 EXP004_CONFIG = "exp004_qwen3vl4b_dog_lora"
 EXP005_CONFIG = "exp005_qwen3vl4b_dog_overlay_lora"
 HOS_LORA_EXPERIMENTS = {EXP001_CONFIG: "EXP001", EXP003_CONFIG: "EXP003"}
 DOG_LORA_EXPERIMENTS = {EXP004_CONFIG: "EXP004", EXP005_CONFIG: "EXP005"}
-LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, **DOG_LORA_EXPERIMENTS}
+LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, **DOG_LORA_EXPERIMENTS, **HOS_FOV_LORA_EXPERIMENTS}
 EXP003_SMOKE_ALPHA = {16: 32, 32: 64, 64: 64}
 
 
@@ -43,10 +43,15 @@ def load_config(name):
 
     config = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
     parent = {EXP003_CONFIG: EXP001_CONFIG, EXP004_CONFIG: EXP003_CONFIG, EXP005_CONFIG: EXP004_CONFIG}.get(name)
-    if name in HOS_FOV_LORA_CONFIGS:
-        parent = "lora"
+    if name in HOS_FOV_LORA_EXPERIMENTS:
+        parent = EXP003_CONFIG
     if parent:
         config = {**load_config(parent), **config}
+    if name in HOS_FOV_LORA_EXPERIMENTS:
+        model_path = os.getenv("APRS_HOS_FOV_MODEL_PATH", config["model_name_or_path"])
+        data_root = os.getenv("APRS_HOS_FOV_DATASET_ROOT", os.path.dirname(config["dataset_dir"]))
+        config["model_name_or_path"] = str(ROOT / model_path)
+        config["dataset_dir"] = os.path.join(data_root, os.path.basename(config["dataset_dir"]))
     for field in ("dataset_dir", "output_dir"):
         config[field] = str(ROOT / config[field])
     return config
