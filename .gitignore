@@ -69,3 +69,6 @@ attempts/
 *.xz
 *.zst
 configs/*.local.json
+
+# Local experiment archive
+/experiment_archive/

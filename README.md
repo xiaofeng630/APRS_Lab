@@ -625,3 +625,12 @@ CUDA_VISIBLE_DEVICES= python -m training.train_full export --run-dir "$exp_dir" 
 ```
 
 双 3090 的 NCCL、BF16、ZeRO-3 两步更新、验证集评估和显存已有实机记录。双 5090 仍需运行预检和 Smoke，核对通信、显存、吞吐量和聚合模型的 CPU 重载。选用 Checkpoint 续训时，也需在目标服务器验证恢复流程。详见 [EXP002 研究记录](RESEARCH.md#exp002--完整-hos-action-sft-的-bf16-全参微调)。
+
+## 本地实验归档
+
+EXP004–EXP007 的原始研究材料、复现记录与离线回放保存在工作区的
+`experiment_archive/`。`experiment_archive/README.md` 为总索引。
+该目录由 Git 忽略，迁移时请单独复制完整目录。用
+`python tools/verify_experiment_archive.py experiment_archive` 校验 SHA-256。
+用 `python -m http.server 8768 --bind 127.0.0.1 --directory experiment_archive`
+启动回放，在浏览器打开 `http://127.0.0.1:8768/`。
