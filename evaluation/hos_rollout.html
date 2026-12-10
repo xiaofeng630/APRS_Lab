@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>HOS 双 FOV 闭环评测</title>
+<title>__PAGE_TITLE__</title>
 <style>
   :root {color-scheme:dark; font:15px/1.5 system-ui,sans-serif; color:#eaf0ec; background:#141918}
   * {box-sizing:border-box}
@@ -32,9 +32,10 @@
   @media(max-width:700px) {.grid {grid-template-columns:1fr}}
 </style>
 <header>
-  <h1>HOS 双 FOV 闭环评测</h1>
-  <a href="summary.json">下载指标 JSON</a>
+  <h1>__PAGE_TITLE__</h1>
+  <a href="summary.json" id="summary-link">下载指标 JSON</a>
 </header>
+<div id="rollout-overview">
 <section class="card">
   <h2>搜索完成率 CR</h2>
   <p id="cr-rule" class="muted"></p>
@@ -47,8 +48,13 @@
   <p class="muted">SR 要求 STOP 画面目标可见率至少 80%。TDR 要求任一画面达到 80%。</p>
   <p id="paired"></p>
 </section>
+</div>
 <section class="card">
-  <div class="controls"><label>搜索任务 <select id="task"></select></label></div>
+  <div class="controls">
+    <!-- CASE_FILTER -->
+    <label>搜索任务 <select id="task"></select></label>
+    <!-- CASE_NAVIGATION -->
+  </div>
   <h2 id="instruction"></h2>
   <details>
     <summary>原始全景与目标补标</summary>
@@ -67,6 +73,7 @@
     <button id="next">下一步</button>
   </div>
 </section>
+<!-- CASE_WORKSPACE -->
 <section id="tracks" class="grid" aria-label="大小 FOV 搜索轨迹"></section>
 <script id="trajectory-data" type="application/json">__TRAJECTORY_DATA__</script>
 <script>
@@ -174,56 +181,63 @@ function selectTask() {
   paintBox();
   render();
 }
-const p = report.paired;
-$("paired").textContent = `均成功 ${p.both_success} · 仅大 FOV ${p.only_large} · 仅小 FOV ${p.only_small} · 均失败 ${p.both_failed} · 待判定 ${p.pending}`;
-const pc = report.paired_completion;
-$("cr-rule").textContent = `完成条件为模型 STOP 且决策步数少于 ${report.cr_step_limit}，无需目标框。`;
-$("paired-completion").textContent = `均完成 ${pc.both_completed} · 仅大 FOV 完成 ${pc.only_large} · 仅小 FOV 完成 ${pc.only_small} · 均失败 ${pc.both_failed} · 待定 ${pc.pending}`;
-for (const [model, m] of Object.entries(report.summaries)) {
-  const card = element("article", null, "card");
-  card.append(element("h2", names[model]),
-    element("p", `CR ${pct(m.cr)} · 总任务 ${m.planned} · 完成 ${m.search_completions} · 失败 ${m.search_failures}`),
-    element("p", `全部平均 ${num(m.mean_steps)} 步 · 完成任务平均 ${num(m.mean_completed_steps)} 步`),
-    element("p", `重复探索 ${pct(m.repeat_rate)} · 平均最终覆盖 ${pct(m.mean_final_coverage)} · 平均推理 ${num(m.mean_inference_seconds)} 秒`),
-    element("p", `目标评估 · 已评分 ${m.reviewed}/${m.planned} · SR ${pct(m.sr)} · TDR ${pct(m.tdr)} · 成功平均 ${num(m.mean_success_steps)} 步 · 错误 STOP ${pct(m.wrong_stop_rate)}`, "muted"));
-  $("summaries").append(card);
-}
-function distribution(title, label, field, keys) {
-  const card = element("article", null, "card");
-  const table = element("table");
-  const models = Object.keys(report.summaries);
-  const heading = table.createTHead().insertRow();
-  for (const name of [label, ...models.map(model => model.toUpperCase())]) {
-    const cell = element("th", name);
-    cell.scope = "col";
-    heading.append(cell);
+function renderRolloutOverview() {
+  const p = report.paired;
+  $("paired").textContent = `均成功 ${p.both_success} · 仅大 FOV ${p.only_large} · 仅小 FOV ${p.only_small} · 均失败 ${p.both_failed} · 待判定 ${p.pending}`;
+  const pc = report.paired_completion;
+  $("cr-rule").textContent = `完成条件为模型 STOP 且决策步数少于 ${report.cr_step_limit}，无需目标框。`;
+  $("paired-completion").textContent = `均完成 ${pc.both_completed} · 仅大 FOV 完成 ${pc.only_large} · 仅小 FOV 完成 ${pc.only_small} · 均失败 ${pc.both_failed} · 待定 ${pc.pending}`;
+  for (const [model, m] of Object.entries(report.summaries)) {
+    const card = element("article", null, "card");
+    card.append(element("h2", names[model]),
+      element("p", `CR ${pct(m.cr)} · 总任务 ${m.planned} · 完成 ${m.search_completions} · 失败 ${m.search_failures}`),
+      element("p", `全部平均 ${num(m.mean_steps)} 步 · 完成任务平均 ${num(m.mean_completed_steps)} 步`),
+      element("p", `重复探索 ${pct(m.repeat_rate)} · 平均最终覆盖 ${pct(m.mean_final_coverage)} · 平均推理 ${num(m.mean_inference_seconds)} 秒`),
+      element("p", `目标评估 · 已评分 ${m.reviewed}/${m.planned} · SR ${pct(m.sr)} · TDR ${pct(m.tdr)} · 成功平均 ${num(m.mean_success_steps)} 步 · 错误 STOP ${pct(m.wrong_stop_rate)}`, "muted"));
+    $("summaries").append(card);
   }
-  const body = table.createTBody();
-  for (const key of keys) {
-    const row = body.insertRow();
-    const name = element("th", key);
-    name.scope = "row";
-    row.append(name);
-    for (const model of models) {
-      row.insertCell().textContent = report.summaries[model][field][key] ?? 0;
+  function distribution(title, label, field, keys) {
+    const card = element("article", null, "card");
+    const table = element("table");
+    const models = Object.keys(report.summaries);
+    const heading = table.createTHead().insertRow();
+    for (const name of [label, ...models.map(model => model.toUpperCase())]) {
+      const cell = element("th", name);
+      cell.scope = "col";
+      heading.append(cell);
     }
+    const body = table.createTBody();
+    for (const key of keys) {
+      const row = body.insertRow();
+      const name = element("th", key);
+      name.scope = "row";
+      row.append(name);
+      for (const model of models) {
+        row.insertCell().textContent = report.summaries[model][field][key] ?? 0;
+      }
+    }
+    card.append(element("h2", title), table);
+    return card;
   }
-  card.append(element("h2", title), table);
-  return card;
+  const summaries = Object.values(report.summaries);
+  const reasons = new Set(["model_stop", "step_limit", "invalid_action", "api_error",
+    ...summaries.flatMap(m => Object.keys(m.end_reasons))]);
+  const stepCounts = summaries.flatMap(m => Object.keys(m.step_distribution).map(Number));
+  const minStep = stepCounts.includes(0) ? 0 : 1;
+  const maxStep = Math.max(report.max_steps, ...stepCounts);
+  $("distributions").append(
+    distribution("终止原因", "原因", "end_reasons", reasons),
+    distribution("搜索步数分布", "决策步数", "step_distribution",
+      Array.from({length:maxStep - minStep + 1}, (_, i) => i + minStep))
+  );
 }
-const summaries = Object.values(report.summaries);
-const reasons = new Set(["model_stop", "step_limit", "invalid_action", "api_error",
-  ...summaries.flatMap(m => Object.keys(m.end_reasons))]);
-const stepCounts = summaries.flatMap(m => Object.keys(m.step_distribution).map(Number));
-const minStep = stepCounts.includes(0) ? 0 : 1;
-const maxStep = Math.max(report.max_steps, ...stepCounts);
-$("distributions").append(
-  distribution("终止原因", "原因", "end_reasons", reasons),
-  distribution("搜索步数分布", "决策步数", "step_distribution",
-    Array.from({length:maxStep - minStep + 1}, (_, i) => i + minStep))
-);
-$("task").replaceChildren(...Object.entries(tasks).map(([id, task]) => new Option(
-  `${id} · ${task.instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`, id)));
+function populateTasks(ids, label) {
+  const selected = $("task").value;
+  $("task").replaceChildren(...ids.map(id => new Option(label(id), id)));
+  if (ids.includes(selected)) $("task").value = selected;
+}
+populateTasks(Object.keys(tasks), id =>
+  `${id} · ${tasks[id].instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`);
 $("task").onchange = selectTask;
 $("step").onchange = render;
 $("previous").onclick = () => { $("step").selectedIndex--; render(); };
@@ -263,6 +277,8 @@ $("panorama").onpointerup = event => {
   annotations[id] = {panorama_sha256:tasks[id].panorama.sha256, box:[x, top, width, bottom - top]};
   paintBox();
 };
+// CASE_ANALYSIS_SCRIPT
+if (!data.case_analysis) renderRolloutOverview();
 selectTask();
 </script>
 </html>

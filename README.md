@@ -215,6 +215,21 @@ python -m evaluation.hos_rollout --output outputs/evaluation/hos-rollout/test78 
 
 同目录按模型和任务跳过已完成轨迹，服务错误或中断的任务可重跑。正式回放在 [test78](http://127.0.0.1:8766/test78/)。如需迁移试跑标注，可将试跑目录的 `targets.json` 复制为正式目录的 `targets.json`，或通过 `--annotations` 传入外部标注文件，再执行 `--review-only`。
 
+### HOS 双 FOV 分歧案例审核
+
+在仓库根目录用已保存的闭环结果生成审核页。该命令离线读取两组轨迹，按 CR 筛出仅小 FOV 完成和仅大 FOV 完成的任务，并从原始全景为双方轨迹中出现过的朝向重新投影两种 FOV 的 RGB。
+
+```bash
+conda activate qwen_vl
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+python -m evaluation.hos_case_analysis --source outputs/evaluation/hos-rollout/test78
+python -m http.server 8766 --bind 127.0.0.1 --directory outputs/evaluation/hos-rollout
+```
+
+打开 [分歧案例审核页](http://127.0.0.1:8766/test78-cases/)。页面默认选中完成方的最后一个朝向，也可选两条轨迹的任一画面，或从当前回放直接取朝向。原始 RGB、EgoSphere 和全景继续从 `test78` 读取，因此静态服务需从两目录的共同父目录启动。使用任务链接可直接打开个案，例如 [hos_8_2](http://127.0.0.1:8766/test78-cases/?task=hos_8_2)。
+
+在原始全景上画目标框，可多选原因并填写备注。编辑自动保存到当前浏览器。确认目标框后可标为已审核，其他任务继续显示待人工审核。原因汇总计入已保存的人工标记，含草稿。可导出 `hos-case-reviews.json` 备份，并在同一批轨迹的审核页重新导入。轨迹统计中的重访指某个后续画面的循环 yaw 差和 pitch 差均不超过 5°，曾出现相近朝向即计一次。
+
 ### HOS 离线评估
 
 ```bash

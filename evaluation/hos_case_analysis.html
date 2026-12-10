@@ -1,0 +1,32 @@
+<section class="card" aria-labelledby="matched-title">
+  <h2 id="matched-title">同一相机朝向的 RGB 对照</h2>
+  <p class="muted">两侧来自同一张原始全景和同一组 yaw / pitch，使用各自的 FOV 与原始输入分辨率。</p>
+  <div class="controls">
+    <label>取景朝向 <select id="matched-pose"></select></label>
+    <button type="button" id="pose-small">使用当前小 FOV 画面朝向</button>
+    <button type="button" id="pose-large">使用当前大 FOV 画面朝向</button>
+  </div>
+  <p id="matched-heading"></p>
+  <div class="grid" id="matched-frames"></div>
+</section>
+<section class="card" aria-labelledby="case-review-title">
+  <h2 id="case-review-title">人工审核</h2>
+  <p id="trajectory-facts"></p>
+  <p id="review-progress" class="muted"></p>
+  <details>
+    <summary>人工原因汇总</summary>
+    <ul id="reason-counts"></ul>
+  </details>
+  <fieldset>
+    <legend>原因，可多选</legend>
+    <div id="reason-fields"></div>
+  </fieldset>
+  <p><label for="case-notes">审核备注</label></p>
+  <textarea id="case-notes" rows="3" cols="55" style="max-width:100%"></textarea>
+  <div class="controls">
+    <button type="button" id="save-review">标为已审核</button>
+    <button type="button" id="export-reviews">导出审核 JSON</button>
+    <label>导入审核 JSON <input type="file" id="import-reviews" accept="application/json,.json"></label>
+    <output id="save-status" aria-live="polite"></output>
+  </div>
+</section>

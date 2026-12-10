@@ -114,6 +114,10 @@ def run_track(output, model, name, task, panorama, max_steps, request):
     return doc
 
 
+def search_completed(doc):
+    return doc["end_reason"] == "model_stop" and len(doc["steps"]) < CR_STEP_LIMIT
+
+
 def review_track(doc, camera, box):
     hfov, vfov, _ = camera
     observations = doc["observations"]
@@ -122,7 +126,7 @@ def review_track(doc, camera, box):
     decisions = len(doc["steps"])
     metrics = {
         "success": None, "detected": None, "wrong_stop": None, "fits_fov": None,
-        "search_completed": end == "model_stop" and decisions < CR_STEP_LIMIT,
+        "search_completed": search_completed(doc),
         "final_visible_fraction": None, "final_fully_in_frame": None, "first_detection_frame": None,
         "decisions": decisions, "final_coverage": observations[-1]["coverage"],
         "repeat_pixels": sum(o["repeat_pixels"] for o in repeated),
@@ -241,9 +245,16 @@ def publish(output, plan, completed, records):
     tasks = {name: {**task, "review_image": f"panoramas/{task['panorama']['sha256']}.jpg"}
              for name, task in plan["tasks"].items()}
     view = dict(tasks=tasks, tracks=completed, report=report, annotations=records, cameras=plan["cameras"])
+    write_page(output, view, "HOS 双 FOV 闭环评测")
+
+
+def write_page(output, view, title, fragments=None):
     template = Path(__file__).with_name("hos_rollout.html").read_text(encoding="utf-8")
+    for marker, content in (fragments or {}).items():
+        template = template.replace(marker, content)
     payload = json.dumps(view, ensure_ascii=False, allow_nan=False).replace("<", "\\u003c")
-    atomic_write(output / "index.html", template.replace("__TRAJECTORY_DATA__", payload).encode("utf-8"))
+    html = template.replace("__PAGE_TITLE__", title).replace("__TRAJECTORY_DATA__", payload)
+    atomic_write(output / "index.html", html.encode("utf-8"))
 
 
 def make_plan(args):
