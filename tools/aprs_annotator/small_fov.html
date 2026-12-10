@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>APRS 小 FOV 轨迹标注</title>
+  <link rel="stylesheet" href="/style.css">
+  <style>
+    .views { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+    .tasks-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
+    select, input { font: inherit; padding: 4px; }
+    #task-list { max-width: 100%; }
+    .review { margin-top: 12px; }
+    .preview-comparison { margin-top: 12px; }
+    #mode { margin-left: auto; align-self: center; }
+    #egosphere { cursor: crosshair; user-select: none; touch-action: manipulation; }
+    #egosphere[aria-disabled="true"] { cursor: default; }
+    @media (max-width: 790px) { .views { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+<main>
+  <header class="top">
+    <h1>APRS 小 FOV 轨迹标注</h1>
+    <p id="progress"></p>
+  </header>
+  <form id="filters" class="tasks-controls">
+    <label>类型 <select id="category"><option value="">全部</option></select></label>
+    <label>场景 <input id="scene" type="search" placeholder="全景文件名" maxlength="128"></label>
+    <label>状态 <select id="status"></select></label>
+    <button type="submit">筛选</button>
+    <button type="button" id="next">下一条待标注</button>
+    <button type="button" id="export">导出 ShareGPT</button>
+  </form>
+  <div class="tasks-controls">
+    <label>任务 <select id="task-list"></select></label>
+    <button id="open">打开</button>
+    <button id="prev-page">上一页</button>
+    <button id="next-page">下一页</button>
+    <span id="page" class="hint"></span>
+  </div>
+  <p id="message" role="status"></p>
+  <section id="active" hidden>
+    <p id="instruction"></p>
+    <dl class="metrics">
+      <div><dt>当前姿态</dt><dd id="pose"></dd></div>
+      <div><dt>搜索步数</dt><dd id="steps"></dd></div>
+      <div><dt>任务</dt><dd id="task"></dd></div>
+      <div id="stop-result" hidden><dt>STOP 验证</dt><dd id="stop-value"></dd></div>
+    </dl>
+    <div class="views">
+      <section class="panel">
+        <h2 class="panel-heading">当前 RGB</h2>
+        <div class="frame rgb"><img id="rgb" alt="当前相机画面"></div>
+      </section>
+      <section class="panel">
+        <div class="panel-heading"><h2>编号 EgoSphere</h2><span class="hint">点击选择下一视角</span></div>
+        <div class="frame egosphere"><img id="egosphere" alt="带访问编号的视觉记忆" draggable="false"></div>
+      </section>
+    </div>
+    <div class="actions">
+      <button id="undo">撤销</button>
+      <button id="restart">重新开始</button>
+      <button id="skip">跳过</button>
+      <button id="edit">编辑轨迹</button>
+      <button id="stop" class="stop">STOP</button>
+      <button id="save" class="primary">保存并进入下一条</button>
+      <span id="mode"></span>
+      <button id="assistance">进入辅助标注</button>
+    </div>
+    <div class="review">
+      <label>查看观测 <select id="timeline"></select></label>
+      <button id="latest">返回当前观测</button>
+    </div>
+    <div id="aids" class="preview-comparison" hidden>
+      <section class="panel">
+        <h2 class="panel-heading">完整全景与目标框</h2>
+        <div class="frame panorama"><img id="panorama" alt="全景及目标框"></div>
+      </section>
+      <section class="panel">
+        <h2 class="panel-heading">官方目标视角</h2>
+        <div class="frame rgb"><img id="target_view" alt="目标视角 RGB"></div>
+      </section>
+    </div>
+  </section>
+</main>
+</body>
+</html>

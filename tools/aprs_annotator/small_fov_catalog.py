@@ -1,0 +1,141 @@
+"""Build the SmallFOV v1 catalog from the official Train split only."""
+
+import json
+import math
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+
+import numpy as np
+import pyarrow.parquet as pq
+
+from camera.hikvision import pan_delta
+from data_builder.aprs_visibility import EPS, box_angles, frame_margin
+
+from .geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility, move_to, pose
+from .session import write_json
+
+DATASET = Path("/home/xiaofeng/datasets/APRS/APRS_dataset")
+OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV_v1")
+STEP = 15
+STOP_THRESHOLD = 0.8
+ACTION_SPACE = (tuple(range(-165, 181, STEP)), tuple(range(-180, 181, STEP)))
+CAMERA = {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
+          "egosphere_size": list(ERP_SIZE)}
+DIRECTORIES = ("panoramas", "tasks", "trajectories", "observations", "egosphere_raw",
+               "egosphere_numbered", "sft", "metadata")
+
+
+def click_move(current, u, v, initial_yaw):
+    # The shared EgoSphere puts the initial yaw at the horizontal center.
+    if type(u) not in (int, float) or not 0 <= u <= 1:
+        raise ValueError("点击坐标必须在 EgoSphere 内")
+    world_u = (u + initial_yaw / 360) % 1
+    return move_to(current, world_u, v, ACTION_SPACE)[1:]
+
+
+def initial_pose(row):
+    return pose(row["Pt_Theta"], row["Pt_Phi"])
+
+
+def target_pose(row):
+    return pose(row["Box_Theta"], row["Box_Phi"])
+
+
+def unit_rays(yaw, pitch):
+    """World coordinates right, up, forward."""
+    return np.stack(np.broadcast_arrays(np.cos(pitch) * np.sin(yaw), np.sin(pitch),
+                                        np.cos(pitch) * np.cos(yaw)), axis=-1)
+
+
+def reachable_pose(row):
+    """Find any feasible lattice pose using bounds on the same 256² ERP samples as STOP."""
+    box = box_angles(row)
+    left, right, bottom, top = box
+    start = initial_pose(row)
+    yaws = [pan_delta(start["yaw_deg"] + d, 0) for d in ACTION_SPACE[0]]
+    pitches = [start["pitch_deg"] + d for d in ACTION_SPACE[1]
+               if -90 <= start["pitch_deg"] + d <= 90]
+    yaws, pitches = (array.ravel() for array in np.meshgrid(yaws, pitches))
+    yaw, pitch = np.radians(yaws), np.radians(pitches)
+    forward = unit_rays(yaw, pitch)
+    horizontal = unit_rays(yaw + np.pi / 2, 0)
+    vertical = unit_rays(yaw, pitch + np.pi / 2)
+    normals = []
+    for fov, side in ((HFOV, horizontal), (VFOV, vertical)):
+        half = math.radians(fov / 2)
+        normals.extend((math.sin(half) * forward + math.cos(half) * side,
+                        math.sin(half) * forward - math.cos(half) * side))
+    planes = np.stack(normals, axis=1)
+
+    # Try near the box center first. A fully contained box is an immediate witness.
+    center = unit_rays((left + right) / 2, (bottom + top) / 2)
+    ordered = np.argsort(-(forward @ center))
+    best = ordered[0]
+    if frame_margin(box, planes[best]) > EPS:
+        return pose(float(yaws[best]), float(pitches[best]))
+
+    # Each coarse cell contains 16×16 equally weighted STOP samples. A unit
+    # ray can move at most half the sum of the cell's angular side lengths.
+    # Reject whole cells only if one plane excludes all of their samples.
+    u = (np.arange(16) + 0.5) / 16
+    rays = unit_rays(left + (right - left) * u, bottom + (top - bottom) * u[:, None]).reshape(-1, 3)
+    radius = ((right - left) + (top - bottom)) / 32 + EPS
+    dots = (planes.reshape(-1, 3) @ rays.T).reshape(len(planes), 4, -1)
+    possible = (dots >= -radius).all(axis=1).mean(axis=1) >= STOP_THRESHOLD
+    for index in ordered[possible[ordered]]:
+        candidate = pose(float(yaws[index]), float(pitches[index]))
+        if box_visibility(row, *candidate.values()) >= STOP_THRESHOLD:
+            return candidate
+    return None
+
+
+def catalog(dataset, output):
+    source = dataset / "data/train.parquet"
+    signature = {"version": "APRS_SFT_SmallFOV_v1", "source": str(source),
+                 "train_sha256": sha256(source.read_bytes()).hexdigest(), "camera": CAMERA,
+                 "action_step_deg": STEP, "stop_visible_fraction": STOP_THRESHOLD,
+                 "visibility": "256×256 ERP box sample centers", "scheduling_seed": 20261210}
+    for directory in DIRECTORIES:
+        (output / directory).mkdir(exist_ok=True)
+    manifest = output / "tasks/train.json"
+    if manifest.exists():
+        result = json.loads(manifest.read_text())
+        if result["configuration"] != signature:
+            raise ValueError("Train 来源或相机配置已变更，请使用新的输出目录")
+        return result
+
+    rows = pq.read_table(source).to_pylist()
+    tasks = []
+    for index, row in enumerate(rows):
+        task = {"id": f"train-{index:06d}", "row_index": index, "official": row}
+        tasks.append(task)
+        try:
+            if any(not math.isfinite(row[key]) for key in (
+                    "Pt_Theta", "Pt_Phi", "Box_Theta", "Box_Phi", "Box_X", "Box_Y", "Box_W", "Box_H")):
+                raise ValueError("invalid numeric annotation")
+            if not (abs(row["Pt_Theta"]) <= 180 and abs(row["Box_Theta"]) <= 180
+                    and abs(row["Pt_Phi"]) <= 90 and abs(row["Box_Phi"]) <= 90
+                    and row["Description"].strip()):
+                raise ValueError("invalid orientation or description")
+            filename = row["Filename"]
+            if (Path(filename).name != filename or row["image_path"] != f"train/{filename}"
+                    or not (dataset / row["image_path"]).is_file()):
+                raise ValueError("missing train panorama")
+            task["reachable_pose"] = reachable_pose(row)
+            task["eligibility"] = "candidate" if task["reachable_pose"] else "unreachable"
+        except (ValueError, TypeError, AttributeError):
+            task["eligibility"] = "invalid"
+            task["official"] = {key: None if isinstance(value, float) and not math.isfinite(value)
+                                else value for key, value in row.items()}
+    eligible = [task["official"] for task in tasks if task["eligibility"] == "candidate"]
+
+    def counts(records):
+        return {"tasks": len(records), "scenes": len({row["Filename"] for row in records}),
+                "categories": dict(Counter(row["Category"] for row in records))}
+
+    result = {"configuration": signature, "statistics": {
+        "official_train": counts(rows), "candidates": counts(eligible),
+        "eligibility": dict(Counter(task["eligibility"] for task in tasks))}, "tasks": tasks}
+    write_json(manifest, result)
+    return result

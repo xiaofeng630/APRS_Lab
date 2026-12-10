@@ -1,0 +1,61 @@
+"""Serve the official APRS Train human SmallFOV annotator on loopback."""
+
+import argparse
+import json
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+from typing import ClassVar
+
+from .__main__ import Handler
+from .session import output_lock, write_json
+from .small_fov_catalog import DATASET, OUTPUT, catalog
+from .small_fov_session import SmallFOVSession
+
+
+class SmallFOVHandler(Handler):
+    static: ClassVar = {
+        "/": ("small_fov.html", "text/html; charset=utf-8"),
+        "/app.js": ("small_fov.js", "text/javascript; charset=utf-8"),
+        "/style.css": ("style.css", "text/css; charset=utf-8"),
+    }
+
+    def view_image(self, kind, query):
+        return self.server.session.image(kind, query.get("rev", [""])[0], query.get("step", [None])[0])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dataset", type=Path, default=DATASET)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--port", type=int, default=8877)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--prepare", action="store_true", help="建立候选任务清单并打印统计")
+    mode.add_argument("--export", action="store_true", help="导出已保存的 ShareGPT 轨迹")
+    args = parser.parse_args()
+    dataset, output = args.dataset.resolve(), args.output.resolve()
+    if dataset.is_relative_to(output) or output.is_relative_to(dataset):
+        parser.error("标注目录必须与原始数据集目录独立")
+    with output_lock(output):
+        manifest = catalog(dataset, output)
+        write_json(output / "metadata/dataset.json",
+                   {key: manifest[key] for key in ("configuration", "statistics")})
+        if args.prepare:
+            print(json.dumps(manifest["statistics"], ensure_ascii=False, indent=2))
+            return
+        if args.export:
+            session = SmallFOVSession(dataset, output, resume=False, manifest=manifest)
+            print(json.dumps(session.export(), ensure_ascii=False))
+            return
+        with ThreadingHTTPServer(("127.0.0.1", args.port), SmallFOVHandler) as server:
+            server.session = SmallFOVSession(dataset, output, manifest=manifest)
+            server.session_lock = Lock()
+            print(f"APRS 小 FOV 人工标注 http://127.0.0.1:{server.server_port}", flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
+
+
+if __name__ == "__main__":
+    main()

@@ -36,6 +36,9 @@ IMAGES = {f"/view/{kind}": kind for kind in ("panorama", "rgb", "egosphere", "ta
 
 
 class Handler(BaseHTTPRequestHandler):
+    static = STATIC
+    images = IMAGES
+
     def reply(self, status, content_type, payload):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
@@ -48,6 +51,9 @@ class Handler(BaseHTTPRequestHandler):
     def reply_json(self, status, doc):
         self.reply(status, "application/json; charset=utf-8", json.dumps(doc, ensure_ascii=False).encode())
 
+    def view_image(self, kind, query):
+        return self.server.session.image(kind, query.get("rev", [""])[0])
+
     def dispatch(self, post=False):
         host = f"127.0.0.1:{self.server.server_port}"
         if self.headers.get("Host") != host or (post and self.headers.get("Origin") != f"http://{host}"):
@@ -55,18 +61,17 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         session = self.server.session
         try:
-            if not post and url.path in STATIC:
-                name, mime = STATIC[url.path]
+            if not post and url.path in self.static:
+                name, mime = self.static[url.path]
                 return self.reply(HTTPStatus.OK, mime, Path(__file__).with_name(name).read_bytes())
             if not post and url.path == "/view/source.jpg" and isinstance(session, LocalSession):
                 revision = parse_qs(url.query).get("rev", [""])[0]
                 with self.server.session_lock:
                     data = session.source_image(revision)
                 return self.reply(HTTPStatus.OK, "image/jpeg", data)
-            if not post and url.path in IMAGES:
-                revision = parse_qs(url.query).get("rev", [""])[0]
+            if not post and url.path in self.images:
                 with self.server.session_lock:
-                    data = session.image(IMAGES[url.path], revision)
+                    data = self.view_image(self.images[url.path], parse_qs(url.query))
                 mime = ("image/jpeg" if isinstance(session, SampleSession) and url.path == "/view/target_view"
                         else "image/png")
                 return self.reply(HTTPStatus.OK, mime, data)

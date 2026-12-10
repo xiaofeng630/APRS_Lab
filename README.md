@@ -634,3 +634,57 @@ EXP004–EXP007 的原始研究材料、复现记录与离线回放保存在工�
 `python tools/verify_experiment_archive.py experiment_archive` 校验 SHA-256。
 用 `python -m http.server 8768 --bind 127.0.0.1 --directory experiment_archive`
 启动回放，在浏览器打开 `http://127.0.0.1:8768/`。
+
+## APRS 官方 Train 小 FOV 人工搜索标注
+
+小 FOV 标注工具读取 `/home/xiaofeng/datasets/APRS/APRS_dataset/data/train.parquet` 和 `train/`。
+按官方加载器的字段定义，`Pt_Theta/Pt_Phi` 提供初始朝向，
+`Box_Theta/Box_Phi` 提供目标视角，`Box_X/Y/W/H` 提供 ERP 像素框。
+本地 Train 是下面统计的来源。界面中的编号记忆参考 PanoSeeker 的 EgoSphere。
+[APRS 官网](https://henghuiding.com/APRS/) · [官方加载器](https://github.com/FudanCVL/APRS/blob/main/aprs/dataset.py) · [PanoSeeker](https://github.com/FudanCVL/APRS#-method-panoseeker)
+
+- 官方 Train 共 **8,540** 条、**3,480** 张全景图。ALLO 4,057、UNIQ 3,096、EGO 1,002、MULTIHOP 385。
+- **4,953** 条候选来自 **2,910** 张全景图。ALLO 2,839、UNIQ 1,569、EGO 338、MULTIHOP 207。
+- 3,584 条在以官方起点为基准的 15° 可达姿态中都达不到 80% 目标框可见率。另有 3 条缺少官方初始朝向，任务清单保留这些原始记录。
+
+相机 HFOV 52.76°、VFOV 31.18°，RGB 1920×1080，EgoSphere 1920×960。可见率以原 ERP 目标框内
+256×256 个均匀采样的像素坐标为分母，计算落入相机视锥的比例。筛选遍历起点定义的 yaw/pitch 离散姿态，
+并对可能达标的姿态采用与 STOP 一致的计算。宽度方向跨缝的框按周期坐标处理。
+
+### 启动与操作
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+conda activate qwen_vl
+OPENBLAS_NUM_THREADS=1 python -m tools.aprs_annotator.small_fov --prepare
+python -m tools.aprs_annotator.small_fov
+```
+
+浏览器打开 [http://127.0.0.1:8877](http://127.0.0.1:8877)。首次启动会建立候选目录，之后复用相同 Train 指纹和相机配置的清单。
+`--prepare` 可独立打印统计。可用 `--dataset`、`--output` 和 `--port` 选择路径或端口，服务仅监听本机。
+通过 SSH 使用时，可转发同一端口，例如 `ssh -L 8877:127.0.0.1:8877 <主机>`。
+
+1. 读目标描述，点击编号 EgoSphere 选择方向。初始 yaw 位于画布正中。yaw 取最短相对角，半圈统一记为 +180°；pitch 取 ±90° 内最近可达的 15° 相对步长。两轴可以同时移动多个单位。吸附到当前姿态的点击不计步。
+2. 通过「查看观测」回看已有姿态和相对动作。撤销可回到上一观察；如果刚按过 STOP，第一次撤销先撤回 STOP。每步自动保存，服务重启后恢复上次活跃任务。
+3. 找到目标后按 STOP 查看判定。达标后选择「保存并进入下一条」发布轨迹。未达标可撤销继续搜索，也可保存失败记录。跳过同样保存记录。默认待标注队列按固定种子打散，优先较少访问的场景，候选充足时避开刚打开的场景。
+4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。可用「进入辅助标注」查看全景、目标框和官方目标视角。只要打开过辅助，该任务后续轨迹会保留 `assisted` 标记，包括重新开始以后。
+5. 用页面的「导出 ShareGPT」，或退出服务后运行 `python -m tools.aprs_annotator.small_fov --export`。导出采用 action-only，每步使用执行前的 RGB 和编号 EgoSphere；STOP 单独占一条。只导出已发布且 STOP 达标的轨迹，文件中带辅助标记，图像路径指向本地绝对路径。
+
+### 本地产物
+
+默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_v1`。
+
+```text
+panoramas/            已打开任务实际使用的原图字节副本，同场景共用
+tasks/train.json      原始 Train 行、筛选结果与可达姿态
+trajectories/         每任务的逐步姿态、动作、图像引用、STOP、历史和发布版本
+observations/         动作前的 RGB PNG
+egosphere_raw/       纯视觉累积 PNG
+egosphere_numbered/  编号、网格和当前红色准星 PNG
+sft/                 blind.jsonl、assisted.jsonl、dataset_info.json
+metadata/            数据版本、相机、统计、恢复游标、导出统计与示例
+```
+
+闭环推理可创建 `EgoSphere(1920, 960, center_on_initial_pan=True)`，对每次实际取得的相机观测调用一次
+`update(Observation(...))`，然后用 `render_numbered()` 得到与 ShareGPT 相同的视觉输入。重复访问的
+编号在视角中心附近合并排列，经度边缘周期绘制。`rgb` 返回独立的纯视觉数据。

@@ -8,8 +8,8 @@ import cv2
 import numpy as np
 
 from camera.hikvision import Observation, pan_delta
-from .projection import perspective_to_erp
 
+from .projection import perspective_to_erp
 
 _TRAIL_RGB = (255, 175, 48)
 _CROSSHAIR_RGB = (77, 226, 255)
@@ -76,17 +76,8 @@ class EgoSphere:
 
     def render(self) -> np.ndarray:
         """在 RGB 副本上叠加 30° 网格、方向轨迹和当前朝向准星。"""
-        image = self.rgb
+        image = self._grid_image()
         height, width = self._mask.shape
-        grid = np.zeros_like(self._mask)
-        for longitude in range(0, 360, 30):
-            x, _ = self._pixel(longitude, 0, width, height)
-            grid[:, x] = True
-        # 极点是退化的纬线，画布的上下边缘已界定 ±90°。
-        for latitude in range(-60, 61, 30):
-            _, y = self._pixel(0, latitude, width, height)
-            grid[y, :] = True
-        image[grid] = (image[grid].astype(np.uint16) + 160) // 2
 
         for (pan, tilt), (next_pan, next_tilt) in zip(self._trajectory, self._trajectory[1:]):
             map_pan = self._map_pan(pan)
@@ -108,12 +99,66 @@ class EgoSphere:
                     cv2.arrowedLine(image, start, (arrow_x + offset, arrow_y), _TRAIL_RGB,
                                     2, cv2.LINE_AA, tipLength=min(0.5, 6 / arrow_length))
 
+        self._draw_crosshair(image, _CROSSHAIR_RGB)
+        return image
+
+    def _grid_image(self):
+        image = self.rgb
+        height, width = self._mask.shape
+        grid = np.zeros_like(self._mask)
+        for longitude in range(0, 360, 30):
+            x, _ = self._pixel(longitude, 0, width, height)
+            grid[:, x] = True
+        for latitude in range(-60, 61, 30):
+            _, y = self._pixel(0, latitude, width, height)
+            grid[y, :] = True
+        image[grid] = (image[grid].astype(np.uint16) + 160) // 2
+        return image
+
+    def _draw_crosshair(self, image, color, *, wrap_vertical=False):
+        height, width = self._mask.shape
         if self._trajectory:
             pan, tilt = self._trajectory[-1]
             x, y = self._pixel(self._map_pan(pan), tilt, width, height)
             arm = min(10, min(width, height) // 4)
             for offset in (-width, 0, width):
                 cv2.line(image, (x + offset - arm, y), (x + offset + arm, y),
-                         _CROSSHAIR_RGB, 2, cv2.LINE_AA)
-            cv2.line(image, (x, y - arm), (x, y + arm), _CROSSHAIR_RGB, 2, cv2.LINE_AA)
+                         color, 2, cv2.LINE_AA)
+            for shift in ((-width, 0, width) if wrap_vertical else (0,)):
+                cv2.line(image, (x + shift, y - arm), (x + shift, y + arm), color, 2, cv2.LINE_AA)
+
+    def render_numbered(self) -> np.ndarray:
+        """Render the numbered policy input; use rgb for the unadorned memory."""
+        image = self._grid_image()
+        h, w = image.shape[:2]
+        layer = np.zeros((h, w, 4), dtype=np.uint8)
+        visits = {}
+        for index, (pan, tilt) in enumerate(self._trajectory, 1):
+            x, y = self._pixel(self._map_pan(pan) % 360, tilt, w, h)
+            visits.setdefault((x % w, y), []).append(str(index))
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        scale = max(0.32, min(0.65, w / 3000))
+        for (x, y), indices in visits.items():
+            lines = [",".join(indices[i:i + 5]) for i in range(0, len(indices), 5)]
+            text_height = cv2.getTextSize("1", font, scale, 1)[0][1]
+            line_height = text_height + 6
+            # Prefer above the viewpoint further than the crosshair's arms.
+            first_y = max(0, min(h - len(lines) * line_height,
+                                 y - 12 - len(lines) * line_height if y >= 12 + len(lines) * line_height
+                                 else y + 12))
+            for offset in (-w, 0, w):
+                center = x + offset
+                cv2.circle(layer, (center, y), 2, (245, 247, 250, 255), -1)
+                for line, label in enumerate(lines):
+                    tw = cv2.getTextSize(label, font, scale, 1)[0][0]
+                    left = center - tw // 2
+                    top = first_y + line * line_height
+                    cv2.rectangle(layer, (left - 3, top), (left + tw + 3, top + line_height - 1),
+                                  (22, 26, 35, 255), -1)
+                    cv2.putText(layer, label, (left, top + text_height + 2),
+                                font, scale, (245, 247, 250, 255), 1, cv2.LINE_AA)
+        marked = layer[:, :, 3] != 0
+        image[marked] = layer[marked, :3]
+        self._draw_crosshair(image, (255, 67, 76), wrap_vertical=True)
         return image
