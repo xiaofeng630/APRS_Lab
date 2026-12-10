@@ -7,6 +7,8 @@
   <link rel="stylesheet" href="/style.css">
   <style>
     .views { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
+    .target-instructions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px 24px; }
+    .target-instructions p { margin-top: 4px; }
     .tasks-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0; }
     select, input { font: inherit; padding: 4px; }
     #task-list { max-width: 100%; }
@@ -42,7 +44,10 @@
   </div>
   <p id="message" role="status"></p>
   <section id="active" hidden>
-    <p id="instruction"></p>
+    <div class="target-instructions">
+      <div><h2 class="instruction-label">英文原文</h2><p id="instruction" lang="en"></p></div>
+      <div><h2 class="instruction-label">中文译文</h2><p id="instruction-zh" lang="zh-CN"></p></div>
+    </div>
     <dl class="metrics">
       <div><dt>当前姿态</dt><dd id="pose"></dd></div>
       <div><dt>搜索步数</dt><dd id="steps"></dd></div>

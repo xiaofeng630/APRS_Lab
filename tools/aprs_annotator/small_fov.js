@@ -88,6 +88,7 @@ async function render(next) {
   if (!active) return;
 
   $("instruction").textContent = active.description;
+  $("instruction-zh").textContent = active.description_zh || "暂无中文译文";
   $("task").textContent = `${active.id} · ${active.category} · ${labels[active.status]}`;
   $("steps").textContent = active.steps;
   $("stop-result").hidden = !active.stop;

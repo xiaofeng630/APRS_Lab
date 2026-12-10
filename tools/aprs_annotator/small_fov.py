@@ -8,7 +8,7 @@ from threading import Lock
 from typing import ClassVar
 
 from .__main__ import Handler
-from .session import output_lock, write_json
+from .session import TRANSLATIONS, load_translations, output_lock, write_json
 from .small_fov_catalog import DATASET, OUTPUT, catalog
 from .small_fov_session import SmallFOVSession
 
@@ -28,6 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DATASET)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--translations", type=Path, default=TRANSLATIONS, help="本地中文译文 JSON")
     parser.add_argument("--port", type=int, default=8877)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", action="store_true", help="建立候选任务清单并打印统计")
@@ -47,8 +48,9 @@ def main():
             session = SmallFOVSession(dataset, output, resume=False, manifest=manifest)
             print(json.dumps(session.export(), ensure_ascii=False))
             return
+        translations = load_translations(args.translations)
         with ThreadingHTTPServer(("127.0.0.1", args.port), SmallFOVHandler) as server:
-            server.session = SmallFOVSession(dataset, output, manifest=manifest)
+            server.session = SmallFOVSession(dataset, output, manifest=manifest, translations=translations)
             server.session_lock = Lock()
             print(f"APRS 小 FOV 人工标注 http://127.0.0.1:{server.server_port}", flush=True)
             try:

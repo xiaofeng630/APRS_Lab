@@ -46,8 +46,9 @@ def frame_paths(record):
 
 
 class SmallFOVSession:
-    def __init__(self, dataset, output, *, resume=True, manifest=None):
+    def __init__(self, dataset, output, *, resume=True, manifest=None, translations=None):
         self.dataset, self.output = dataset, output
+        self.translations = translations or {}
         if manifest is None:
             manifest = catalog(dataset, output)
         self.configuration = manifest["configuration"]
@@ -172,6 +173,7 @@ class SmallFOVSession:
             row, track = self.tasks[self.task_id], self.track
             stop = track["frames"][-1].get("stop")
             state["active"] = {"id": self.task_id, "description": row["Description"], "category": row["Category"],
+                               "description_zh": self.translations.get(row["Description"]),
                                "status": track["status"], "assisted": self.record["assisted"],
                                "assistance": self.assistance, "pose": track["frames"][-1]["pose"],
                                "steps": len(track["frames"]) - 1, "stop": stop,

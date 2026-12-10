@@ -45,12 +45,16 @@ class SmallFOVTests(unittest.TestCase):
             witness = reachable_pose(row)
             self.assertGreaterEqual(box_visibility(row, *witness.values()), 0.8)
             self.assertIsNone(reachable_pose({**row, "Box_W": 128.0}))
-            session = SmallFOVSession(source, output)
+            translations = {row["Description"]: "找到目标物体"}
+            session = SmallFOVSession(source, output, translations=translations)
 
             def apply(operation, **params):
                 return session.apply({"revision": session.revision, "operation": operation, **params})["active"]
 
             self.assertEqual(len(session.tasks), 1)
+            active = session.state()["active"]
+            self.assertEqual(active["description"], row["Description"])
+            self.assertEqual(active["description_zh"], "找到目标物体")
             self.assertIsNone(session.state()["active"]["stop"])
             with self.assertRaises(ValueError):
                 session.image("target_view", session.revision)
@@ -67,12 +71,15 @@ class SmallFOVTests(unittest.TestCase):
             repeated = session.image("egosphere", session.revision)
             self.assertNotEqual(repeated, first)
             session = SmallFOVSession(source, output)
+            self.assertIsNone(session.state()["active"]["description_zh"])
             self.assertEqual(session.image("egosphere", session.revision), repeated)
             self.assertEqual(session.image("egosphere", session.revision, "0"), first)
             self.assertTrue(apply("stop")["stop"]["passed"])
             apply("save")
             self.assertEqual(session.export(), {"blind": 3, "assisted": 0})
             exported = [json.loads(line) for line in (output / "sft/blind.jsonl").read_text().splitlines()]
+            self.assertTrue(all(item["conversations"][0]["value"].endswith(row["Description"])
+                                for item in exported))
             self.assertEqual(json.loads(exported[-1]["conversations"][1]["value"]), {"action": "stop"})
             self.assertEqual(Path(exported[0]["images"][1]).read_bytes(), first)
             self.assertEqual(Path(exported[-1]["images"][1]).read_bytes(), repeated)
