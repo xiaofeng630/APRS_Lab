@@ -125,6 +125,7 @@ class SmallFOVSession:
 
     def open(self, task_id):
         if task_id == self.task_id:
+            self.assistance = True
             return
         row = self.tasks[task_id]
         relative = f"panoramas/{row['Filename']}"
@@ -134,13 +135,16 @@ class SmallFOVSession:
         scene = Scene(self.output, {**row, "image_path": relative})
         if task_id not in self.records:
             frame = self.save_frame(task_id, scene, initial_pose(row), 1)
-            self.commit(task_id, {"task_id": task_id, "panorama": relative, "assisted": False,
+            self.commit(task_id, {"task_id": task_id, "panorama": relative, "assisted": True,
                                  "track": {"status": "draft", "frames": [frame]},
                                  "history": [], "published": None})
         else:
-            self.replay(scene, self.records[task_id]["track"]["frames"])
+            record = self.records[task_id]
+            self.replay(scene, record["track"]["frames"])
+            if not record["assisted"]:
+                self.commit(task_id, {**record, "assisted": True})
         self.save_cursor(task_id)
-        self.task_id, self.scene, self.assistance = task_id, scene, False
+        self.task_id, self.scene, self.assistance = task_id, scene, True
 
     def matching(self, task_id):
         row = self.tasks[task_id]
@@ -262,6 +266,8 @@ class SmallFOVSession:
         else:
             raise ValueError("当前轨迹状态不支持此操作")
         self.commit(self.task_id, record)
+        if operation == "restart":
+            self.assistance = True
         if operation in ("skip", "save"):
             self.notice = "轨迹已保存。" if operation == "save" else "已记录跳过。"
             self.next_task()

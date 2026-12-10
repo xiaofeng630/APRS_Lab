@@ -55,9 +55,14 @@ class SmallFOVTests(unittest.TestCase):
             active = session.state()["active"]
             self.assertEqual(active["description"], row["Description"])
             self.assertEqual(active["description_zh"], "找到目标物体")
+            self.assertTrue(active["assistance"])
+            self.assertTrue(active["assisted"])
+            self.assertTrue(session.image("target_view", session.revision))
             self.assertIsNone(session.state()["active"]["stop"])
+            apply("assistance", enabled=False)
             with self.assertRaises(ValueError):
                 session.image("target_view", session.revision)
+            self.assertTrue(apply("open", id=active["id"])["assistance"])
             first = session.image("egosphere", session.revision)
             apply("move", u=0, v=0.53)
             seam = np.asarray(Image.open(BytesIO(session.image("egosphere", session.revision))))
@@ -72,12 +77,13 @@ class SmallFOVTests(unittest.TestCase):
             self.assertNotEqual(repeated, first)
             session = SmallFOVSession(source, output)
             self.assertIsNone(session.state()["active"]["description_zh"])
+            self.assertTrue(session.state()["active"]["assistance"])
             self.assertEqual(session.image("egosphere", session.revision), repeated)
             self.assertEqual(session.image("egosphere", session.revision, "0"), first)
             self.assertTrue(apply("stop")["stop"]["passed"])
             apply("save")
-            self.assertEqual(session.export(), {"blind": 3, "assisted": 0})
-            exported = [json.loads(line) for line in (output / "sft/blind.jsonl").read_text().splitlines()]
+            self.assertEqual(session.export(), {"blind": 0, "assisted": 3})
+            exported = [json.loads(line) for line in (output / "sft/assisted.jsonl").read_text().splitlines()]
             self.assertTrue(all(item["conversations"][0]["value"].endswith(row["Description"])
                                 for item in exported))
             self.assertEqual(json.loads(exported[-1]["conversations"][1]["value"]), {"action": "stop"})
@@ -87,11 +93,12 @@ class SmallFOVTests(unittest.TestCase):
                              (source / "train/scene.jpg").read_bytes())
             self.assertEqual(len(session.record["history"]), 1)
             apply("edit")
-            apply("restart")
+            apply("assistance", enabled=False)
+            self.assertTrue(apply("restart")["assistance"])
             self.assertTrue(apply("stop")["stop"]["passed"])
             apply("save")
             self.assertTrue(all(Path(path).is_file() for row in exported for path in row["images"]))
-            self.assertEqual(session.export(), {"blind": 1, "assisted": 0})
+            self.assertEqual(session.export(), {"blind": 0, "assisted": 1})
 
 
 if __name__ == "__main__":

@@ -664,15 +664,14 @@ python -m tools.aprs_annotator.small_fov
 `--prepare` 可独立打印统计。可用 `--dataset`、`--output` 和 `--port` 选择路径或端口，服务仅监听本机。
 通过 SSH 使用时，可转发同一端口，例如 `ssh -L 8877:127.0.0.1:8877 <主机>`。
 
-目标描述并排显示英文原文和简体中文译文。默认读取 `.cache/aprs_annotator/descriptions.zh-CN.json`，
-可用 `--translations` 指定其他缓存。译文供网页阅读，SFT 使用官方英文描述。
-需要为新数据准备缓存时，按[原标注工具的本地翻译步骤](tools/aprs_annotator/README.md#英文原文与中文译文)准备依赖，
-并在翻译命令后追加 `--dataset /home/xiaofeng/datasets/APRS/APRS_dataset`。
+目标描述并排显示英文原文和简体中文译文。小 FOV 数据集的译文存放在 `metadata/descriptions.zh-CN.json`，
+由本地 Qwen3-VL-4B-Instruct 重译。没有该文件时读取项目既有的 `.cache/aprs_annotator/descriptions.zh-CN.json`。
+可用 `--translations` 指定其他译文文件。译文供网页阅读，SFT 使用官方英文描述。
 
 1. 读目标描述，点击编号 EgoSphere 选择方向。初始 yaw 位于画布正中。yaw 取最短相对角，半圈统一记为 +180°；pitch 取 ±90° 内最近可达的 15° 相对步长。两轴可以同时移动多个单位。吸附到当前姿态的点击不计步。
 2. 通过「查看观测」回看已有姿态和相对动作。撤销可回到上一观察；如果刚按过 STOP，第一次撤销先撤回 STOP。每步自动保存，服务重启后恢复上次活跃任务。
 3. 找到目标后按 STOP 查看判定。达标后选择「保存并进入下一条」发布轨迹。未达标可撤销继续搜索，也可保存失败记录。跳过同样保存记录。默认待标注队列按固定种子打散，优先较少访问的场景，候选充足时避开刚打开的场景。
-4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。可用「进入辅助标注」查看全景、目标框和官方目标视角。只要打开过辅助，该任务后续轨迹会保留 `assisted` 标记，包括重新开始以后。
+4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。打开或重新开始任务时自动展示辅助全景、目标框和官方目标视角，并记录 `assisted`。可点击「返回第一人称」收起辅助画面，任务会保留已使用辅助的记录。
 5. 用页面的「导出 ShareGPT」，或退出服务后运行 `python -m tools.aprs_annotator.small_fov --export`。导出采用 action-only，每步使用执行前的 RGB 和编号 EgoSphere；STOP 单独占一条。只导出已发布且 STOP 达标的轨迹，文件中带辅助标记，图像路径指向本地绝对路径。
 
 ### 本地产物
@@ -687,7 +686,7 @@ observations/         动作前的 RGB PNG
 egosphere_raw/       纯视觉累积 PNG
 egosphere_numbered/  编号、网格和当前红色准星 PNG
 sft/                 blind.jsonl、assisted.jsonl、dataset_info.json
-metadata/            数据版本、相机、统计、恢复游标、导出统计与示例
+metadata/            数据版本、相机、统计、中文译文、恢复游标、导出统计与示例
 ```
 
 闭环推理可创建 `EgoSphere(1920, 960, center_on_initial_pan=True)`，对每次实际取得的相机观测调用一次

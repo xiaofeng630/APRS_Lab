@@ -28,7 +28,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DATASET)
     parser.add_argument("--output", type=Path, default=OUTPUT)
-    parser.add_argument("--translations", type=Path, default=TRANSLATIONS, help="本地中文译文 JSON")
+    parser.add_argument("--translations", type=Path, help="覆盖数据集 metadata 中的中文译文 JSON")
     parser.add_argument("--port", type=int, default=8877)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", action="store_true", help="建立候选任务清单并打印统计")
@@ -48,7 +48,9 @@ def main():
             session = SmallFOVSession(dataset, output, resume=False, manifest=manifest)
             print(json.dumps(session.export(), ensure_ascii=False))
             return
-        translations = load_translations(args.translations)
+        translation_path = output / "metadata/descriptions.zh-CN.json"
+        translations = load_translations(args.translations or (
+            translation_path if translation_path.exists() else TRANSLATIONS))
         with ThreadingHTTPServer(("127.0.0.1", args.port), SmallFOVHandler) as server:
             server.session = SmallFOVSession(dataset, output, manifest=manifest, translations=translations)
             server.session_lock = Lock()
