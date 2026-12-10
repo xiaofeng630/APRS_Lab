@@ -131,6 +131,24 @@ class EvaluationTests(unittest.TestCase):
         row = json.loads((self.root / "exp001/offline" / record["run_id"] / "predictions.jsonl").read_text())
         self.assertIn("Qwen3-VL-2B-Instruct", row["raw_response"])
 
+    def test_resume_reuses_complete_rows_and_recovers_partial_write(self):
+        self.fixture_split()
+        base = "Qwen3-VL-2B-Instruct"
+        options = dict(dataset_dir=self.root, split="test", limit=2, retry_service_errors=True)
+        service = session([base], [response(base, '{"action":"stop"}'), requests.Timeout("retry")])
+        with patch("models.inference._session", return_value=service):
+            self.assertEqual(offline(args(**options), output=self.root), "failed")
+        directory = next((self.root / "base/offline").iterdir())
+        journal = directory / "predictions.jsonl"
+        original = journal.read_bytes()
+        journal.write_bytes(original + b'{"partial":')
+        service.post.side_effect = [response(base, '{"action":"stop"}')]
+        with patch("models.inference._session", return_value=service):
+            self.assertEqual(offline(args(resume=directory, **options), output=self.root), "completed")
+        self.assertEqual(service.post.call_count, 3)
+        self.assertEqual(journal.read_bytes().splitlines()[0], original.rstrip(b"\n"))
+        self.assertEqual(len(journal.read_bytes().splitlines()), 2)
+
     def test_exp002_diagnosis_sample_and_angle_counts(self):
         rows = [{"scene_id": i, "trajectory_id": f"hos_{i}_0", "step": step,
                  "expected": {"action": "move", "delta_theta": 90, "delta_phi": 0} if step == 0

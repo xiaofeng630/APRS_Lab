@@ -43,5 +43,6 @@ def summarize(rows):
         "pitch_mae_deg": ratio(sum(pitch), len(pitch)),
         "stop_precision": ratio(true_stop, predicted_stop),
         "stop_recall": ratio(true_stop, expert_stop),
+        "stop_f1": ratio(2 * true_stop, predicted_stop + expert_stop),
         "mean_inference_seconds": ratio(sum(times), len(times)),
     }

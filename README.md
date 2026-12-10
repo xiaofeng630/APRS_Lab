@@ -149,6 +149,18 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 
 各实验独立保存到 `outputs/training/EXP006_qwen3vl4b_hos_small_fov_lora_r64` 或 `outputs/training/EXP007_qwen3vl4b_hos_large_fov_lora_r64`。完整日志、配置快照、数据指纹、每轮 Checkpoint、训练和验证曲线、验证 loss 汇总及最终 Adapter 均由正式入口保存。
 
+### HOS 双 FOV 单步交叉评测
+
+在 `qwen_vl` 环境中用 vLLM 启动 Qwen3-VL-4B-Instruct 的 BF16 服务，注册 `aprs-exp006` 和 `aprs-exp007`，设置 `--max-lora-rank 64`、`--max-model-len 2048`、`--max-num-seqs 1`、`--generation-config vllm`，并载入 `evaluation/aprs_qwen3_vl.jinja`。两个 Adapter 都可在单一服务注册，每次单步请求只选用一个模型。六组固定使用温度 0、top-p 1 和最多 64 个生成 token。
+
+```bash
+python -m evaluation.hos_fov --output-parent outputs/evaluation/hos-fov \
+  --base-url http://127.0.0.1:9016/v1 --revisions /path/to/revisions.json
+python -m evaluation.hos_fov_report /path/to/suite
+```
+
+`revisions.json` 记录 `base4b`、`exp006` 和 `exp007` 对应的模型指纹。批量评测先跑六组各 3 条的快测，随后读取各 FOV 的完整 Test。续跑时用 `--resume /path/to/suite` 替换 `--output-parent`，并沿用同一服务地址、指纹文件和数据目录。汇总包含每组指标、按 `sample_id` 匹配的逐样本预测及角度误差，以及多组共同正确预测为 MOVE 的 MAE。
+
 ### HOS 离线评估
 
 ```bash

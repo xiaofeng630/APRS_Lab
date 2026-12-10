@@ -19,6 +19,22 @@
 - 完整数据审计覆盖 Train、Val、Test 的 2,160、287、321 条样本，三组最大长度分别为 1,474、1,471、1,475 Tokens。每条样本的 RGB 和 EgoSphere 分别为 660 和 512 个视觉 Tokens，均未截断。训练集最长序列按 8 对齐后为 1,480 Tokens，比 Rank 64 试训最大对齐长度多 8 个，正式训练的显存峰值待实测。
 - 正式配置默认 Rank 64、Alpha 64，每 90 个优化器步验证一次，第 270、540、810 步各保留可续训的 Adapter Checkpoint。命令见 [EXP003 运行说明](README.md#exp003-4b-bf16-lora-可行性验证)。
 
+## EXP006 / EXP007 · HOS 双 FOV BF16 LoRA
+
+两组共享 Qwen3-VL-4B-Instruct 基座及其文件 SHA-256，训练配置仅模型、数据和输出路径不同。两套数据使用相同划分和动作标签，Train、Val、Test 分别为 1,600、201、231 步，图像由各自 FOV 渲染。训练均为 3 Epoch、600 个优化器步、132,120,576 个可训练参数。LoRA Rank/Alpha 64、Dropout 0.05，单卡 batch 1、累积 8、有效 batch 8，AdamW、学习率 1e-4、余弦调度、3% warmup、seed 42。沿用 `aprs_qwen3_vl` 模板、65,536–737,280 像素预算和 2,048 Token 上限。
+
+- EXP006 小 FOV 使用 RTX 5060 Ti 和 PyTorch 2.13.0。Train Loss 0.15214，三轮 Eval Loss 为 0.16899、0.16336、0.18242。Trainer 耗时 9,561.8 秒，总运行 9,768.0 秒，PyTorch 峰值分配 13.31 GiB、保留 14.23 GiB。
+- EXP007 大 FOV 使用算家云 RTX 4090 D 和 PyTorch 2.8.0。Train Loss 0.12805，三轮 Eval Loss 为 0.16281、0.13620、0.13741。Trainer 耗时 4,351.6 秒，总运行 4,555.5 秒，峰值分配 13.61 GiB、保留 16.85 GiB。回传包含最终 Adapter、日志、曲线和实验记录。
+
+两个最终 Adapter 的张量总量及有限性已核对。两组记录中的 LLaMA-Factory 0.9.5、Transformers 4.57.6、Accelerate 1.11.0、PEFT 0.18.1、Datasets 4.0.0 和 bitsandbytes 0.50.2 一致。两组验证 loss 来自各自的 FOV 输入。跨 FOV 表现使用固定的六组单步预测和配对样本衡量。
+
+2026-12-10 在 RTX 5060 Ti 上使用单一 vLLM 0.29.0 BF16 服务注册两个 Adapter。六组各先快测 3 条，再串行评测两套 Test 各 231 条，共 1,386 次正式预测。请求沿用双图模板、训练图像预算、温度 0、top-p 1、最大生成 64 tokens。每个 FOV 在三模型之间使用相同图像字节和顺序。
+
+- 大 FOV 的动作类型准确率在 Base、EXP006、EXP007 上依次为 61.04%、74.89%、86.15%，STOP F1 为 53.59%、62.82%、79.22%。
+- 小 FOV 的准确率依次为 78.79%、90.91%、90.04%，STOP F1 为 76.30%、87.43%、82.96%。
+- 六组共同正确预测为 MOVE 的 81 条样本上，Base 的 yaw/pitch MAE 在大、小 FOV 上分别为 87.43°/6.70° 和 87.46°/6.54°。EXP006 分别为 66.37°/4.21° 和 69.25°/4.15°，EXP007 分别为 64.88°/2.30° 和 68.57°/4.09°。
+- 按模型分别在大小 FOV 之间配对，共同正确 MOVE 为 Base 89 条、EXP006 118 条、EXP007 138 条。小 FOV 减大 FOV 的 yaw/pitch MAE 差值依次为 +0.02°/−0.15°、+6.00°/−0.29°、+9.63°/+2.36°。各组完整分母、预测日志、逐样本配对和图表位于本地 `outputs/evaluation/hos-fov/run.uEvCofKf/`。
+
 ## EXP002 · 完整 HOS Action-SFT 的 BF16 全参微调
 
 - Qwen3-VL-2B-Instruct 的视觉编码器、视觉连接层和语言模型全部训练。使用 BF16、SDPA、梯度检查点、学习率 `1e-5`、余弦调度和 3% Warmup。默认双卡 ZeRO-3，每卡批次 1、全局批次 8、梯度累积 4。默认 3 Epoch 共 810 次更新，6 Epoch 共 1,620 次。数据、Prompt、模板、双图顺序、像素范围及 2,048 Token 截止长度沿用 EXP001。

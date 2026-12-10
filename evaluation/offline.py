@@ -3,6 +3,7 @@
 import argparse
 import json
 from dataclasses import asdict
+from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -30,8 +31,14 @@ def load_split(dataset_dir, split, limit):
     manifest = dataset_dir / registration["file_name"]
     data = manifest.read_bytes()
     rows = [json.loads(line) for line in data.splitlines() if line.strip()]
-    if len(rows) != SPLIT_SIZES[split]:
-        raise ValueError(f"{manifest} 预期 {SPLIT_SIZES[split]} 条，实际 {len(rows)} 条")
+    expected = SPLIT_SIZES[split]
+    statistics = dataset_dir / "statistics.json"
+    if statistics.is_file():
+        info = json.loads(statistics.read_bytes())
+        if info.get("scope") == "full paired HOS FOV":
+            expected = info["splits"][split]["samples"]
+    if len(rows) != expected:
+        raise ValueError(f"{manifest} 预期 {expected} 条，实际 {len(rows)} 条")
     samples = []
     for row in rows[:limit]:
         user, assistant = row[columns["messages"]]
@@ -44,6 +51,7 @@ def load_split(dataset_dir, split, limit):
         if len(images) != 2 or not target.strip() or "<image>" in target or "<|" in target:
             raise ValueError(f"无效双图输入：{row['trajectory_id']} / {row['step']}")
         samples.append({
+            "sample_id": row.get("sample_id", f"{row['trajectory_id']}_step_{row['step']:03d}"),
             "scene_id": row["scene_id"], "trajectory_id": row["trajectory_id"], "step": row["step"],
             "orientation_deg": row["orientation_deg"], "target": target, "images": images,
             "expected": parse_action(assistant["value"]),
@@ -93,17 +101,59 @@ def run(args, *, output=OUTPUT):
     config, connection = inference_settings(args)
     samples, manifest, manifest_hash = load_split(args.dataset_dir, args.split, args.limit)
     config.update(split=args.split, samples=len(samples), manifest_sha256=manifest_hash,
+                  dataset_dir=str(manifest.parent.resolve()),
                   selection="manifest_prefix")
-    directory, record = new_run(args, "offline", config, connection, output)
+    resume = getattr(args, "resume", None)
+    if resume:
+        directory = resume.resolve(strict=True)
+    else:
+        directory, _ = new_run(args, "offline", config, connection, output)
+    with (directory / ".lock").open("a") as lock:
+        flock(lock, LOCK_EX | LOCK_NB)
+        record = json.loads((directory / "summary.json").read_bytes())
+        expected_record = {k: connection[k] for k in ("backend", "base_url", "served_model")}
+        expected_record.update(model=args.model, model_revision=args.model_revision, mode="offline")
+        previous_config = {k: v for k, v in record["evaluation_config"].items() if k != "ordered_image_sha256"}
+        if previous_config != config or any(record.get(k) != v for k, v in expected_record.items()):
+            raise ValueError(f"续跑配置与原评测不一致：{directory}")
+        return run_samples(args, connection, config, directory, record, samples, manifest)
+
+
+def run_samples(args, connection, config, directory, record, samples, manifest):
+    journal = directory / "predictions.jsonl"
     rows = []
+    if journal.exists():
+        with journal.open("rb+") as file:
+            while raw := file.readline():
+                if not raw.endswith(b"\n"):
+                    file.truncate(file.tell() - len(raw))
+                    break
+                rows.append(json.loads(raw))
+    if len(rows) > len(samples) or any(
+        any(row.get(key) != value for key, value in sample.items())
+        for row, sample in zip(rows, samples)
+    ):
+        raise ValueError(f"已有预测与清单顺序不一致：{journal}")
+    if (record["status"] == "completed" and len(rows) == len(samples)
+            and "ordered_image_sha256" in record["evaluation_config"]):
+        return "completed"
     status, failure = "completed", None
     images_hash = sha256()
+    for row in rows:
+        for digest in row.get("image_sha256", []):
+            images_hash.update(bytes.fromhex(digest))
     try:
-        check_service(**connection)
+        if len(rows) < len(samples):
+            check_service(**connection)
         inference = dict(connection, **config["generation"], timeout=args.timeout, strict_response=True)
-        with (directory / "predictions.jsonl").open("w", encoding="utf-8") as file:
-            for sample in samples:
+        with journal.open("a", encoding="utf-8") as file:
+            for sample in samples[len(rows):]:
                 row = predict(sample, manifest, inference)
+                if getattr(args, "retry_service_errors", False) and row["error"] and row["error"]["type"] in (
+                    "response_error", "input_error", "model_mismatch"
+                ):
+                    status, failure = "failed", row["error"]
+                    break
                 rows.append(row)
                 file.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
                 file.flush()
@@ -126,6 +176,7 @@ def run(args, *, output=OUTPUT):
     if status == "completed" and metrics["errors"].get("response_error") == len(samples):
         status, failure = "failed", {"type": "response_error", "message": "所有请求均未正常完成"}
     config["ordered_image_sha256"] = images_hash.hexdigest()
+    record["evaluation_config"] = config
     finish_run(directory, record, status=status, manifest=str(manifest), error=failure, metrics=metrics)
     print(json.dumps(metrics, ensure_ascii=False, indent=2), flush=True)
     if failure:
@@ -139,6 +190,7 @@ def main():
     parser.add_argument("--split", choices=tuple(SPLIT_SIZES), default="test")
     parser.add_argument("--limit", type=positive_int, help="按清单顺序只取前 N 条")
     parser.add_argument("--dataset-dir", type=Path, default=ACTION_DIR)
+    parser.add_argument("--resume", type=Path, help="原评测目录。核对配置后继续写入预测")
     try:
         status = run(parser.parse_args())
     except (OSError, ValueError, KeyError) as error:
