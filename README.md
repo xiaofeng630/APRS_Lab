@@ -161,6 +161,58 @@ python -m evaluation.hos_fov_report /path/to/suite
 
 `revisions.json` 记录 `base4b`、`exp006` 和 `exp007` 对应的模型指纹。批量评测先跑六组各 3 条的快测，随后读取各 FOV 的完整 Test。续跑时用 `--resume /path/to/suite` 替换 `--output-parent`，并沿用同一服务地址、指纹文件和数据目录。汇总包含每组指标、按 `sample_id` 匹配的逐样本预测及角度误差，以及多组共同正确预测为 MOVE 的 MAE。
 
+### HOS 双 FOV 闭环搜索
+
+使用现有 HOS SFT Test 划分的 78 条完整任务和 18 张原始全景。两组共享任务描述、全景和初始姿态。EXP006 使用 52.76° × 31.18°，EXP007 使用 100° × 83.58°。每次 MOVE 都在原始全景上用模型预测的相对 yaw / pitch 投影下一帧，EgoSphere 以初始 yaw 为中心，使用已观察的画面、30° 网格、历史轨迹和当前准星。模型只接收当前 RGB、EgoSphere 和目标描述。默认最多 10 次决策，可用 `--max-steps` 修改。
+
+**部署。** 在仓库根目录执行，沿用单步交叉评测的服务参数和模板。
+
+```bash
+conda activate qwen_vl
+base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
+train="$PWD/outputs/training"
+env -u PYTHONPATH HF_HUB_OFFLINE=1 vllm serve "$base" \
+  --host 127.0.0.1 --port 9016 --served-model-name Qwen3-VL-4B-Instruct \
+  --dtype bfloat16 --seed 42 --max-model-len 2048 --enforce-eager \
+  --gpu-memory-utilization 0.82 --max-num-seqs 1 --generation-config vllm \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --enable-lora --max-lora-rank 64 \
+  --lora-modules "aprs-exp006=$train/EXP006_qwen3vl4b_hos_small_fov_lora_r64/final_adapter" \
+                 "aprs-exp007=$train/EXP007_qwen3vl4b_hos_large_fov_lora_r64/final_adapter"
+```
+
+**两条任务试跑。** 按任务 ID 排序后使用随机种子 42 抽样。模型请求沿用训练 System Prompt、图像预缩放预算、温度 0、top-p 1 和最大 64 输出 token。使用对应部署权重的单步评测指纹文件。
+
+```bash
+conda activate qwen_vl
+export PYTHONPATH="$PWD/.deps${PYTHONPATH:+:$PYTHONPATH}"
+revisions=outputs/evaluation/hos-fov/run.uEvCofKf/revisions.json
+python -m evaluation.hos_rollout --output outputs/evaluation/hos-rollout/pilot \
+  --revisions "$revisions" --limit 2 --max-steps 10
+python -m http.server 8766 --bind 127.0.0.1 --directory outputs/evaluation/hos-rollout
+```
+
+打开 [试跑回放](http://127.0.0.1:8766/pilot/)。首页显示配对指标和任务列表，回放按同一决策编号并排显示两组的输入、姿态、原始输出和执行结果，可直接打开最终 STOP 的 RGB。
+
+**目标补标与计分。** 官方 SFT 原始全景导出的 `sft.json` 包含任务描述、输入朝向、推理内容和动作。普通版和高清版 Benchmark 的 457 个标注文件相同，目标角度区间对应各自的 Benchmark 任务。核对 Benchmark 与 RL 发布文件后，本 Test 划分未找到可按全景和描述可靠对应的独立目标框。试跑的两个框是在原始全景上补画的，分别对应蓝色药剂师标牌和冷柜上方摆放卫生纸的一层货架。 [官方 SFT 全景](https://huggingface.co/datasets/humanoid-vstar/hos_sft_panorama) · [官方 HOS Benchmark](https://huggingface.co/datasets/humanoid-vstar/hstar_bench) · [高清版](https://huggingface.co/datasets/humanoid-vstar/hstar_bench_png) · [官方 RL 训练集](https://huggingface.co/datasets/humanoid-vstar/hvs_rl)
+
+在网页展开「原始全景与目标补标」，拖画目标框后导出 `targets.json` 并保存到该次评测目录。跨接缝目标可勾选「跨接缝」并拖画中间的补集。标注按任务 ID 和全景 SHA-256 绑定，`box` 使用归一化的 `[x, y, width, height]`，横向允许跨接缝。已有同坐标系的可靠目标框可使用相同格式导入。补标后可直接用保存的轨迹重算：
+
+```bash
+python -m evaluation.hos_rollout --output outputs/evaluation/hos-rollout/pilot --review-only
+```
+
+SR 以全部计划任务为分母，要求模型执行 STOP 时目标框的 ERP 可见率至少为 80%。TDR 同样以全部计划任务为分母，统计任一已渲染画面达到该阈值的任务，包括初始帧及最后一次 MOVE 后的帧。达到步数上限时，即使最后一帧达标也只计入 TDR。网页同时报告逐帧完整入框和该 FOV 是否存在可完整容纳目标框的朝向。缺少目标框的任务待判定，SR 和 TDR 在每组所有任务都评分后发布。错误 STOP 比例以实际 STOP 次数为分母。搜索步数含 STOP 决策。重复探索率按 MOVE 后各视野与此前累计视野重叠的 ERP 像素数除以这些视野的像素总数。推理耗时为单任务全部模型请求的耗时之和。
+
+**正式评测。** 在仓库根目录的评测终端手动执行。首次评测和续跑用同一条命令：
+
+```bash
+python -m evaluation.hos_rollout --output outputs/evaluation/hos-rollout/test78 \
+  --revisions "$revisions" --max-steps 10
+```
+
+同目录按模型和任务跳过已完成轨迹，服务错误或中断的任务可重跑。正式回放在 [test78](http://127.0.0.1:8766/test78/)。如需迁移试跑标注，可将试跑目录的 `targets.json` 复制为正式目录的 `targets.json`，或通过 `--annotations` 传入外部标注文件，再执行 `--review-only`。
+
 ### HOS 离线评估
 
 ```bash

@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HOS 双 FOV 闭环评测</title>
+<style>
+  :root {color-scheme:dark; font:15px/1.5 system-ui,sans-serif; color:#eaf0ec; background:#141918}
+  * {box-sizing:border-box}
+  body {margin:auto; max-width:1440px; padding:24px clamp(14px,3vw,36px)}
+  h1,h2,h3,p,figure {margin:0}
+  h1 {font-size:24px} h2 {font-size:18px} h3 {font-size:16px}
+  header,section,details {margin-bottom:16px}
+  .grid {display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:14px}
+  .card {background:#1b231f; border:1px solid #3a4641; border-radius:8px; padding:14px}
+  .controls {display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:10px 0}
+  select,button {background:#232c28; color:inherit; font:inherit; border:1px solid #526059; border-radius:5px; padding:5px 9px}
+  button,summary {cursor:pointer}
+  button:disabled {opacity:.45; cursor:default}
+  a,output {color:#b2edce}
+  .muted,figcaption {color:#b2c0b8}
+  figcaption {margin:8px 0 4px}
+  figure img {display:block; width:100%; aspect-ratio:4/3; object-fit:contain; background:#101413}
+  figure.ego img {aspect-ratio:2/1}
+  pre {white-space:pre-wrap; overflow-wrap:anywhere; margin:6px 0 0}
+  ol {margin:6px 0; padding-left:24px}
+  #panorama {position:relative; user-select:none; touch-action:none; cursor:crosshair}
+  #panorama img {display:block; width:100%; pointer-events:none}
+  .box {position:absolute; border:2px solid #ffe17b; background:#ffe17b24; pointer-events:none}
+  @media(max-width:700px) {.grid {grid-template-columns:1fr}}
+</style>
+<header>
+  <h1>HOS 双 FOV 闭环评测</h1>
+  <p class="muted" id="paired"></p>
+  <a href="summary.json">下载指标 JSON</a>
+</header>
+<section id="summaries" class="grid" aria-label="整体指标"></section>
+<section class="card">
+  <div class="controls"><label>搜索任务 <select id="task"></select></label></div>
+  <h2 id="instruction"></h2>
+  <details>
+    <summary>原始全景与目标补标</summary>
+    <p>在全景上拖出目标框。目标跨左右边缘时，勾选跨接缝并框住中间的补集。</p>
+    <div class="controls">
+      <label><input type="checkbox" id="wrap"> 跨接缝</label>
+      <button id="clear">清除本任务目标框</button>
+      <button id="download">导出 targets.json</button>
+      <output id="annotation"></output>
+    </div>
+    <div id="panorama"><img id="pano-image" alt="原始全景图" draggable="false"></div>
+  </details>
+  <div class="controls">
+    <button id="previous">上一步</button>
+    <label>决策 / 画面 <select id="step"></select></label>
+    <button id="next">下一步</button>
+  </div>
+</section>
+<section id="tracks" class="grid" aria-label="大小 FOV 搜索轨迹"></section>
+<script id="trajectory-data" type="application/json">__TRAJECTORY_DATA__</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const data = JSON.parse($("trajectory-data").textContent);
+const {tasks, tracks, report, cameras} = data;
+const annotations = data.annotations;
+const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV"};
+const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效"};
+const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
+const num = value => value == null ? "待定" : value.toFixed(2);
+const element = (tag, content, className) => {
+  const node = document.createElement(tag);
+  if (content != null) node.textContent = content;
+  if (className) node.className = className;
+  return node;
+};
+
+function status(track) {
+  if (!track) return "待运行";
+  const m = track.metrics;
+  if (m.success) return "有效 STOP";
+  return endings[m.failure_reason] ?? "已 STOP，待目标复核";
+}
+function picture(label, path, className) {
+  const figure = element("figure", null, className);
+  const link = element("a"), img = element("img");
+  link.href = path;
+  link.target = "_blank";
+  link.rel = "noopener";
+  img.src = path;
+  img.alt = label;
+  link.append(img);
+  figure.append(element("figcaption", label), link);
+  return figure;
+}
+function panel(model, id, index) {
+  const panel = element("article", null, "card");
+  const [h, v] = cameras[model];
+  const doc = tracks[model][id];
+  panel.append(element("h2", `${names[model]} · ${h.toFixed(2)}° × ${v.toFixed(2)}°`),
+               element("p", status(doc)));
+  if (!doc) return panel;
+  const step = doc.steps[index];
+  const frame = doc.observations[step?.observation_index ?? doc.observations.length - 1];
+  const final = doc.observations.at(-1);
+  const fit = doc.metrics.fits_fov == null ? "待定" : doc.metrics.fits_fov ? "可完整入框" : "无法完整入框";
+  panel.append(element("p", `Yaw ${frame.yaw.toFixed(1)}° · Pitch ${frame.pitch.toFixed(1)}° · 累计覆盖 ${pct(frame.coverage)}`),
+               element("p", `目标可见 ${pct(frame.target_visible_fraction)} · 本帧完整入框 ${frame.target_fully_in_frame == null ? "待定" : frame.target_fully_in_frame ? "是" : "否"} · 此 FOV ${fit}`, "muted"),
+               picture(step ? "模型输入 RGB" : "轨迹终点 RGB", frame.rgb),
+               picture("EgoSphere · 网格、历史轨迹与当前准星", frame.egosphere, "ego"));
+  if (step) {
+    const after = doc.observations[step.result_observation_index];
+    const action = step.action;
+    const execution = action?.action === "move"
+      ? `MOVE Δyaw ${action.delta_theta}° / Δpitch ${action.delta_phi}° → (${after.yaw}°, ${after.pitch}°)`
+      : action?.action === "stop" ? "STOP" : "未执行";
+    panel.append(element("h3", "模型输出"), element("pre", step.raw_response),
+                 element("p", execution));
+    if (step.error) panel.append(element("p", step.error));
+  }
+  const history = element("details");
+  const positions = element("ol");
+  for (const [i, view] of doc.observations.entries()) {
+    positions.append(element("li", `画面 ${i} · (${view.yaw}°, ${view.pitch}°) · 累计 ${pct(view.coverage)}`));
+  }
+  history.append(element("summary", `搜索轨迹 · 最终覆盖 ${pct(final.coverage)}`), positions);
+  panel.append(history);
+  const ending = element("a", doc.end_reason === "model_stop" ? "查看最终 STOP RGB" : "查看最终 RGB");
+  ending.href = final.rgb;
+  ending.target = "_blank";
+  ending.rel = "noopener";
+  panel.append(ending);
+  return panel;
+}
+function render() {
+  const id = $("task").value;
+  const index = $("step").selectedIndex;
+  $("previous").disabled = index <= 0;
+  $("next").disabled = index >= $("step").options.length - 1;
+  $("tracks").replaceChildren(...Object.keys(tracks).map(model => panel(model, id, index)));
+}
+function paintBox() {
+  $("panorama").querySelectorAll(".box").forEach(node => node.remove());
+  const record = annotations[$("task").value];
+  $("annotation").textContent = record ? "已有目标框，可重新绘制" : "待标注";
+  if (!record) return;
+  const [x, y, w, h] = record.box;
+  const parts = [[x, Math.min(w, 1 - x)]];
+  if (x + w > 1) parts.push([0, x + w - 1]);
+  for (const [left, width] of parts) {
+    const box = element("div", null, "box");
+    Object.assign(box.style, {left:`${left * 100}%`, top:`${y * 100}%`, width:`${width * 100}%`, height:`${h * 100}%`});
+    $("panorama").append(box);
+  }
+}
+function selectTask() {
+  const id = $("task").value;
+  $("instruction").textContent = `${id} · ${tasks[id].instruction}`;
+  $("pano-image").src = tasks[id].review_image;
+  $("wrap").checked = false;
+  const count = Math.max(...Object.values(tracks).map(group => group[id]?.steps.length ?? 0));
+  $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
+  paintBox();
+  render();
+}
+const p = report.paired;
+$("paired").textContent = `均成功 ${p.both_success} · 仅大 FOV ${p.only_large} · 仅小 FOV ${p.only_small} · 均失败 ${p.both_failed} · 待判定 ${p.pending}`;
+for (const [model, m] of Object.entries(report.summaries)) {
+  const card = element("article", null, "card");
+  card.append(element("h2", names[model]),
+    element("p", `完成 ${m.completed}/${m.planned} · 已评分 ${m.reviewed} · SR ${pct(m.sr)} · TDR ${pct(m.tdr)}`),
+    element("p", `成功平均 ${num(m.mean_success_steps)} 步 · 全部平均 ${num(m.mean_steps)} 步 · 错误 STOP ${pct(m.wrong_stop_rate)}`),
+    element("p", `重复探索 ${pct(m.repeat_rate)} · 最终覆盖 ${pct(m.mean_final_coverage)} · 平均推理 ${num(m.mean_inference_seconds)} 秒`, "muted"));
+  $("summaries").append(card);
+}
+$("task").replaceChildren(...Object.entries(tasks).map(([id, task]) => new Option(
+  `${id} · ${task.instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`, id)));
+$("task").onchange = selectTask;
+$("step").onchange = render;
+$("previous").onclick = () => { $("step").selectedIndex--; render(); };
+$("next").onclick = () => { $("step").selectedIndex++; render(); };
+$("clear").onclick = () => { delete annotations[$("task").value]; paintBox(); };
+$("download").onclick = () => {
+  const link = element("a");
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(annotations, null, 2) + "\n"], {type:"application/json"}));
+  link.download = "targets.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+};
+let start;
+function position(event) {
+  const rect = $("panorama").getBoundingClientRect();
+  const clamp = value => Math.max(0, Math.min(1, value));
+  return [clamp((event.clientX - rect.left) / rect.width), clamp((event.clientY - rect.top) / rect.height)];
+}
+$("panorama").onpointerdown = event => {
+  if (event.button !== 0) return;
+  start = position(event);
+  $("panorama").setPointerCapture(event.pointerId);
+};
+$("panorama").onpointercancel = () => { start = null; };
+$("panorama").onpointerup = event => {
+  if (!start) return;
+  const end = position(event);
+  const [left, right] = [start[0], end[0]].sort((a,b) => a-b);
+  const [top, bottom] = [start[1], end[1]].sort((a,b) => a-b);
+  start = null;
+  if (left === right || top === bottom) return;
+  const wrap = $("wrap").checked;
+  const x = wrap ? right % 1 : left;
+  const width = wrap ? 1 - right + left : right - left;
+  if (!width) return;
+  const id = $("task").value;
+  annotations[id] = {panorama_sha256:tasks[id].panorama.sha256, box:[x, top, width, bottom - top]};
+  paintBox();
+};
+selectTask();
+</script>
+</html>
