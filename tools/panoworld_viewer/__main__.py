@@ -13,16 +13,18 @@ import cv2
 import numpy as np
 
 from memory.projection import erp_to_perspective
+from .prepare_train import HFOV, TRAIN_FILES, VFOV
 
 DEFAULT_DATASET = Path("/home/xiaofeng/datasets/PanoWorld_sample")
 DEFAULT_REVIEWS = Path("outputs/panoworld_viewer/reviews.sqlite3")
 TASK = "referring_grounding_bfov"
-FOVS = {"camera": (52.76, 31.18), "hos": (100.0, 83.58)}
+FOVS = {"camera": (HFOV, VFOV), "hos": (100.0, 83.58)}
 VERDICTS = {"accurate", "inaccurate", "uncertain"}
 ASSETS = {
     "/": ("index.html", "text/html"),
     "/app.js": ("app.js", "text/javascript"),
     "/style.css": ("style.css", "text/css"),
+    "/train.js": ("train.js", "text/javascript"),
 }
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
 
@@ -152,6 +154,44 @@ class Viewer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
 
+
+class TrainViewer(ThreadingHTTPServer):
+    def __init__(self, port, dataset):
+        output = dataset / TRAIN_FILES
+        self.stats = json.loads((output / "stats.json").read_text(encoding="utf-8"))
+        self.scenes = json.loads((output / "images.json").read_text(encoding="utf-8"))
+        self.paths = []
+        self.targets = {}
+        by_path = {}
+        for i, scene in enumerate(self.scenes):
+            path = (dataset / scene["image_path"]).resolve(strict=True)
+            if not path.is_relative_to(dataset) or path.suffix.lower() not in IMAGE_TYPES:
+                raise ValueError(f"Invalid training panorama: {path}")
+            self.paths.append(path)
+            by_path[scene["image_path"]] = i
+            scene.pop("quality_stats", None)
+            scene["filters"] = []
+        with (output / "browser.jsonl").open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                i = by_path[row["image_path"]]
+                self.targets[i] = row["entities"]
+                scene = self.scenes[i]
+                for target in row["entities"]:
+                    target["target_bfov"] = [target["bfov"][key] for key in (
+                        "yaw_deg", "pitch_deg", "x_fov_deg", "y_fov_deg")]
+                    target["boundary"] = erp_boundary(target["target_bfov"])
+                    scene["filters"].append([
+                        target["category"], max(target["target_bfov"][2:]),
+                        target["eligible"], target["reground_passed"], target["consistency_iou"],
+                        target["semantic_confidence"],
+                    ])
+        self.catalog = json.dumps({
+            "training": True, "scenes": self.scenes, "stats": self.stats, "fovs": FOVS,
+        }, ensure_ascii=False, separators=(",", ":")).encode()
+        super().__init__(("127.0.0.1", port), Handler)
+
+
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, mime, body):
         self.send_response(status)
@@ -179,6 +219,8 @@ class Handler(BaseHTTPRequestHandler):
         if route in ASSETS:
             name, mime = ASSETS[route]
             return self.reply(200, f"{mime}; charset=utf-8", Path(__file__).with_name(name).read_bytes())
+        if isinstance(self.server, TrainViewer):
+            return self.training_get(route)
         if route == "/api/data":
             with sqlite3.connect(self.server.reviews) as db:
                 reviews = {item_id: {"verdict": verdict, "note": note} for item_id, verdict, note in
@@ -203,10 +245,40 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply_json({"error": str(error)}, 422)
         return self.reply_json({"error": "找不到资源。"}, 404)
 
+
+    def training_get(self, route):
+        if route == "/api/data":
+            return self.reply(200, "application/json; charset=utf-8", self.server.catalog)
+        if route == "/api/stats":
+            return self.reply_json(self.server.stats)
+        parts = route.strip("/").split("/")
+        if len(parts) >= 3 and parts[:2] == ["api", "train"] and parts[2].isascii() and parts[2].isdecimal():
+            index = int(parts[2])
+            if index < len(self.server.paths):
+                targets = self.server.targets.get(index, [])
+                path = self.server.paths[index]
+                try:
+                    if len(parts) == 3:
+                        return self.reply_json(targets)
+                    if len(parts) == 4 and parts[3] == "erp":
+                        return self.reply(200, IMAGE_TYPES[path.suffix.lower()], path.read_bytes())
+                    if len(parts) == 5 and parts[3].isascii() and parts[3].isdecimal() and parts[4] in FOVS:
+                        target_index, mode = int(parts[3]), parts[4]
+                        if target_index < len(targets):
+                            target = targets[target_index]
+                            bfov = target["target_bfov"]
+                            if mode == "camera" and target["small_view"]:
+                                view = target["small_view"]
+                                bfov = [view["yaw_deg"], view["pitch_deg"], *bfov[2:]]
+                            return self.reply(200, "image/jpeg", render(path, bfov, mode))
+                except (OSError, ValueError, cv2.error) as error:
+                    return self.reply_json({"error": str(error)}, 422)
+        return self.reply_json({"error": "找不到资源。"}, 404)
+
     def do_POST(self):
         if not self.trusted(post=True):
             return self.reply_json({"error": "请使用启动时打印的本地地址。"}, 403)
-        if self.path != "/api/review":
+        if isinstance(self.server, TrainViewer) or self.path != "/api/review":
             return self.reply_json({"error": "找不到资源。"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -238,8 +310,16 @@ def main():
     parser.add_argument("--port", type=int, default=8776)
     parser.add_argument("--review-db", type=Path, default=DEFAULT_REVIEWS)
     parser.add_argument("--stats", action="store_true", help="Print stats and exit")
+    parser.add_argument("--train", action="store_true", help="Browse prepared training panoramas")
     args = parser.parse_args()
     dataset = args.dataset.resolve()
+    if args.train:
+        if args.stats:
+            print((dataset / TRAIN_FILES / "stats.json").read_text(encoding="utf-8"), end="")
+            return
+        with TrainViewer(args.port, dataset) as server:
+            serve(server, f"{len(server.scenes)} training panoramas")
+        return
     rows = load_rows(dataset)
     grounding = target_rows(rows)
     if args.stats:
@@ -249,11 +329,15 @@ def main():
     if reviews.is_relative_to(dataset):
         parser.error("--review-db must be outside the dataset directory")
     with Viewer(args.port, dataset, reviews, rows, grounding) as server:
-        print(f"http://127.0.0.1:{server.server_port} · {len(server.samples)} samples · {reviews}", flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
+        serve(server, f"{len(server.samples)} samples · {reviews}")
+
+
+def serve(server, label):
+    print(f"http://127.0.0.1:{server.server_port} · {label}", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":

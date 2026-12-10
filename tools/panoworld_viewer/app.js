@@ -31,13 +31,14 @@ function showProgress() {
 function drawPanorama(image, boundary) {
   canvas.width = image.naturalWidth;
   canvas.height = image.naturalHeight;
+  context.drawImage(image, 0, 0);
+  if (!boundary) return;
   const scaleX = canvas.width / 360;
   const scaleY = canvas.height / 180;
   const line = (x1, y1, x2, y2) => {
     context.moveTo(x1 * scaleX, y1 * scaleY);
     context.lineTo(x2 * scaleX, y2 * scaleY);
   };
-  context.drawImage(image, 0, 0);
   context.beginPath();
   boundary.segments.forEach(segment => line(...segment));
   const [x, y] = boundary.center;
@@ -212,6 +213,7 @@ async function init() {
     const response = await fetch("/api/data");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     data = await response.json();
+    if (data.training) return initTrain(data);
     showStats(data.stats);
     if (!data.samples.length) {
       byId("startup").textContent = "没有找到与 image_path 匹配的本地 BFOV 样本。";
@@ -236,4 +238,4 @@ async function init() {
   }
 }
 
-init();
+document.addEventListener("DOMContentLoaded", init);

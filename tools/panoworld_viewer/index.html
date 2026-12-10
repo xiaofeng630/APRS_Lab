@@ -6,15 +6,29 @@
   <title>PanoWorld · 标注复核</title>
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
+  <script defer src="/train.js"></script>
 </head>
 <body>
   <header class="top">
     <a class="brand" href="/">PanoWorld <span>标注复核</span></a>
-    <a href="#stats">完整测试集统计 ↓</a>
+    <a id="stats-link" href="#stats">完整测试集统计 ↓</a>
   </header>
   <main>
     <p id="startup" role="status">正在读取样本…</p>
     <section id="viewer" hidden aria-label="样本复核">
+      <div id="train-filters" hidden aria-label="训练目标筛选">
+        <label>类别 <select id="train-category"></select></label>
+        <label>BFOV 最大边 <select id="train-size">
+          <option value="">全部尺寸</option><option value="small">&lt; 10°</option>
+          <option value="medium">10°–&lt;30°</option><option value="large">≥ 30°</option>
+        </select></label>
+        <label>标注质量 <select id="train-quality">
+          <option value="">全部质量</option><option value="eligible">入选</option>
+          <option value="high">重定位与语义置信度达标</option>
+          <option value="passed">重定位通过</option><option value="excluded">未入选</option>
+        </select></label>
+        <label>采集序列 <select id="train-sequence"></select></label>
+      </div>
       <div class="toolbar">
         <div class="navigation">
           <button id="prev" type="button">← 上一条</button>
@@ -23,12 +37,17 @@
         </div>
         <span id="progress" class="muted"></span>
       </div>
+      <div id="train-selection" class="toolbar" hidden>
+        <label>当前全景的目标 <select id="train-target"></select></label>
+        <span id="train-matches" class="muted"></span>
+      </div>
       <section class="target">
         <p class="tag">TARGET REF</p>
         <h1 id="description" lang="en"></h1>
         <dl class="metadata" id="metadata"></dl>
+        <p id="train-captions" hidden></p>
       </section>
-      <div class="views">
+      <div class="views" id="views">
         <figure>
           <figcaption><strong>ERP 全景</strong><span id="erp-info"></span></figcaption>
           <div class="stage erp">
@@ -37,7 +56,7 @@
           </div>
           <div class="caption"><span class="legend"><i></i> 目标 BFOV</span><span id="seam"></span></div>
         </figure>
-        <figure>
+        <figure id="test-view">
           <figcaption><strong>目标中心透视图</strong><span id="fov-size"></span></figcaption>
           <div class="stage perspective">
             <img id="perspective" alt="以目标 yaw 和 pitch 为中心的透视图" hidden>
@@ -48,6 +67,16 @@
             <button data-mode="camera" type="button" aria-pressed="false">实机小 FOV</button>
             <button data-mode="hos" type="button" aria-pressed="false">HOS 大 FOV</button>
           </div>
+        </figure>
+      </div>
+      <div id="train-views" hidden>
+        <figure>
+          <figcaption><strong>实机小 FOV</strong><span id="train-camera-info"></span></figcaption>
+          <div class="stage train-preview"><img id="train-camera" alt="实机小 FOV 透视图"><span id="train-camera-status" role="status"></span></div>
+        </figure>
+        <figure>
+          <figcaption><strong>HOS 大 FOV</strong><span>100° × 83.58°</span></figcaption>
+          <div class="stage train-preview"><img id="train-hos" alt="HOS 大 FOV 透视图"><span id="train-hos-status" role="status"></span></div>
         </figure>
       </div>
       <section class="review" aria-labelledby="review-heading">
@@ -67,6 +96,17 @@
         </form>
       </section>
       <p id="source-path" class="source"></p>
+    </section>
+    <section id="train-stats" hidden>
+      <h2>训练数据统计</h2>
+      <dl id="train-totals" class="totals"></dl>
+      <div class="stats-grid">
+        <div><h3>数据覆盖与重定位</h3><dl id="train-coverage"></dl></div>
+        <div><h3>BFOV 宽高分位数</h3><dl id="train-quantiles"></dl></div>
+        <div><h3>目标类别</h3><dl id="train-categories"></dl></div>
+      </div>
+      <details><summary>各采集序列的帧数</summary><dl id="train-sequences" class="sequence-stats"></dl></details>
+      <p><a href="/api/stats">完整统计 JSON</a></p>
     </section>
     <section id="stats" hidden>
       <h2>完整测试集统计</h2>

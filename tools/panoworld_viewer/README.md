@@ -23,3 +23,34 @@ python -m tools.panoworld_viewer --dataset /home/xiaofeng/datasets/PanoWorld_sam
 ```
 
 全景数同时给出发布文件 `image_path`、场景 `scene_id` 和全景源文件 `original_image_path` 三种去重口径。全量统计含有派生视角。BFOV 尺寸与两种相机 FOV 的比较按标注宽、高分别做阈值判断。
+
+## 训练数据整理与浏览
+
+沿用已安装 NumPy、OpenCV 和 Pillow 的 `qwen_vl` 环境。在 APRS_Lab 根目录运行：
+
+```bash
+python -m tools.panoworld_viewer.prepare_train --dataset /home/xiaofeng/datasets/PanoWorld_train
+python -m tools.panoworld_viewer --train --dataset /home/xiaofeng/datasets/PanoWorld_train --port 8777
+```
+
+打开 [http://127.0.0.1:8777](http://127.0.0.1:8777)。远端服务通过本机端口转发访问。浏览器可在全景上点击目标，或用下拉框切换。筛选选择至少有一个匹配目标的全景，同图完整目标列表仍可查看。小 FOV 用筛选时找到的取景方向，大 FOV 用原始 BFOV 中心。
+
+脚本扫描本地的 `images/outdoor-*.tar` 和 `metadata/outdoor-*.jsonl.gz`。解包到 `images/outdoor/`，保留 TAR。匹配时验证发布名、原图文件名、`scene_id` 及可用的元数据编号。序列 ID 来自原文件名中的 UUID，`frame_number` 是采样帧的原编号。统计帧数为本地可用帧数。
+
+### 输出
+
+所有输出保存在数据根目录的 `aprs_train/`，路径字段相对于数据根目录。
+
+- `panoramas.jsonl` 每图一条，保留全部已匹配的 `entities`，包括原始 Mask、标注和重定位信息。
+- `tasks.jsonl` 每个入选目标一条，保留原始 BFOV、ERP BBox、Mask、描述和质量信息，并提供 APRS 使用的 `Description`、`Img_W/H`、`Box_X/Y/W/H` 和 `Box_Theta/Phi`。最后两项是实机参考视角。任务阶段无需初始 PT、轨迹或观测帧。
+- `screening.jsonl` 每个已匹配目标一条，含可见率、筛选结论及全部未入选原因。原因可重叠。
+- `stats.json` 完整统计，包括每序列的原始帧编号、全部类别、BFOV 直方图、质量分位和可见率。
+- `images.json` 和 `browser.jsonl` 为浏览器的图像和目标索引。
+
+### 筛选和坐标
+
+入选要求 `local_reground.passed`、可用的指代表达和简述、经核对的 mask、实机可见率 ≥80%、重定位一致性 IoU ≥0.90 及语义置信度 ≥0.80。描述检查使用字段完整性和通用标签规则；重定位、语义置信度来自发布数据，后续人工复核可判断表达是否唯一。
+
+`mask_rle` 按 COCO 非压缩 RLE 解码，列优先、首段是背景，`size` 为高、宽。用像素面积、半开 ERP BBox 与经纬方向交叉核对。发布 BBox 跨缝时右边界折回到图左；APRS 的 `bbox_xyxy` 以源图像素表示，跨缝右边界可超过图宽。yaw 从图心 0° 向右增加，pitch 向上增加，与 APRS 透视投影一致。
+
+实机可见率用 52.76° × 31.18° 针孔视锥检查掩码像素中心，并按纬度余弦加权。先测 BFOV 中心，再对低于 80% 的目标搜索中心附近和掩码质心附近的无滚转视角。候选方向用掩码采样排序，最佳候选用全掩码重新计算。达到阈值的计数对应已找到的可行取景。阈值以下的结果取决于搜索覆盖。
