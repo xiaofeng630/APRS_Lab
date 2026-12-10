@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PanoWorld · 标注复核</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/">PanoWorld <span>标注复核</span></a>
+    <a href="#stats">完整测试集统计 ↓</a>
+  </header>
+  <main>
+    <p id="startup" role="status">正在读取样本…</p>
+    <section id="viewer" hidden aria-label="样本复核">
+      <div class="toolbar">
+        <div class="navigation">
+          <button id="prev" type="button">← 上一条</button>
+          <button id="next" type="button">下一条 →</button>
+          <select id="sample" aria-label="跳转到样本"></select>
+        </div>
+        <span id="progress" class="muted"></span>
+      </div>
+      <section class="target">
+        <p class="tag">TARGET REF</p>
+        <h1 id="description" lang="en"></h1>
+        <dl class="metadata" id="metadata"></dl>
+      </section>
+      <div class="views">
+        <figure>
+          <figcaption><strong>ERP 全景</strong><span id="erp-info"></span></figcaption>
+          <div class="stage erp">
+            <canvas id="erp" role="img" aria-label="带目标范围和中心标记的 ERP 全景"></canvas>
+            <span id="erp-status" class="media-status" role="status"></span>
+          </div>
+          <div class="caption"><span class="legend"><i></i> 目标 BFOV</span><span id="seam"></span></div>
+        </figure>
+        <figure>
+          <figcaption><strong>目标中心透视图</strong><span id="fov-size"></span></figcaption>
+          <div class="stage perspective">
+            <img id="perspective" alt="以目标 yaw 和 pitch 为中心的透视图" hidden>
+            <span id="view-status" class="media-status" role="status"></span>
+          </div>
+          <div class="modes" id="modes" aria-label="透视图 FOV">
+            <button data-mode="target" type="button" aria-pressed="true">目标 BFOV</button>
+            <button data-mode="camera" type="button" aria-pressed="false">实机小 FOV</button>
+            <button data-mode="hos" type="button" aria-pressed="false">HOS 大 FOV</button>
+          </div>
+        </figure>
+      </div>
+      <section class="review" aria-labelledby="review-heading">
+        <h2 id="review-heading">人工复核</h2>
+        <form id="review">
+          <label>标注状态
+            <select id="verdict">
+              <option value="">待复核</option>
+              <option value="accurate">准确</option>
+              <option value="inaccurate">不准确</option>
+              <option value="uncertain">不确定</option>
+            </select>
+          </label>
+          <label>备注（可选）<input id="note" maxlength="2000" placeholder="记录目标或边界的问题"></label>
+          <button id="save" type="submit">保存记录</button>
+          <p id="save-status" role="status"></p>
+        </form>
+      </section>
+      <p id="source-path" class="source"></p>
+    </section>
+    <section id="stats" hidden>
+      <h2>完整测试集统计</h2>
+      <div id="totals" class="totals"></div>
+      <div class="stats-grid">
+        <div><h3>各 task_id 样本数</h3><dl id="tasks"></dl></div>
+        <div><h3>全景去重口径</h3><dl id="panoramas"></dl></div>
+        <div><h3>BFOV 角度尺寸</h3><dl id="quantiles"></dl><p id="exceeds" class="muted"></p></div>
+      </div>
+      <h3>目标宽高分布（°）</h3>
+      <div id="histogram"></div>
+    </section>
+  </main>
+</body>
+</html>
