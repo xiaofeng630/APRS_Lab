@@ -31,6 +31,7 @@ VIEWS = {"exp006": "SmallFOV", "exp007": "LargeFOV"}
 SERVED = {model: f"aprs-{model}" for model in VIEWS}
 GENERATION = {"temperature": 0.0, "top_p": 1.0, "max_tokens": 64}
 THRESHOLD = 0.8
+CR_STEP_LIMIT = 10
 
 
 def load_tasks(root, limit):
@@ -118,10 +119,12 @@ def review_track(doc, camera, box):
     observations = doc["observations"]
     repeated = observations[1:]
     end = doc["end_reason"]
+    decisions = len(doc["steps"])
     metrics = {
         "success": None, "detected": None, "wrong_stop": None, "fits_fov": None,
+        "search_completed": end == "model_stop" and decisions < CR_STEP_LIMIT,
         "final_visible_fraction": None, "final_fully_in_frame": None, "first_detection_frame": None,
-        "decisions": len(doc["steps"]), "final_coverage": observations[-1]["coverage"],
+        "decisions": decisions, "final_coverage": observations[-1]["coverage"],
         "repeat_pixels": sum(o["repeat_pixels"] for o in repeated),
         "move_view_pixels": sum(o["view_pixels"] for o in repeated),
         "inference_seconds": sum(s["inference_seconds"] for s in doc["steps"]),
@@ -175,8 +178,13 @@ def summarize(tracks, planned):
     scored_stops = sum(doc["end_reason"] == "model_stop" and doc["metrics"]["success"] is not None
                        for doc in tracks.values())
     successes = [m for m in metrics if m["success"]]
+    completed_searches = [m for m in metrics if m["search_completed"]]
     return {
         "planned": planned, "completed": len(metrics), "reviewed": reviewed,
+        "search_completions": len(completed_searches), "search_failures": len(metrics) - len(completed_searches),
+        "cr": ratio(len(completed_searches), planned) if len(metrics) == planned else None,
+        "mean_completed_steps": average(m["decisions"] for m in completed_searches),
+        "step_distribution": dict(sorted(Counter(m["decisions"] for m in metrics).items())),
         "stops": stops, "scored_stops": scored_stops, "successes": len(successes),
         "sr": ratio(len(successes), planned) if reviewed == planned else None,
         "tdr": ratio(sum(m["detected"] is True for m in metrics), planned) if reviewed == planned else None,
@@ -209,17 +217,26 @@ def load_boxes(path, tasks):
     return {name: records[name] for name in boxes}, boxes
 
 
-def publish(output, plan, completed, records):
-    pairs = dict(both_success=0, only_large=0, only_small=0, both_failed=0, pending=0)
-    outcomes = {(True, True): "both_success", (False, True): "only_large",
+def paired_outcomes(tasks, tracks, metric, both):
+    pairs = {both: 0, "only_large": 0, "only_small": 0, "both_failed": 0, "pending": 0}
+    outcomes = {(True, True): both, (False, True): "only_large",
                 (True, False): "only_small", (False, False): "both_failed"}
-    for name in plan["tasks"]:
-        results = tuple(completed[m].get(name, {}).get("metrics", {}).get("success") for m in VIEWS)
+    for name in tasks:
+        results = tuple(tracks[m].get(name, {}).get("metrics", {}).get(metric) for m in VIEWS)
         pairs[outcomes.get(results, "pending")] += 1
-    report = {"max_steps": plan["max_steps"], "annotations": len(records), "paired": pairs, "summaries": {
-        model: summarize(tracks, len(plan["tasks"])) for model, tracks in completed.items()
-    }, "results": {model: {name: doc["metrics"] for name, doc in tracks.items()}
-                   for model, tracks in completed.items()}}
+    return pairs
+
+
+def publish(output, plan, completed, records):
+    tasks = plan["tasks"]
+    report = {
+        "max_steps": plan["max_steps"], "annotations": len(records), "cr_step_limit": CR_STEP_LIMIT,
+        "paired": paired_outcomes(tasks, completed, "success", "both_success"),
+        "paired_completion": paired_outcomes(tasks, completed, "search_completed", "both_completed"),
+        "summaries": {model: summarize(tracks, len(tasks)) for model, tracks in completed.items()},
+        "results": {model: {name: doc["metrics"] for name, doc in tracks.items()}
+                    for model, tracks in completed.items()},
+    }
     write_json(output / "summary.json", report)
     tasks = {name: {**task, "review_image": f"panoramas/{task['panorama']['sha256']}.jpg"}
              for name, task in plan["tasks"].items()}
@@ -272,9 +289,9 @@ def run(args):
                 result = output / model / name / "trajectory.json"
                 if result.exists():
                     doc = read_json(result)
-                    if doc["end_reason"] != "api_error":
-                        review_track(doc, plan["cameras"][model], boxes.get(name))
-                        tracks[name] = doc
+                    box = None if doc["end_reason"] == "api_error" else boxes.get(name)
+                    review_track(doc, plan["cameras"][model], box)
+                    tracks[name] = doc
         if not args.review_only:
             (output / "panoramas").mkdir(exist_ok=True)
             for task in plan["tasks"].values():
@@ -290,7 +307,7 @@ def run(args):
             return
         cv2.setNumThreads(1)
         for model, tracks in completed.items():
-            missing = [name for name in plan["tasks"] if name not in tracks]
+            missing = [name for name in plan["tasks"] if tracks.get(name, {}).get("end_reason") in (None, "api_error")]
             if not missing:
                 continue
             connection = {"base_url": plan["base_url"], "served_model": plan["models"][model]}

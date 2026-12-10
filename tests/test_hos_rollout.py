@@ -7,12 +7,39 @@ from PIL import Image
 
 from data_builder.aprs_visibility import box_angles
 from data_builder.hos_fov_pilot import CAMERAS, ERP_SIZE
-from evaluation.hos_rollout import review_track, run_track
+from evaluation.hos_rollout import paired_outcomes, review_track, run_track, summarize
 from memory.projection import erp_to_perspective
 from models.inference import Inference, parse_action
 
 
 class HOSRolloutTests(unittest.TestCase):
+    def test_completion_rate_uses_early_stop_without_target_annotations(self):
+        tracks = {}
+        for i, (reason, decisions) in enumerate(
+            [("model_stop", 9), ("model_stop", 10), ("step_limit", 10), ("invalid_action", 2), ("api_error", 1)]
+        ):
+            doc = {
+                "observations": [{"coverage": 0.02}],
+                "steps": [{"inference_seconds": 0.1}] * decisions,
+                "end_reason": reason,
+            }
+            review_track(doc, CAMERAS["SmallFOV"], None)
+            tracks[str(i)] = doc
+
+        summary = summarize(tracks, 5)
+        self.assertEqual(summary["search_completions"], 1)
+        self.assertEqual(summary["search_failures"], 4)
+        self.assertEqual(summary["cr"], 0.2)
+        self.assertEqual(summary["mean_completed_steps"], 9)
+        self.assertEqual(summary["step_distribution"], {1: 1, 2: 1, 9: 1, 10: 2})
+        self.assertIsNone(summary["sr"])
+        self.assertIsNone(summary["tdr"])
+        self.assertIsNone(summarize(tracks, 6)["cr"])
+
+        large = {**tracks, "0": tracks["1"], "1": tracks["0"]}
+        pairs = paired_outcomes(tracks, {"exp007": large, "exp006": tracks}, "search_completed", "both_completed")
+        self.assertEqual(pairs, {"both_completed": 0, "only_large": 1, "only_small": 1, "both_failed": 3, "pending": 0})
+
     def test_move_renders_next_model_input_and_terminal_move_does_not_count_as_stop(self):
         camera = CAMERAS["SmallFOV"]
         panorama = np.random.default_rng(7).integers(0, 256, (128, 256, 3), dtype=np.uint8)
