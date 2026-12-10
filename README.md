@@ -109,6 +109,19 @@ python -m evaluation.dog_rollout
 用 `--sample sample_000101 --output <新目录>` 可试跑单个目标。
 要用同一起点对照基座，可在新的输出目录中通过 `--models exp004 base4b` 运行两个模型。
 
+### HOS 双 FOV 试样
+
+从官方 `hos_sft_panorama/<scene>/sft.json` 读取目标描述、逐步朝向和原始动作，直接从同场景全景图渲染。固定试样为 `hos_100_0`、`hos_156_0`、`hos_29_0`、`hos_86_0` 和 `hos_24_3`，覆盖半圈转动、上下俯仰、回访和初始视角直接 STOP。
+
+```bash
+conda activate qwen_vl
+python -m data_builder.hos_fov_pilot
+```
+
+默认在 `/home/xiaofeng/datasets` 下新建 `HOS_SFT_LargeFOV`、`HOS_SFT_SmallFOV` 和 `HOS_SFT_FOV_Pilot_Review`。可用 `--output-parent` 指定另一个已存在的父目录。两组共用同一份 20 条 ShareGPT 试样清单和动作标签，图像路径相对于各自数据集目录。审核目录的 `index.html` 并排显示两种 RGB 和 EgoSphere，`pilot_report.json` 保存官方动作、原始推理、姿态和逐步验证。样本沿用官方 SFT 发布的 `train` 标记，报告中的 `prior_project_split` 表示本地历史划分。
+
+大 FOV 采用官方渲染器的 100° HFOV，并按官方 SFT 裁图的 960×720 画幅得到 83.581657° VFOV。小 FOV 使用实机的 52.76° HFOV、31.18° VFOV，按针孔模型选取 960×540 栅格。两组 EgoSphere 都采用 Dog v2 的 1920×960、初始 yaw 居中、30° 网格、历史箭头和当前准星。未观测的底图像素为黑色，叠加层可以跨过空白。试样中的 STOP 沿用原始提交姿态，目标可见率需要独立目标位置或框标注。
+
 ### HOS 离线评估
 
 ```bash
