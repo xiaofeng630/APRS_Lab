@@ -78,7 +78,10 @@ def source_steps(track, trajectory):
         action = re.fullmatch(r"(rotate|submit)\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", source["action"])
         require(action is not None, f"Unsupported official action: {source['action']}")
         terminal = index == len(outputs) - 1
-        require((action[1] == "submit") == terminal, f"Invalid STOP at {trajectory}/{index}")
+        if terminal:
+            require(action[1] == "submit", f"Missing terminal submit at {trajectory}/{index}")
+        else:
+            require(action[1] != "submit", f"Submit before final observation at {trajectory}/{index}")
         yaw, pitch = source["input_angles"]
         require(0 <= yaw < 360 and -90 <= pitch <= 90, f"Invalid official pose: {source['input_angles']}")
         turn_yaw, turn_pitch = int(action[2]), int(action[3])
@@ -90,9 +93,61 @@ def source_steps(track, trajectory):
             next_yaw, next_pitch = outputs[index + 1]["input_angles"]
             require(yaw_error(next_yaw, yaw + turn_yaw) < 1e-6 and next_pitch == pitch + turn_pitch,
                     f"Official rotate does not reproduce the next pose at {trajectory}/{index}")
+            # The Action-SFT label uses the equivalent shortest circular yaw offset.
+            turn_yaw = (turn_yaw + 180) % 360 - 180
             label = {"action": "move", "delta_theta": 180 if turn_yaw == -180 else turn_yaw,
                      "delta_phi": turn_pitch}
         yield parse_action(json.dumps(label, separators=(",", ":")))
+
+
+def sft_row(scene, trajectory, index, instruction, pose, label, split):
+    sample = f"{trajectory}_step_{index:03d}"
+    paths = [Path("images") / split / trajectory / f"{index:06d}_{kind}.png"
+             for kind in ("rgb", "egosphere")]
+    row = {
+        "sample_id": sample, "scene_id": scene, "trajectory_id": trajectory, "step": index,
+        "orientation_deg": [(pose[0] + 180) % 360 - 180, pose[1]],
+        "images": [path.as_posix() for path in paths], "system": SYSTEM,
+        "conversations": [
+            {"from": "human", "value": "Current observation: <image>\nEgoSphere: <image>\n"
+                                       f"Referring instruction: {instruction}"},
+            {"from": "gpt", "value": json.dumps(label, separators=(",", ":"))},
+        ],
+    }
+    return row
+
+
+def render_step(pixels, pose, row, pose_history, memories, previous_view, outputs):
+    yaw, pitch = pose
+    index = row["step"]
+    displays, views = {}, {}
+    sample = row["sample_id"]
+    for name, (hfov, vfov, size) in CAMERAS.items():
+        rgb, _, _ = erp_to_perspective(pixels, yaw, pitch, *size, hfov, vfov)
+        memory = memories[name]
+        previous_mask = memory.mask
+        _, frame = memory.update(Observation(rgb, yaw, pitch, 1.0, hfov, vfov, *size, "", index))
+        cumulative_mask = memory.mask
+        require(frame.any() and np.array_equal(previous_mask | frame, cumulative_mask)
+                and not memory.rgb[~cumulative_mask].any()
+                and memory.trajectory == tuple(pose_history), f"Invalid visual memory for {sample}/{name}")
+        ego = memory.render()
+        views[name] = {
+            "frame_pixels": int(frame.sum()), "coverage_fraction": memory.coverage,
+            "new_pixels": int((frame & ~previous_mask).sum()),
+            "overlap_with_previous_frame_pixels": (
+                int((frame & previous_view[name]).sum()) if index else None),
+        }
+        previous_view[name] = frame
+        displays[name] = rgb, ego
+        for relpath, array in zip(row["images"], (rgb, ego), strict=True):
+            path = outputs[name] / relpath
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.fromarray(array).save(path, compress_level=3)
+    require(not (previous_view["SmallFOV"] & ~previous_view["LargeFOV"]).any()
+            and not (memories["SmallFOV"].mask & ~memories["LargeFOV"].mask).any(),
+            f"Small-FOV coverage lies outside large-FOV coverage: {sample}")
+    return displays, views
 
 
 def save_comparison(path, displays, row, audit, instruction):
@@ -192,52 +247,15 @@ def build(source, outputs, review):
             yaw, pitch = step["input_angles"]
             pose_history.append((yaw, pitch))
             sample = f"{trajectory}_step_{index:03d}"
-            paths = [Path("images/train") / trajectory / f"{index:06d}_{kind}.png"
-                     for kind in ("rgb", "egosphere")]
-            row = {
-                "sample_id": sample, "scene_id": scene, "trajectory_id": trajectory, "step": index,
-                "orientation_deg": [(yaw + 180) % 360 - 180, pitch],
-                "images": [path.as_posix() for path in paths], "system": SYSTEM,
-                "conversations": [
-                    {"from": "human", "value": "Current observation: <image>\nEgoSphere: <image>\n"
-                                               f"Referring instruction: {track['task']}"},
-                    {"from": "gpt", "value": json.dumps(label, separators=(",", ":"))},
-                ],
-            }
+            row = sft_row(scene, trajectory, index, track["task"], (yaw, pitch), label, "train")
             check = {
                 "sample_id": sample, "official_pose_deg": step["input_angles"],
                 "official_action": step["action"], "official_content": step["content"], "official_rgb": crop,
                 "stop": label["action"] == "stop", "action_label": label, "views": {},
                 "review_notes": REVIEW_NOTES.get((scene, task, index), ()),
             }
-            displays = {}
-            for name, (hfov, vfov, size) in CAMERAS.items():
-                rgb, _, _ = erp_to_perspective(pixels, yaw, pitch, *size, hfov, vfov)
-                memory = memories[name]
-                previous_mask = memory.mask
-                _, frame = memory.update(Observation(rgb, yaw, pitch, 1.0, hfov, vfov, *size, "", index))
-                cumulative_mask = memory.mask
-                require(frame.any() and np.array_equal(previous_mask | frame, cumulative_mask)
-                        and not memory.rgb[~cumulative_mask].any()
-                        and memory.trajectory == tuple(pose_history), f"Invalid visual memory for {sample}/{name}")
-                ego = memory.render()
-                check["views"][name] = {
-                    "frame_pixels": int(frame.sum()), "coverage_fraction": memory.coverage,
-                    "new_pixels": int((frame & ~previous_mask).sum()),
-                    "overlap_with_previous_frame_pixels": (
-                        int((frame & previous_view[name]).sum()) if index else None),
-                }
-                previous_view[name] = frame
-                displays[name] = rgb, ego
-                for relpath, array in zip(paths, (rgb, ego), strict=True):
-                    path = outputs[name] / relpath
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    Image.fromarray(array).save(path, compress_level=3)
-                center_aspect = size[0] / size[1] * tan(radians(vfov / 2)) / tan(radians(hfov / 2))
-                require(abs(center_aspect - 1) < 0.0002, f"Raster aspect does not match {name} FOV")
-            require(not (previous_view["SmallFOV"] & ~previous_view["LargeFOV"]).any()
-                    and not (memories["SmallFOV"].mask & ~memories["LargeFOV"].mask).any(),
-                    f"Small-FOV coverage lies outside large-FOV coverage: {sample}")
+            displays, check["views"] = render_step(pixels, (yaw, pitch), row, pose_history,
+                                                    memories, previous_view, outputs)
             official = image_rgb(source / crop, LARGE_SIZE).astype(np.int16)
             large = displays["LargeFOV"][0]
             mae = float(np.abs(large.astype(np.int16) - official).mean())

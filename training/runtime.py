@@ -7,6 +7,7 @@ from copy import deepcopy
 from configs.paths import ROOT, image_path
 
 LORA_200_CONFIGS = ("train_action_200", "train_spatial_200")
+HOS_FOV_LORA_CONFIGS = ("hos_large_fov_lora", "hos_small_fov_lora")
 EXP001_CONFIG = "exp001_qwen3vl2b_hos_lora_r64"
 EXP003_CONFIG = "exp003_qwen3vl4b_hos_lora"
 EXP004_CONFIG = "exp004_qwen3vl4b_dog_lora"
@@ -42,6 +43,8 @@ def load_config(name):
 
     config = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
     parent = {EXP003_CONFIG: EXP001_CONFIG, EXP004_CONFIG: EXP003_CONFIG, EXP005_CONFIG: EXP004_CONFIG}.get(name)
+    if name in HOS_FOV_LORA_CONFIGS:
+        parent = "lora"
     if parent:
         config = {**load_config(parent), **config}
     for field in ("dataset_dir", "output_dir"):

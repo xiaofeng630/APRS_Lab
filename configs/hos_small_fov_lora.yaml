@@ -1,0 +1,2 @@
+dataset_dir: /home/xiaofeng/datasets/HOS_SFT_SmallFOV
+output_dir: outputs/training/hos_small_fov_lora

@@ -122,6 +122,19 @@ python -m data_builder.hos_fov_pilot
 
 大 FOV 采用官方渲染器的 100° HFOV，并按官方 SFT 裁图的 960×720 画幅得到 83.581657° VFOV。小 FOV 使用实机的 52.76° HFOV、31.18° VFOV，按针孔模型选取 960×540 栅格。两组 EgoSphere 都采用 Dog v2 的 1920×960、初始 yaw 居中、30° 网格、历史箭头和当前准星。未观测的底图像素为黑色，叠加层可以跨过空白。试样中的 STOP 沿用原始提交姿态，目标可见率需要独立目标位置或框标注。
 
+### HOS 双 FOV 完整数据
+
+```bash
+conda activate qwen_vl
+python -m data_builder.hos_fov
+```
+
+正式数据沿用试样几何和叠加配置。构建器遍历官方轨迹，优先复用现有 HOS 场景划分，否则按解码后相同的全景图分组，用种子 42 做 80%/10%/10% 划分。完成配对验证后发布到上述两个数据集目录，原试样和对照图会归档到同级的 `HOS_SFT_FOV_Pilot_Archive`。需要重新生成时，使用 `--output-parent` 指向另一个已存在的父目录。
+
+每套包含 `hos_{train,val,test}.jsonl`、`dataset_info.json`、对应的 `trajectories/{train,val,test}.jsonl`、`rejected_trajectories.jsonl` 和 `statistics.json`。轨迹元数据保留原始全景图路径及哈希、目标描述、初始和逐步姿态、官方动作及原始推理。训练清单只监督 MOVE 和 STOP 的 JSON 动作。超出最短角度范围的官方环形 yaw 转动编码成到达同一记录姿态的最短等价角，原始动作仍记录在元数据中。覆盖率基于叠加前的有效像素掩码，报告包含逐步均值和各轨迹末步均值。
+
+现有 BF16 LoRA 入口可选 `python -m training.train_lora --config hos_large_fov_lora` 或 `--config hos_small_fov_lora`。两项继承同一个 `lora` 配置，各自使用独立的训练输出目录。
+
 ### HOS 离线评估
 
 ```bash
