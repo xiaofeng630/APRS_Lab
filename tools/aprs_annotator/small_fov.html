@@ -17,8 +17,17 @@
     #mode { margin-left: auto; align-self: center; }
     #egosphere { cursor: crosshair; user-select: none; touch-action: manipulation; }
     #egosphere[aria-disabled="true"] { cursor: default; }
+    .egosphere { position: relative; }
+    #ego-navigation { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .navigation { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 6px 12px; }
+    #compass { width: 148px; height: 124px; }
+    .navigation-controls { flex: 1 1 240px; }
+    .turns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+    .turns button { padding: 5px 8px; font-size: .85rem; }
+    #candidate { padding: 0 12px 10px; min-height: 2.6em; color: #b6e8dc; font-variant-numeric: tabular-nums; }
     @media (max-width: 790px) { .views { grid-template-columns: minmax(0, 1fr); } }
   </style>
+  <script src="/navigation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -61,7 +70,23 @@
       </section>
       <section class="panel">
         <div class="panel-heading"><h2>编号 EgoSphere</h2><span class="hint">点击选择下一视角</span></div>
-        <div class="frame egosphere"><img id="egosphere" alt="带访问编号的视觉记忆" draggable="false"></div>
+        <div class="frame egosphere">
+          <img id="egosphere" alt="带访问编号的视觉记忆" draggable="false">
+          <canvas id="ego-navigation" aria-hidden="true"></canvas>
+        </div>
+        <div class="navigation">
+          <canvas id="compass" role="img" aria-label="相机俯视方向盘"></canvas>
+          <div class="navigation-controls">
+            <h2>相机俯视方向盘</h2>
+            <p id="compass-heading" class="hint"></p>
+            <div class="turns">
+              <button type="button" data-turn="-90" aria-keyshortcuts="A">左转 90° · A</button>
+              <button type="button" data-turn="90" aria-keyshortcuts="D">右转 90° · D</button>
+              <button type="button" data-turn="180" aria-keyshortcuts="B">掉头 180° · B</button>
+            </div>
+          </div>
+        </div>
+        <p id="candidate" class="hint">悬停预览吸附后的姿态和下一步视野</p>
       </section>
     </div>
     <div class="actions">
@@ -69,6 +94,16 @@
       <button id="restart">重新开始</button>
       <button id="skip">跳过</button>
       <button id="edit">编辑轨迹</button>
+      <label>搜索意图（可选）
+        <select id="search-intent">
+          <option value="">留空</option>
+          <option value="spatial">spatial · 空间关系</option>
+          <option value="semantic">semantic · 语义线索</option>
+          <option value="explore">explore · 探索</option>
+          <option value="refine">refine · 微调</option>
+          <option value="stop">stop · 停止</option>
+        </select>
+      </label>
       <button id="stop" class="stop">STOP</button>
       <button id="save" class="primary">保存并进入下一条</button>
       <span id="mode"></span>

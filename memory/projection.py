@@ -14,16 +14,20 @@ def erp_pixel_to_angles(x, y, width, height):
     return (x % width) * 360 / width - 180, 90 - y * 180 / height
 
 
+def perspective_angles(x, y, yaw, pitch):
+    """Map pinhole rays (x right, y down, z=1) to longitude and latitude in radians."""
+    yaw, pitch = map(math.radians, (yaw, pitch))
+    forward = math.cos(pitch) + y * math.sin(pitch)
+    up = math.sin(pitch) - y * math.cos(pitch)
+    return yaw + np.arctan2(x, forward), np.arctan2(up, np.hypot(x, forward))
+
+
 def erp_to_perspective(panorama, yaw, pitch, width, height, hfov, vfov):
     """采样左缘为 -180° 的 APRS 全景图，返回 RGB 及源像素坐标。"""
     src_h, src_w = panorama.shape[:2]
     x = (2 * (np.arange(width) + 0.5) / width - 1) * math.tan(math.radians(hfov / 2))
     y = (2 * (np.arange(height)[:, None] + 0.5) / height - 1) * math.tan(math.radians(vfov / 2))
-    yaw, pitch = map(math.radians, (yaw, pitch))
-    forward = math.cos(pitch) + y * math.sin(pitch)
-    up = math.sin(pitch) - y * math.cos(pitch)
-    lon = yaw + np.arctan2(x, forward)
-    lat = np.arctan2(up, np.hypot(x, forward))
+    lon, lat = perspective_angles(x, y, yaw, pitch)
 
     map_x = ((lon / math.tau + 0.5) * src_w - 0.5).astype(np.float32)
     map_y = np.clip((0.5 - lat / np.pi) * src_h - 0.5, 0, src_h - 1).astype(np.float32)

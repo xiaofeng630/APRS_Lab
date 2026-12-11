@@ -13,7 +13,12 @@ from PIL import Image
 
 from tools.aprs_annotator.geometry import box_visibility, pose
 from tools.aprs_annotator.session import write_json
-from tools.aprs_annotator.small_fov_catalog import click_move, reachable_pose
+from tools.aprs_annotator.small_fov_catalog import (
+    camera_move,
+    click_move,
+    fov_outline,
+    reachable_pose,
+)
 from tools.aprs_annotator.small_fov_layout import (
     LEGACY_IMAGES,
     record_path,
@@ -31,6 +36,21 @@ class SmallFOVTests(unittest.TestCase):
         action, stationary = click_move(after, 0.54, 0, 177.4)
         self.assertEqual((action["delta_theta"], action["delta_phi"]), (0, 0))
         self.assertEqual(stationary, after)
+
+    def test_quick_turns_and_erp_outline(self):
+        current = pose(175, 12)
+        for turn, yaw in ((-90, 85), (90, -95), (180, -5)):
+            action, location = camera_move(current, {"turn": turn}, current["yaw_deg"])
+            self.assertEqual(action, {"action": "move", "delta_theta": turn, "delta_phi": 0})
+            self.assertEqual(location, pose(yaw, 12))
+        with self.assertRaises(ValueError):
+            camera_move(current, {"turn": 45}, 175)
+        outline = np.array(fov_outline(pose(-5, 0), 175))
+        self.assertTrue(np.array_equal(outline[0], outline[-1]))
+        self.assertTrue(np.any(outline[:, 0] < 0.075) and np.any(outline[:, 0] > 0.925))
+        self.assertFalse(np.any(np.abs(outline[:, 0] - 0.5) < 0.4))
+        pole = np.array(fov_outline(pose(175, 90), 175))
+        self.assertTrue(np.all((pole[:, 1] >= 0) & (pole[:, 1] < 0.2)))
 
     def test_stop_persistence_and_export(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -70,18 +90,33 @@ class SmallFOVTests(unittest.TestCase):
                 session.image("target_view", session.revision)
             self.assertTrue(apply("open", id=active["id"])["assistance"])
             first = session.image("egosphere", session.revision)
-            apply("move", u=0, v=0.53)
+            before_preview = session.state()
+            record_bytes = (output / record_path(session.task_id)).read_bytes()
+            preview = session.apply({"operation": "preview", "revision": session.revision, "u": 0, "v": 0.53})
+            self.assertEqual(session.state(), before_preview)
+            self.assertEqual((output / record_path(session.task_id)).read_bytes(), record_bytes)
+            self.assertEqual(session.image("egosphere", before_preview["revision"]), first)
+            with self.assertRaises(ValueError):
+                apply("move", turn=180, search_intent="unknown")
+            moved = apply("move", turn=180, search_intent="spatial")
+            self.assertEqual(moved["pose"], preview["pose"])
+            self.assertEqual(moved["timeline"][0]["action"], preview["action"])
+            self.assertEqual(moved["timeline"][0]["search_intent"], "spatial")
             seam = np.asarray(Image.open(BytesIO(session.image("egosphere", session.revision))))
             # The crosshair centered at x=0 must remain visible at the right edge.
             red = [255, 67, 76]
             self.assertTrue(np.any(np.all(seam[:, :4] == red, axis=-1)))
             self.assertTrue(np.any(np.all(seam[:, -4:] == red, axis=-1)))
-            self.assertFalse(apply("stop")["stop"]["passed"])
-            apply("undo")
+            failed = apply("stop", search_intent="stop")
+            self.assertFalse(failed["stop"]["passed"])
+            self.assertEqual(failed["timeline"][-1]["search_intent"], "stop")
+            self.assertIsNone(apply("undo")["timeline"][-1]["search_intent"])
             apply("move", u=0.5, v=0.53)
             repeated = session.image("egosphere", session.revision)
             self.assertNotEqual(repeated, first)
             session = SmallFOVSession(source, output)
+            self.assertEqual(session.state()["active"]["timeline"][0]["search_intent"], "spatial")
+            self.assertIsNone(session.state()["active"]["timeline"][1]["search_intent"])
             self.assertIsNone(session.state()["active"]["description_zh"])
             self.assertTrue(session.state()["active"]["assistance"])
             self.assertEqual(session.image("egosphere", session.revision), repeated)

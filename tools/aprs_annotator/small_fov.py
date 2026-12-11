@@ -17,6 +17,7 @@ class SmallFOVHandler(Handler):
     static: ClassVar = {
         "/": ("small_fov.html", "text/html; charset=utf-8"),
         "/app.js": ("small_fov.js", "text/javascript; charset=utf-8"),
+        "/navigation.js": ("small_fov_navigation.js", "text/javascript; charset=utf-8"),
         "/style.css": ("style.css", "text/css; charset=utf-8"),
     }
 

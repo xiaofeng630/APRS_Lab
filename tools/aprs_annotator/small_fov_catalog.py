@@ -11,6 +11,7 @@ import pyarrow.parquet as pq
 
 from camera.hikvision import pan_delta
 from data_builder.aprs_visibility import EPS, box_angles, frame_margin
+from memory.projection import perspective_angles
 
 from .geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility, move_to, pose
 from .session import write_json
@@ -23,6 +24,7 @@ ACTION_SPACE = (tuple(range(-165, 181, STEP)), tuple(range(-180, 181, STEP)))
 CAMERA = {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
           "egosphere_size": list(ERP_SIZE)}
 DIRECTORIES = ("panoramas", "tasks", "sft", "metadata")
+QUICK_TURNS = (-90, 90, 180)
 
 
 def click_move(current, u, v, initial_yaw):
@@ -31,6 +33,28 @@ def click_move(current, u, v, initial_yaw):
         raise ValueError("点击坐标必须在 EgoSphere 内")
     world_u = (u + initial_yaw / 360) % 1
     return move_to(current, world_u, v, ACTION_SPACE)[1:]
+
+
+def camera_move(current, body, initial_yaw):
+    if "turn" not in body:
+        return click_move(current, body.get("u"), body.get("v"), initial_yaw)
+    turn = body["turn"]
+    if type(turn) is not int or turn not in QUICK_TURNS:
+        raise ValueError("快捷旋转仅支持 −90°、+90° 和 180°")
+    return ({"action": "move", "delta_theta": turn, "delta_phi": 0},
+            pose(pan_delta(current["yaw_deg"] + turn, 0), current["pitch_deg"]))
+
+
+def fov_outline(orientation, initial_yaw):
+    """Project each edge of the candidate sensor onto the initial-centered ERP."""
+    t = np.linspace(-1, 1, 49)
+    one = np.ones_like(t)
+    x = np.concatenate((t, one[1:], -t[1:], -one[1:]))
+    y = np.concatenate((-one, t[1:], one[1:], -t[1:]))
+    lon, lat = perspective_angles(x * math.tan(math.radians(HFOV / 2)),
+                                 y * math.tan(math.radians(VFOV / 2)),
+                                 orientation["yaw_deg"] - initial_yaw, orientation["pitch_deg"])
+    return np.column_stack(((lon / math.tau + 0.5) % 1, 0.5 - lat / math.pi)).round(7).tolist()
 
 
 def initial_pose(row):

@@ -15,13 +15,15 @@ from .small_fov_catalog import (
     CAMERA,
     DIRECTORIES,
     STOP_THRESHOLD,
+    camera_move,
     catalog,
-    click_move,
+    fov_outline,
     initial_pose,
     target_pose,
 )
 from .small_fov_layout import frame_path, migrate_layout, record_path, record_tracks
 
+SEARCH_INTENTS = ("spatial", "semantic", "explore", "refine", "stop")
 SYSTEM = (
     "You are a panoramic visual search agent using a small-FOV camera. "
     "Given the current RGB and numbered EgoSphere, return one JSON action. "
@@ -185,9 +187,18 @@ class SmallFOVSession:
                                "status": track["status"], "assisted": self.record["assisted"],
                                "assistance": self.assistance, "pose": track["frames"][-1]["pose"],
                                "steps": len(track["frames"]) - 1, "stop": stop,
-                               "timeline": [{"pose": frame["pose"], "action": frame["action"]}
+                               "timeline": [{"pose": frame["pose"], "action": frame["action"],
+                                             "search_intent": frame.get("search_intent")}
                                             for frame in track["frames"]]}
         return state
+
+    def preview_move(self, body):
+        if not self.task_id or self.track["status"] != "draft":
+            raise ValueError("当前轨迹状态不支持旋转预览")
+        first, current = self.track["frames"][0], self.track["frames"][-1]
+        initial_yaw = first["pose"]["yaw_deg"]
+        action, after = camera_move(current["pose"], body, initial_yaw)
+        return {"action": action, "pose": after, "outline": fov_outline(after, initial_yaw)}
 
     def image(self, kind, revision, step=None):
         if revision != self.revision:
@@ -214,6 +225,9 @@ class SmallFOVSession:
         last = frames[-1]
         orientation = last["pose"]
         current = track["status"]
+        intent = body.get("search_intent") if operation in ("move", "stop") else None
+        if intent not in (None, "", *SEARCH_INTENTS):
+            raise ValueError("无效的搜索意图")
         if operation == "assistance":
             if type(body.get("enabled")) is not bool:
                 raise ValueError("辅助模式状态无效")
@@ -229,12 +243,12 @@ class SmallFOVSession:
                 record["history"].append({**deepcopy(track), "assisted": record["assisted"]})
             track["status"] = "draft"
             last.pop("stop", None)
+            last.pop("search_intent", None)
             last["action"] = None
         elif current in ("completed", "skipped"):
             raise ValueError("请先打开编辑")
         elif operation == "move" and current == "draft":
-            action, after = click_move(orientation, body.get("u"), body.get("v"),
-                                       initial_pose(self.tasks[self.task_id])["yaw_deg"])
+            action, after = camera_move(orientation, body, frames[0]["pose"]["yaw_deg"])
             if action["delta_theta"] == action["delta_phi"] == 0:
                 self.notice = "点击吸附到当前朝向，步数保持原值。"
                 return
@@ -254,6 +268,7 @@ class SmallFOVSession:
             elif last["action"] is None and len(frames) > 1:
                 frames.pop()
             frames[-1].pop("stop", None)
+            frames[-1].pop("search_intent", None)
             frames[-1]["action"] = None
             track["status"] = "draft"
             self.replay(self.scene, frames)
@@ -269,6 +284,8 @@ class SmallFOVSession:
                 record["published"] = {**deepcopy(track), "assisted": record["assisted"]}
         else:
             raise ValueError("当前轨迹状态不支持此操作")
+        if intent:
+            last["search_intent"] = intent
         self.commit(self.task_id, record)
         if operation == "restart":
             self.assistance = True
@@ -280,6 +297,8 @@ class SmallFOVSession:
         if body.get("revision") != self.revision:
             raise StaleView("标注进度已更新，请重试")
         operation = body.get("operation")
+        if operation == "preview":
+            return self.preview_move(body)
         self.notice = ""
         try:
             if operation == "filter":

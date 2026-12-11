@@ -674,6 +674,13 @@ python -m tools.aprs_annotator.small_fov
 4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。打开或重新开始任务时自动展示辅助全景、目标框和官方目标视角，并记录 `assisted`。可点击「返回第一人称」收起辅助画面，任务会保留已使用辅助的记录。
 5. 用页面的「导出 ShareGPT」，或退出服务后运行 `python -m tools.aprs_annotator.small_fov --export`。导出采用 action-only，每步使用执行前的 RGB 和编号 EgoSphere；STOP 单独占一条。只导出已发布且 STOP 达标的轨迹，文件中带辅助标记。图像路径相对于 `sft/`，使用 LLaMA-Factory 时将 `dataset_dir` 指向该目录，`media_dir` 留空或同样指向该目录。
 
+### 方向辅助与搜索意图
+
+- 俯视方向盘以全景绝对 yaw 为刻度，`F/B/L/R` 对应相机的前、后、左、右。EgoSphere 上的 `FRONT/BACK/LEFT/RIGHT` 随视角更新，纵向引导线对应各方向的经度。回看时显示所选观测的方向。
+- 在 EgoSphere 上悬停时查看吸附后的绝对 yaw、pitch、相对旋转量以及下一步 FOV 轮廓。点击应用预览中的旋转。按 `A`、`D` 或 `B`，也可用方向盘旁的按钮，分别左转 90°、右转 90° 或掉头 180°。快捷旋转保持 pitch。
+- 可在旋转或 STOP 前选择 `spatial`、`semantic`、`explore`、`refine` 或 `stop`，也可留空。所选值写入对应帧的 `search_intent`，回看列表会显示该值。已有轨迹中缺少这个字段时按留空显示。
+- 方向和预览由相机姿态、FOV 及初始对齐方向计算。引导标记绘制在网页画布上，保存的 RGB、EgoSphere 和 ShareGPT 动作标签沿用原格式。
+
 ### 本地产物
 
 默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_v1`。

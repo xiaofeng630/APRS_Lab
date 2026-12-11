@@ -11,6 +11,12 @@ let state;
 let busy = false;
 let reviewing = false;
 let imagesReady = false;
+let preview;
+let previewPoint;
+let previewTimer;
+let previewRequest;
+const turnButtons = [...document.querySelectorAll("[data-turn]")];
+const previewHint = $("candidate").textContent;
 
 const signed = (angle) => angle > 0 ? `+${angle}°` : `${angle}°`;
 const angles = (pose) => `Yaw ${pose.yaw_deg.toFixed(2)}° · Pitch ${pose.pitch_deg.toFixed(2)}°`;
@@ -47,7 +53,10 @@ function controls() {
   $("save").disabled ||= status !== "ready" && status !== "failed";
   $("latest").disabled ||= !reviewing;
   $("timeline").disabled = busy;
-  $("egosphere").setAttribute("aria-disabled", String(busy || !imagesReady || reviewing || status !== "draft"));
+  const movementDisabled = busy || !imagesReady || reviewing || status !== "draft";
+  $("egosphere").setAttribute("aria-disabled", String(movementDisabled));
+  $("search-intent").disabled = movementDisabled;
+  for (const button of turnButtons) button.disabled = movementDisabled;
 }
 
 function loadImage(kind, step) {
@@ -65,6 +74,7 @@ async function showFrame(index) {
   $("pose").textContent = reviewing
     ? `${angles(active.timeline[index].pose)}（回看第 ${index + 1} 次观测）` : angles(active.pose);
   $("timeline").value = String(index);
+  clearPreview();
   controls();
   await Promise.all([loadImage("rgb", index), loadImage("egosphere", index)]);
   imagesReady = true;
@@ -72,6 +82,7 @@ async function showFrame(index) {
 
 async function render(next) {
   const selectedTask = $("task-list").value;
+  if (next.active?.id !== state?.active?.id) $("search-intent").value = "";
   state = next;
   const {active, filters, progress} = state;
   $("progress").textContent =
@@ -97,7 +108,8 @@ async function render(next) {
   $("mode").textContent = active.assistance ? "辅助标注" : active.assisted ? "第一人称 · 曾使用辅助" : "第一人称";
   $("assistance").textContent = active.assistance ? "返回第一人称" : "进入辅助标注";
   options($("timeline"), active.timeline.map((frame, i) =>
-    [String(i), `${i + 1} · ${angles(frame.pose)}${actionText(frame.action)}`]), String(active.steps));
+    [String(i), `${i + 1} · ${angles(frame.pose)}${actionText(frame.action)}`
+      + (frame.search_intent ? ` · ${frame.search_intent}` : "")]), String(active.steps));
 
   $("aids").hidden = !active.assistance;
   if (!active.assistance) {
@@ -108,21 +120,29 @@ async function render(next) {
     ? [loadImage("panorama"), loadImage("target_view")] : [])]);
 }
 
+function sendOperation(operation, params, signal) {
+  return fetch("/api/operation", {
+    method: "POST", headers: {"Content-Type": "application/json"}, signal,
+    body: JSON.stringify({revision: state.revision, operation, ...params}),
+  });
+}
+
 async function request(operation, params = {}) {
   if (busy) return;
   busy = true;
+  clearPreview();
   controls();
   try {
-    const response = operation ? await fetch("/api/operation", {
-      method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({revision: state.revision, operation, ...params}),
-    }) : await fetch("/api/state");
+    const response = operation ? await sendOperation(operation, params) : await fetch("/api/state");
     const result = await response.json();
     if (!response.ok) {
       if (response.status === 409 || response.status >= 500) {
         await render(await (await fetch("/api/state")).json());
       }
       throw new Error(result.error);
+    }
+    if (operation === "stop" || (operation === "move" && result.active.steps > state.active.steps)) {
+      $("search-intent").value = "";
     }
     await render(result);
   } catch (error) {
@@ -131,6 +151,73 @@ async function request(operation, params = {}) {
     busy = false;
     controls();
   }
+}
+
+function drawNavigation() {
+  const active = state?.active;
+  if (!active) return;
+  const selected = Number($("timeline").value);
+  const {yaw_deg: yaw} = active.timeline[selected].pose;
+  drawCompass($("compass"), yaw);
+  drawEgoNavigation($("ego-navigation"), yaw, active.timeline[0].pose.yaw_deg, preview?.outline);
+  $("compass-heading").textContent = `绝对 Yaw ${yaw.toFixed(2)}° · F 前 / B 后 / L 左 / R 右`;
+  $("candidate").textContent = preview
+    ? `候选 ${angles(preview.pose)} · 相对旋转 Yaw ${signed(preview.action.delta_theta)}`
+      + ` / Pitch ${signed(preview.action.delta_phi)}`
+    : previewHint;
+}
+
+function clearPreview() {
+  clearTimeout(previewTimer);
+  previewTimer = undefined;
+  previewPoint = undefined;
+  previewRequest?.abort();
+  preview = undefined;
+  drawNavigation();
+}
+
+function mayMove() {
+  return $("egosphere").getAttribute("aria-disabled") === "false";
+}
+
+function queuePreview(point) {
+  if (!mayMove()) return;
+  previewPoint = point;
+  if (!previewTimer && !previewRequest) previewTimer = setTimeout(showPreview, 35);
+}
+
+async function showPreview() {
+  previewTimer = undefined;
+  const point = previewPoint;
+  previewPoint = undefined;
+  const controller = new AbortController();
+  previewRequest = controller;
+  try {
+    const response = await sendOperation("preview", point, controller.signal);
+    if (response.ok) {
+      const value = await response.json();
+      if (!controller.signal.aborted && mayMove()) {
+        preview = value;
+        drawNavigation();
+      }
+    }
+  } catch (error) {
+    if (error.name !== "AbortError") console.debug("预览暂不可用", error);
+  } finally {
+    previewRequest = undefined;
+    if (previewPoint && mayMove()) previewTimer = setTimeout(showPreview, 35);
+  }
+}
+
+function egoPoint(event) {
+  const rect = event.currentTarget.getBoundingClientRect();
+  const clamp = (value) => Math.max(0, Math.min(1, value));
+  return {u: clamp((event.clientX - rect.left) / rect.width),
+    v: clamp((event.clientY - rect.top) / rect.height)};
+}
+
+function move(params) {
+  if (mayMove()) request("move", {...params, search_intent: $("search-intent").value});
 }
 
 function filter(page) {
@@ -158,12 +245,27 @@ $("open").onclick = () => request("open", {id: $("task-list").value});
 $("assistance").onclick = () => request("assistance", {enabled: !state.active.assistance});
 $("timeline").onchange = (event) => review(Number(event.target.value));
 $("latest").onclick = () => review(state.active.steps);
-for (const id of ["next", "export", "undo", "restart", "skip", "edit", "stop", "save"]) {
+for (const id of ["next", "export", "undo", "restart", "skip", "edit", "save"]) {
   $(id).onclick = () => request(id);
 }
-$("egosphere").onclick = (event) => {
-  if ($("egosphere").getAttribute("aria-disabled") === "true") return;
-  const rect = event.currentTarget.getBoundingClientRect();
-  request("move", {u: (event.clientX - rect.left) / rect.width, v: (event.clientY - rect.top) / rect.height});
-};
+$("stop").onclick = () => request("stop", {search_intent: $("search-intent").value});
+$("egosphere").onclick = (event) => move(egoPoint(event));
+$("egosphere").onpointermove = (event) => queuePreview(egoPoint(event));
+$("egosphere").onpointerleave = clearPreview;
+for (const button of turnButtons) {
+  const turn = Number(button.dataset.turn);
+  button.onclick = () => move({turn});
+  button.onpointerenter = () => queuePreview({turn});
+  button.onpointerleave = clearPreview;
+}
+document.addEventListener("keydown", (event) => {
+  if (event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+      || event.target.closest("input, select, textarea, [contenteditable]")) return;
+  const turn = {a: -90, d: 90, b: 180}[event.key.toLowerCase()];
+  if (turn && mayMove()) {
+    event.preventDefault();
+    move({turn});
+  }
+});
+new ResizeObserver(drawNavigation).observe($("ego-navigation"));
 request();
