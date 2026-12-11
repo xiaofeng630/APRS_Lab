@@ -38,6 +38,7 @@ IMAGES = {f"/view/{kind}": kind for kind in ("panorama", "rgb", "egosphere", "ta
 class Handler(BaseHTTPRequestHandler):
     static = STATIC
     images = IMAGES
+    image_types = None
 
     def reply(self, status, content_type, payload):
         self.send_response(status)
@@ -63,7 +64,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if not post and url.path in self.static:
                 name, mime = self.static[url.path]
-                return self.reply(HTTPStatus.OK, mime, Path(__file__).with_name(name).read_bytes())
+                return self.reply(HTTPStatus.OK, mime, (Path(__file__).parent / name).read_bytes())
             if not post and url.path == "/view/source.jpg" and isinstance(session, LocalSession):
                 revision = parse_qs(url.query).get("rev", [""])[0]
                 with self.server.session_lock:
@@ -73,7 +74,7 @@ class Handler(BaseHTTPRequestHandler):
                 with self.server.session_lock:
                     data = self.view_image(self.images[url.path], parse_qs(url.query))
                 mime = ("image/jpeg" if isinstance(session, SampleSession) and url.path == "/view/target_view"
-                        else "image/png")
+                        else (self.image_types or {}).get(url.path, "image/png"))
                 return self.reply(HTTPStatus.OK, mime, data)
             if not post and url.path == "/view/preview.zip" and isinstance(session, PreviewSession):
                 revision = parse_qs(url.query).get("rev", [""])[0]

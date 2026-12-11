@@ -72,6 +72,7 @@ class SmallFOVSession:
                 path.unlink()
         self.task_id = self.scene = None
         self.assistance = False
+        self.free_browse = False
         self.filters = {"category": "", "scene": "", "status": "pending", "page": 0}
         self.revision = uuid4().hex
         self.notice = ""
@@ -131,7 +132,7 @@ class SmallFOVSession:
 
     def open(self, task_id):
         if task_id == self.task_id:
-            self.assistance = True
+            self.assistance, self.free_browse = True, False
             return
         row = self.tasks[task_id]
         relative = f"panoramas/{row['Filename']}"
@@ -141,16 +142,15 @@ class SmallFOVSession:
         scene = Scene(self.output, {**row, "image_path": relative})
         if task_id not in self.records:
             frame = self.save_frame(task_id, scene, initial_pose(row), 1)
-            self.commit(task_id, {"task_id": task_id, "panorama": relative, "assisted": True,
+            self.commit(task_id, {"task_id": task_id, "panorama": relative, "assisted": False,
                                  "track": {"status": "draft", "frames": [frame]},
                                  "history": [], "published": None})
         else:
             record = self.records[task_id]
             self.replay(scene, record["track"]["frames"])
-            if not record["assisted"]:
-                self.commit(task_id, {**record, "assisted": True})
         self.save_cursor(task_id)
-        self.task_id, self.scene, self.assistance = task_id, scene, True
+        self.task_id, self.scene = task_id, scene
+        self.assistance, self.free_browse = True, False
 
     def matching(self, task_id):
         row = self.tasks[task_id]
@@ -173,7 +173,7 @@ class SmallFOVSession:
         first = self.filters["page"] * 50
         counts = dict(Counter(status(record) for record in self.records.values()))
         counts["pending"] = len(self.tasks) - len(self.records)
-        state = {"revision": self.revision, "notice": self.notice, "progress": counts,
+        state = {"revision": self.revision, "notice": self.notice, "progress": counts, "camera": CAMERA,
                  "total": len(self.tasks), "filters": self.filters, "match_count": len(filtered),
                  "categories": sorted(self.statistics["candidates"]["categories"]),
                  "tasks": [{"id": key, "scene": self.tasks[key]["Filename"],
@@ -185,7 +185,8 @@ class SmallFOVSession:
             state["active"] = {"id": self.task_id, "description": row["Description"], "category": row["Category"],
                                "description_zh": self.translations.get(row["Description"]),
                                "status": track["status"], "assisted": self.record["assisted"],
-                               "assistance": self.assistance, "pose": track["frames"][-1]["pose"],
+                               "assistance": self.assistance, "free_browse": self.free_browse,
+                               "pose": track["frames"][-1]["pose"],
                                "steps": len(track["frames"]) - 1, "stop": stop,
                                "timeline": [{"pose": frame["pose"], "action": frame["action"],
                                              "search_intent": frame.get("search_intent")}
@@ -205,7 +206,11 @@ class SmallFOVSession:
             raise StaleView("画面已更新")
         if not self.task_id:
             raise ValueError("请先打开任务")
-        if kind in ("rgb", "egosphere"):
+        if kind == "source_panorama":
+            if not self.free_browse:
+                raise ValueError("请先开启自由浏览")
+            return (self.output / self.record["panorama"]).read_bytes()
+        if kind in ("rgb", "egosphere", "raw"):
             frames = self.track["frames"]
             index = len(frames) - 1 if step is None else int(step)
             if not 0 <= index < len(frames):
@@ -213,10 +218,15 @@ class SmallFOVSession:
             return (self.output / frames[index]["images"][kind]).read_bytes()
         if not self.assistance:
             raise ValueError("请先进入辅助标注模式")
+        self.mark_assisted()
         if kind == "target_view":
             return png(self.scene.render_rgb(target_pose(self.tasks[self.task_id])))
         return png(self.scene.preview(self.track["frames"][-1]["pose"], [],
                                       {"panorama": True, "target": True, "grid_trail": False}))
+
+    def mark_assisted(self):
+        if not self.record["assisted"]:
+            self.commit(self.task_id, {**self.record, "assisted": True})
 
     def edit(self, operation, body):
         record = deepcopy(self.record)
@@ -228,13 +238,15 @@ class SmallFOVSession:
         intent = body.get("search_intent") if operation in ("move", "stop") else None
         if intent not in (None, "", *SEARCH_INTENTS):
             raise ValueError("无效的搜索意图")
-        if operation == "assistance":
+        if operation in ("assistance", "free_browse"):
             if type(body.get("enabled")) is not bool:
                 raise ValueError("辅助模式状态无效")
             if body["enabled"]:
-                record["assisted"] = True
-                self.commit(self.task_id, record)
-            self.assistance = body["enabled"]
+                self.mark_assisted()
+            if operation == "free_browse":
+                self.free_browse = body["enabled"]
+            else:
+                self.assistance = body["enabled"]
             return
         if operation == "edit":
             if current not in ("completed", "skipped", "failed"):
@@ -288,7 +300,7 @@ class SmallFOVSession:
             last["search_intent"] = intent
         self.commit(self.task_id, record)
         if operation == "restart":
-            self.assistance = True
+            self.assistance, self.free_browse = True, False
         if operation in ("skip", "save"):
             self.notice = "轨迹已保存。" if operation == "save" else "已记录跳过。"
             self.next_task()
@@ -297,6 +309,9 @@ class SmallFOVSession:
         if body.get("revision") != self.revision:
             raise StaleView("标注进度已更新，请重试")
         operation = body.get("operation")
+        immersive = body.get("surface") == "vr"
+        if immersive and self.free_browse and operation in ("preview", "move", "stop"):
+            raise ValueError("退出自由浏览后再记录动作")
         if operation == "preview":
             return self.preview_move(body)
         self.notice = ""

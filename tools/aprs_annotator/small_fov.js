@@ -15,6 +15,8 @@ let preview;
 let previewPoint;
 let previewTimer;
 let previewRequest;
+let immersive;
+const immersiveRoute = /^\/vr\/?$/.test(location.pathname);
 const turnButtons = [...document.querySelectorAll("[data-turn]")];
 const previewHint = $("candidate").textContent;
 
@@ -40,23 +42,25 @@ function controls() {
   const active = state?.active;
   const status = active?.status;
   const closed = status === "skipped" || status === "completed";
+  const browsing = immersiveRoute && active?.free_browse;
   const pending = state?.filters.page ?? 0;
   for (const id of buttons) $(id).disabled = busy;
   $("open").disabled ||= !$("task-list").value;
   $("prev-page").disabled ||= pending === 0;
   $("next-page").disabled ||= (pending + 1) * 50 >= (state?.match_count ?? 0);
-  $("stop").disabled ||= status !== "draft" || reviewing || !imagesReady;
+  $("stop").disabled ||= status !== "draft" || reviewing || !imagesReady || browsing;
   $("undo").disabled ||= !active || closed || (status === "draft" && active.steps === 0);
   $("restart").disabled ||= !active || closed;
   $("skip").disabled ||= !active || closed;
   $("edit").disabled ||= !closed && status !== "failed";
-  $("save").disabled ||= status !== "ready" && status !== "failed";
+  $("save").disabled ||= browsing || (status !== "ready" && status !== "failed");
   $("latest").disabled ||= !reviewing;
-  $("timeline").disabled = busy;
-  const movementDisabled = busy || !imagesReady || reviewing || status !== "draft";
+  $("timeline").disabled = busy || browsing;
+  const movementDisabled = busy || !imagesReady || reviewing || browsing || status !== "draft";
   $("egosphere").setAttribute("aria-disabled", String(movementDisabled));
   $("search-intent").disabled = movementDisabled;
   for (const button of turnButtons) button.disabled = movementDisabled;
+  immersive?.setControls(busy, reviewing);
 }
 
 function loadImage(kind, step) {
@@ -77,6 +81,7 @@ async function showFrame(index) {
   clearPreview();
   controls();
   await Promise.all([loadImage("rgb", index), loadImage("egosphere", index)]);
+  immersive?.setFrame(index);
   imagesReady = true;
 }
 
@@ -105,25 +110,29 @@ async function render(next) {
   $("stop-result").hidden = !active.stop;
   $("stop-value").textContent = active.stop
     ? `${(active.stop.visible_fraction * 100).toFixed(2)}% · ${active.stop.passed ? "通过" : "未通过"}（需 ≥80%）` : "";
-  $("mode").textContent = active.assistance ? "辅助标注" : active.assisted ? "第一人称 · 曾使用辅助" : "第一人称";
+  const showAssistance = !immersiveRoute && active.assistance;
+  $("mode").textContent = immersiveRoute
+    ? active.free_browse ? "自由浏览 · assisted" : active.assisted ? "正式标注 · 曾使用辅助" : "正式标注"
+    : showAssistance ? "辅助标注" : active.assisted ? "第一人称 · 曾使用辅助" : "第一人称";
   $("assistance").textContent = active.assistance ? "返回第一人称" : "进入辅助标注";
   options($("timeline"), active.timeline.map((frame, i) =>
     [String(i), `${i + 1} · ${angles(frame.pose)}${actionText(frame.action)}`
       + (frame.search_intent ? ` · ${frame.search_intent}` : "")]), String(active.steps));
 
-  $("aids").hidden = !active.assistance;
-  if (!active.assistance) {
+  immersive?.setState(active, state.camera, state.revision);
+  $("aids").hidden = !showAssistance;
+  if (!showAssistance) {
     $("panorama").removeAttribute("src");
     $("target_view").removeAttribute("src");
   }
-  await Promise.all([showFrame(active.steps), ...(active.assistance
+  await Promise.all([showFrame(active.steps), ...(showAssistance
     ? [loadImage("panorama"), loadImage("target_view")] : [])]);
 }
 
 function sendOperation(operation, params, signal) {
   return fetch("/api/operation", {
     method: "POST", headers: {"Content-Type": "application/json"}, signal,
-    body: JSON.stringify({revision: state.revision, operation, ...params}),
+    body: JSON.stringify({revision: state.revision, operation, ...(immersiveRoute ? {surface: "vr"} : {}), ...params}),
   });
 }
 
@@ -157,7 +166,8 @@ function drawNavigation() {
   const active = state?.active;
   if (!active) return;
   const selected = Number($("timeline").value);
-  const {yaw_deg: yaw} = active.timeline[selected].pose;
+  const view = immersive?.freeReady ? immersive.freeSphere.pose : active.timeline[selected].pose;
+  const yaw = view.yaw_deg;
   drawCompass($("compass"), yaw);
   drawEgoNavigation($("ego-navigation"), yaw, active.timeline[0].pose.yaw_deg, preview?.outline);
   $("compass-heading").textContent = `绝对 Yaw ${yaw.toFixed(2)}° · F 前 / B 后 / L 左 / R 右`;
@@ -216,8 +226,14 @@ function egoPoint(event) {
     v: clamp((event.clientY - rect.top) / rect.height)};
 }
 
-function move(params) {
+function commitMove(params) {
   if (mayMove()) request("move", {...params, search_intent: $("search-intent").value});
+}
+
+function move(params) {
+  if (!mayMove()) return;
+  if (immersive) immersive.select(params);
+  else if (!immersiveRoute) commitMove(params);
 }
 
 function filter(page) {
@@ -268,4 +284,31 @@ document.addEventListener("keydown", (event) => {
   }
 });
 new ResizeObserver(drawNavigation).observe($("ego-navigation"));
-request();
+
+async function start() {
+  if (immersiveRoute) {
+    try {
+      const {ImmersiveAnnotator} = await import("/immersive.js");
+      immersive = new ImmersiveAnnotator({
+        preview: async (params) => {
+          const response = await sendOperation("preview", params);
+          const result = await response.json();
+          if (!response.ok) throw new Error(result.error);
+          return result;
+        },
+        commit: commitMove,
+        toggleFree: enabled => request("free_browse", {enabled}),
+        canMove: mayMove,
+        showError: error => message(error, true),
+        viewChanged: drawNavigation,
+      });
+    } catch (error) {
+      message(`实验界面加载失败，请返回二维标注。 ${error.message}`, true);
+      $("switch-surface").href = "/";
+      $("switch-surface").textContent = "返回二维标注";
+      return;
+    }
+  }
+  request();
+}
+start();

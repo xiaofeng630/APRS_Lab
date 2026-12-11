@@ -16,10 +16,19 @@ from .small_fov_session import SmallFOVSession
 class SmallFOVHandler(Handler):
     static: ClassVar = {
         "/": ("small_fov.html", "text/html; charset=utf-8"),
+        "/vr": ("small_fov.html", "text/html; charset=utf-8"),
+        "/vr/": ("small_fov.html", "text/html; charset=utf-8"),
         "/app.js": ("small_fov.js", "text/javascript; charset=utf-8"),
         "/navigation.js": ("small_fov_navigation.js", "text/javascript; charset=utf-8"),
+        "/immersive.js": ("small_fov_immersive.js", "text/javascript; charset=utf-8"),
+        "/panorama-sphere.js": ("small_fov_panorama_sphere.js", "text/javascript; charset=utf-8"),
+        "/vendor/three/three.module.min.js": ("vendor/three/three.module.min.js", "text/javascript; charset=utf-8"),
+        "/vendor/three/three.core.min.js": ("vendor/three/three.core.min.js", "text/javascript; charset=utf-8"),
         "/style.css": ("style.css", "text/css; charset=utf-8"),
     }
+    images: ClassVar = {**Handler.images, "/view/source_panorama": "source_panorama",
+                        "/view/egosphere_raw": "raw"}
+    image_types: ClassVar = {"/view/source_panorama": "image/jpeg"}
 
     def view_image(self, kind, query):
         return self.server.session.image(kind, query.get("rev", [""])[0], query.get("step", [None])[0])

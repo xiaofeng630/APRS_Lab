@@ -681,6 +681,16 @@ python -m tools.aprs_annotator.small_fov
 - 可在旋转或 STOP 前选择 `spatial`、`semantic`、`explore`、`refine` 或 `stop`，也可留空。所选值写入对应帧的 `search_intent`，回看列表会显示该值。已有轨迹中缺少这个字段时按留空显示。
 - 方向和预览由相机姿态、FOV 及初始对齐方向计算。引导标记绘制在网页画布上，保存的 RGB、EgoSphere 和 ShareGPT 动作标签沿用原格式。
 
+### 沉浸式标注（实验）
+
+同一个服务提供 [沉浸式标注](http://127.0.0.1:8877/vr) 和 [原二维标注](http://127.0.0.1:8877/)。
+两个入口共用任务、草稿、撤销、STOP 判定和 ShareGPT 导出。
+
+- 正式标注时在当前相机画面上拖动，松开后查看吸附到 15° 的候选方向，点击「确认旋转」才新增一步并更新 RGB 和记忆。按 `B` 可以直接选中掉头 180°。确认前继续显示上一次拍摄的画面。画面比例为 16:9，横纵 FOV 分别固定为 52.76° 和 31.18°。
+- 「自由浏览」把完整 ERP 映射到 Three.js 球体内表面，相机固定在球心。拖动可连续转动，滚轮保持原 FOV。进入该模式会记录 `assisted`。自由浏览期间停止动作记录，返回正式标注后从上一次确认的姿态继续。
+- 「切换 3D」以纯视觉 EgoSphere 作为记忆球纹理，可拖动回看黑底上的已观测区域和访问序号。同一位置的序号合并显示。可随时切回原编号 2D EgoSphere。
+- Three.js 0.183.2 及 MIT 许可证随工具保存在本地，网页启动和使用期间无需从 CDN 加载。三维浏览需要 WebGL 2，正式标注和二维记忆仍可使用服务端图像。SFT 继续使用服务端 RGB 和原编号 2D EgoSphere。[Three.js 等距柱状全景示例](https://threejs.org/examples/#webgl_panorama_equirectangular)
+
 ### 本地产物
 
 默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_v1`。

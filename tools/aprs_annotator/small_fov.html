@@ -25,6 +25,17 @@
     .turns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
     .turns button { padding: 5px 8px; font-size: .85rem; }
     #candidate { padding: 0 12px 10px; min-height: 2.6em; color: #b6e8dc; font-variant-numeric: tabular-nums; }
+    #vr-main { position: relative; }
+    .immersive #vr-main, #vr-memory { touch-action: none; cursor: grab; user-select: none; }
+    .immersive #vr-main.dragging, #vr-memory.dragging { cursor: grabbing; }
+    #vr-panorama-canvas, #vr-memory-canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    #vr-memory { position: relative; }
+    #vr-memory-status { position: absolute; bottom: 0; left: 0; pointer-events: none; }
+    .vr-controls { padding: 10px 12px; }
+    .vr-controls p { margin: 0 0 8px; }
+    #vr-aim { position: absolute; inset: auto 8px 8px; padding: 6px 8px; background: #10171ce6;
+      color: #d6fff2; pointer-events: none; border-radius: 5px; font-size: .85rem; }
+    #switch-surface { color: var(--accent); font-size: .87rem; }
     @media (max-width: 790px) { .views { grid-template-columns: minmax(0, 1fr); } }
   </style>
   <script src="/navigation.js" defer></script>
@@ -35,6 +46,7 @@
   <header class="top">
     <h1>APRS 小 FOV 轨迹标注</h1>
     <p id="progress"></p>
+    <a id="switch-surface" href="/vr">沉浸式标注（实验）</a>
   </header>
   <form id="filters" class="tasks-controls">
     <label>类型 <select id="category"><option value="">全部</option></select></label>
@@ -65,14 +77,31 @@
     </dl>
     <div class="views">
       <section class="panel">
-        <h2 class="panel-heading">当前 RGB</h2>
-        <div class="frame rgb"><img id="rgb" alt="当前相机画面"></div>
+        <h2 class="panel-heading" id="rgb-heading">当前 RGB</h2>
+        <div class="frame rgb" id="vr-main">
+          <img id="rgb" alt="当前相机画面" draggable="false">
+          <canvas id="vr-panorama-canvas" aria-label="自由浏览全景" hidden></canvas>
+          <p id="vr-aim" hidden></p>
+        </div>
+        <div class="vr-controls" id="vr-controls" hidden>
+          <p class="hint" id="vr-instruction">拖动瞄准，松开后确认旋转。确认前保持当前画面。</p>
+          <button type="button" id="vr-confirm" class="primary" disabled>确认旋转</button>
+          <button type="button" id="vr-cancel" disabled>取消</button>
+          <button type="button" id="vr-free">自由浏览（记为 assisted）</button>
+        </div>
       </section>
       <section class="panel">
-        <div class="panel-heading"><h2>编号 EgoSphere</h2><span class="hint">点击选择下一视角</span></div>
-        <div class="frame egosphere">
+        <div class="panel-heading">
+          <h2>编号 EgoSphere</h2><span class="hint" id="ego-hint">点击选择下一视角</span>
+          <button type="button" id="vr-memory-toggle" aria-pressed="false" hidden>切换 3D</button>
+        </div>
+        <div class="frame egosphere" id="ego-2d">
           <img id="egosphere" alt="带访问编号的视觉记忆" draggable="false">
           <canvas id="ego-navigation" aria-hidden="true"></canvas>
+        </div>
+        <div class="frame rgb" id="vr-memory" hidden>
+          <canvas id="vr-memory-canvas" aria-label="可拖动查看的三维编号记忆球"></canvas>
+          <p class="hint" id="vr-memory-status">拖动查看历史记忆</p>
         </div>
         <div class="navigation">
           <canvas id="compass" role="img" aria-label="相机俯视方向盘"></canvas>

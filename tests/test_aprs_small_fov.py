@@ -82,7 +82,26 @@ class SmallFOVTests(unittest.TestCase):
             self.assertEqual(active["description"], row["Description"])
             self.assertEqual(active["description_zh"], "找到目标物体")
             self.assertTrue(active["assistance"])
-            self.assertTrue(active["assisted"])
+            self.assertFalse(active["assisted"])
+            with self.assertRaises(ValueError):
+                session.image("source_panorama", session.revision)
+            state = apply("open", id=active["id"], surface="vr")
+            self.assertFalse(state["assisted"])
+            self.assertTrue(session.image("raw", session.revision))
+            free = apply("free_browse", enabled=True, surface="vr")
+            self.assertTrue(free["free_browse"])
+            self.assertTrue(free["assisted"])
+            self.assertEqual(free["steps"], 0)
+            self.assertEqual(session.image("source_panorama", session.revision),
+                             (source / "train/scene.jpg").read_bytes())
+            with self.assertRaises(ValueError):
+                apply("move", turn=180, surface="vr")
+            with self.assertRaises(ValueError):
+                apply("stop", surface="vr")
+            self.assertTrue(apply("free_browse", enabled=False, surface="vr")["assisted"])
+            with self.assertRaises(ValueError):
+                session.image("source_panorama", session.revision)
+            self.assertTrue(apply("open", id=active["id"])["assistance"])
             self.assertTrue(session.image("target_view", session.revision))
             self.assertIsNone(session.state()["active"]["stop"])
             apply("assistance", enabled=False)
@@ -98,7 +117,7 @@ class SmallFOVTests(unittest.TestCase):
             self.assertEqual(session.image("egosphere", before_preview["revision"]), first)
             with self.assertRaises(ValueError):
                 apply("move", turn=180, search_intent="unknown")
-            moved = apply("move", turn=180, search_intent="spatial")
+            moved = apply("move", turn=180, search_intent="spatial", surface="vr")
             self.assertEqual(moved["pose"], preview["pose"])
             self.assertEqual(moved["timeline"][0]["action"], preview["action"])
             self.assertEqual(moved["timeline"][0]["search_intent"], "spatial")
