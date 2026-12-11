@@ -22,8 +22,7 @@ STOP_THRESHOLD = 0.8
 ACTION_SPACE = (tuple(range(-165, 181, STEP)), tuple(range(-180, 181, STEP)))
 CAMERA = {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
           "egosphere_size": list(ERP_SIZE)}
-DIRECTORIES = ("panoramas", "tasks", "trajectories", "observations", "egosphere_raw",
-               "egosphere_numbered", "sft", "metadata")
+DIRECTORIES = ("panoramas", "tasks", "sft", "metadata")
 
 
 def click_move(current, u, v, initial_yaw):

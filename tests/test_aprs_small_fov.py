@@ -12,8 +12,14 @@ import pyarrow.parquet as pq
 from PIL import Image
 
 from tools.aprs_annotator.geometry import box_visibility, pose
+from tools.aprs_annotator.session import write_json
 from tools.aprs_annotator.small_fov_catalog import click_move, reachable_pose
-from tools.aprs_annotator.small_fov_session import SmallFOVSession
+from tools.aprs_annotator.small_fov_layout import (
+    LEGACY_IMAGES,
+    record_path,
+    record_tracks,
+)
+from tools.aprs_annotator.small_fov_session import SmallFOVSession, read_json
 
 
 class SmallFOVTests(unittest.TestCase):
@@ -87,17 +93,50 @@ class SmallFOVTests(unittest.TestCase):
             self.assertTrue(all(item["conversations"][0]["value"].endswith(row["Description"])
                                 for item in exported))
             self.assertEqual(json.loads(exported[-1]["conversations"][1]["value"]), {"action": "stop"})
-            self.assertEqual(Path(exported[0]["images"][1]).read_bytes(), first)
-            self.assertEqual(Path(exported[-1]["images"][1]).read_bytes(), repeated)
+            self.assertEqual((output / "sft" / exported[0]["images"][1]).read_bytes(), first)
+            self.assertEqual((output / "sft" / exported[-1]["images"][1]).read_bytes(), repeated)
             self.assertEqual((output / "panoramas/scene.jpg").read_bytes(),
                              (source / "train/scene.jpg").read_bytes())
             self.assertEqual(len(session.record["history"]), 1)
+
+            task_id = session.task_id
+            canonical = output / record_path(task_id)
+            legacy = read_json(canonical)
+            image_names = {}
+            for track in record_tracks(legacy):
+                for frame in track["frames"]:
+                    for kind, path in frame["images"].items():
+                        original_id = Path(path).name.split("_", 1)[0]
+                        old_path = Path(LEGACY_IMAGES[kind]) / task_id / f"{original_id}.png"
+                        image_names[path] = old_path
+                        frame["images"][kind] = old_path.as_posix()
+            for current, previous in image_names.items():
+                destination = output / previous
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                (output / current).rename(destination)
+            (output / "trajectories").mkdir()
+            write_json(output / "trajectories" / f"{task_id}.json", legacy)
+            write_json(output / "metadata/export.json", {"samples": {"blind": 0, "assisted": 3}})
+            canonical.unlink()
+            # Resume a conversion interrupted after moving one legacy directory.
+            backup = output / "metadata/layout-v1-backup"
+            backup.mkdir()
+            (output / "observations").rename(backup / "observations")
+            expected = session.record
+            session = SmallFOVSession(source, output)
+            self.assertEqual(session.record, expected)
+            self.assertEqual(session.image("egosphere", session.revision), repeated)
+            self.assertFalse((output / "trajectories").exists())
+            self.assertEqual(read_json(backup / "trajectories" / f"{task_id}.json"), legacy)
+            self.assertEqual(read_json(output / "metadata/export.json")["image_paths_relative_to"], "sft")
+
             apply("edit")
             apply("assistance", enabled=False)
             self.assertTrue(apply("restart")["assistance"])
             self.assertTrue(apply("stop")["stop"]["passed"])
             apply("save")
-            self.assertTrue(all(Path(path).is_file() for row in exported for path in row["images"]))
+            self.assertTrue(all(not Path(path).is_absolute() and (output / "sft" / path).is_file()
+                                for row in exported for path in row["images"]))
             self.assertEqual(session.export(), {"blind": 0, "assisted": 1})
 
 

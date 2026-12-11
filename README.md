@@ -672,22 +672,23 @@ python -m tools.aprs_annotator.small_fov
 2. 通过「查看观测」回看已有姿态和相对动作。撤销可回到上一观察；如果刚按过 STOP，第一次撤销先撤回 STOP。每步自动保存，服务重启后恢复上次活跃任务。
 3. 找到目标后按 STOP 查看判定。达标后选择「保存并进入下一条」发布轨迹。未达标可撤销继续搜索，也可保存失败记录。跳过同样保存记录。默认待标注队列按固定种子打散，优先较少访问的场景，候选充足时避开刚打开的场景。
 4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。打开或重新开始任务时自动展示辅助全景、目标框和官方目标视角，并记录 `assisted`。可点击「返回第一人称」收起辅助画面，任务会保留已使用辅助的记录。
-5. 用页面的「导出 ShareGPT」，或退出服务后运行 `python -m tools.aprs_annotator.small_fov --export`。导出采用 action-only，每步使用执行前的 RGB 和编号 EgoSphere；STOP 单独占一条。只导出已发布且 STOP 达标的轨迹，文件中带辅助标记，图像路径指向本地绝对路径。
+5. 用页面的「导出 ShareGPT」，或退出服务后运行 `python -m tools.aprs_annotator.small_fov --export`。导出采用 action-only，每步使用执行前的 RGB 和编号 EgoSphere；STOP 单独占一条。只导出已发布且 STOP 达标的轨迹，文件中带辅助标记。图像路径相对于 `sft/`，使用 LLaMA-Factory 时将 `dataset_dir` 指向该目录，`media_dir` 留空或同样指向该目录。
 
 ### 本地产物
 
 默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_v1`。
 
 ```text
-panoramas/            已打开任务实际使用的原图字节副本，同场景共用
-tasks/train.json      原始 Train 行、筛选结果与可达姿态
-trajectories/         每任务的逐步姿态、动作、图像引用、STOP、历史和发布版本
-observations/         动作前的 RGB PNG
-egosphere_raw/       纯视觉累积 PNG
-egosphere_numbered/  编号、网格和当前红色准星 PNG
-sft/                 blind.jsonl、assisted.jsonl、dataset_info.json
-metadata/            数据版本、相机、统计、中文译文、恢复游标、导出统计与示例
+panoramas/                         同一场景共用一份原图
+tasks/train.json                   原始 Train 行、筛选结果与可达姿态
+tasks/train-000000/trajectory.json  逐步姿态、动作、STOP、历史和发布版本
+tasks/train-000000/frames/          每步的 *_rgb.png、*_egosphere_raw.png、*_egosphere_numbered.png
+sft/                              blind.jsonl、assisted.jsonl、dataset_info.json
+metadata/                         版本、相机、中文译文、恢复游标、统计和示例
 ```
+
+旧目录在下次启动标注服务或运行 `--export` 时迁移，原轨迹和图像目录保留在
+`metadata/layout-v1-backup/`。迁移复用已有 PNG 文件，发布轨迹、草稿、失败记录和续标位置随新目录保留。
 
 闭环推理可创建 `EgoSphere(1920, 960, center_on_initial_pan=True)`，对每次实际取得的相机观测调用一次
 `update(Observation(...))`，然后用 `render_numbered()` 得到与 ShareGPT 相同的视觉输入。重复访问的

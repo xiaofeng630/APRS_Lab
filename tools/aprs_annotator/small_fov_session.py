@@ -13,14 +13,15 @@ from .geometry import Scene, box_visibility
 from .session import StaleView, atomic_write, png, write_json
 from .small_fov_catalog import (
     CAMERA,
+    DIRECTORIES,
     STOP_THRESHOLD,
     catalog,
     click_move,
     initial_pose,
     target_pose,
 )
+from .small_fov_layout import frame_path, migrate_layout, record_path, record_tracks
 
-ARTIFACTS = {"rgb": "observations", "raw": "egosphere_raw", "egosphere": "egosphere_numbered"}
 SYSTEM = (
     "You are a panoramic visual search agent using a small-FOV camera. "
     "Given the current RGB and numbered EgoSphere, return one JSON action. "
@@ -39,10 +40,7 @@ def status(record):
 
 
 def frame_paths(record):
-    tracks = [record["track"], *record["history"]]
-    if record["published"]:
-        tracks.append(record["published"])
-    return {path for track in tracks for frame in track["frames"] for path in frame["images"].values()}
+    return {path for track in record_tracks(record) for frame in track["frames"] for path in frame["images"].values()}
 
 
 class SmallFOVSession:
@@ -51,20 +49,23 @@ class SmallFOVSession:
         self.translations = translations or {}
         if manifest is None:
             manifest = catalog(dataset, output)
+        migrate_layout(output)
         self.configuration = manifest["configuration"]
         self.statistics = manifest["statistics"]
         self.tasks = {t["id"]: t["official"] for t in manifest["tasks"] if t["eligibility"] == "candidate"}
         self.order = list(self.tasks)
         random.Random(self.configuration["scheduling_seed"]).shuffle(self.order)
-        self.records = {p.stem: read_json(p) for p in (output / "trajectories").glob("train-*.json")
-                        if p.stem in self.tasks}
+        self.records = {p.parent.name: read_json(p) for p in (output / "tasks").glob("train-*/trajectory.json")
+                        if p.parent.name in self.tasks}
         referenced = set().union(*(frame_paths(record) for record in self.records.values()))
-        for directory in ARTIFACTS.values():
-            for path in (self.output / directory).glob("train-*/*.png"):
-                if path.relative_to(self.output).as_posix() not in referenced:
+        task_dirs = [output / "tasks" / task_id for task_id in self.tasks
+                     if (output / "tasks" / task_id).is_dir()]
+        for task_dir in task_dirs:
+            for path in (task_dir / "frames").glob("*.png"):
+                if path.relative_to(output).as_posix() not in referenced:
                     path.unlink()
-        for directory in (self.output, *(self.output / d for d in
-                          ("panoramas", "tasks", "trajectories", "metadata", "sft", *ARTIFACTS.values()))):
+        for directory in (output, *(output / name for name in DIRECTORIES), *task_dirs,
+                          *(task_dir / "frames" for task_dir in task_dirs)):
             for path in directory.glob(".pending-*"):
                 path.unlink()
         self.task_id = self.scene = None
@@ -75,6 +76,9 @@ class SmallFOVSession:
         self.cursor = output / "metadata/session.json"
         if not resume:
             return
+        export_metadata = output / "metadata/export.json"
+        if export_metadata.is_file() and read_json(export_metadata).get("image_paths_relative_to") != "sft":
+            self.export()
         if self.cursor.exists():
             cursor = read_json(self.cursor)
             self.filters = cursor["filters"]
@@ -96,7 +100,7 @@ class SmallFOVSession:
 
     def commit(self, task_id, record):
         previous = self.records.get(task_id)
-        write_json(self.output / "trajectories" / f"{task_id}.json", record)
+        write_json(self.output / record_path(task_id), record)
         self.records[task_id] = record
         if previous:
             for path in frame_paths(previous) - frame_paths(record):
@@ -108,9 +112,9 @@ class SmallFOVSession:
         images = {}
         for kind, pixels in (("rgb", rgb), ("raw", scene.memory.rgb),
                              ("egosphere", scene.memory.render_numbered())):
-            relative = Path(ARTIFACTS[kind]) / task_id / f"{frame_id}.png"
+            relative = frame_path(task_id, frame_id, kind)
             path = self.output / relative
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             atomic_write(path, png(pixels))
             images[kind] = relative.as_posix()
         return {"pose": orientation, "images": images, "action": None}
@@ -321,7 +325,7 @@ class SmallFOVSession:
                 rows[bucket].append({
                     "sample_id": f"{key}-{index:04d}", "scene_id": row["Filename"], "trajectory_id": key,
                     "step": index, "orientation_deg": list(frame["pose"].values()), "assisted": track["assisted"],
-                    "images": [str(self.output / frame["images"][kind]) for kind in ("rgb", "egosphere")],
+                    "images": [(Path("..") / frame["images"][kind]).as_posix() for kind in ("rgb", "egosphere")],
                     "system": SYSTEM, "conversations": [
                         {"from": "human", "value": "Current observation: <image>\nEgoSphere: <image>\n"
                                                    f"Referring instruction: {row['Description']}"},
@@ -338,5 +342,6 @@ class SmallFOVSession:
                 "columns": {"messages": "conversations", "system": "system", "images": "images"}}
         write_json(self.output / "sft/dataset_info.json", info)
         counts = {key: len(examples) for key, examples in rows.items()}
-        write_json(self.output / "metadata/export.json", {"samples": counts, "camera": CAMERA})
+        write_json(self.output / "metadata/export.json",
+                   {"samples": counts, "camera": CAMERA, "image_paths_relative_to": "sft"})
         return counts
