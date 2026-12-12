@@ -1,0 +1,7 @@
+# Frozen human annotations, using the EXP003 BF16 LoRA settings.
+dataset_dir: /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v1
+dataset: aprs_small_fov_v1
+eval_dataset: null
+do_eval: false
+eval_strategy: "no"
+output_dir: outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64

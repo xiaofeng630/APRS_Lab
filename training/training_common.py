@@ -6,11 +6,12 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 from collections import Counter
+from contextlib import ExitStack
 from importlib.metadata import version
 from pathlib import Path
-from contextlib import ExitStack
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -19,7 +20,9 @@ from transformers import TrainerCallback
 
 from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
+
 from .runtime import (
+    APRS_SMALL_FOV_EXPERIMENT,
     DOG_LORA_EXPERIMENTS,
     EXP003_CONFIG,
     EXP003_SMOKE_ALPHA,
@@ -265,7 +268,9 @@ class TrainingChecks(TrainerCallback):
                 raise RuntimeError(f"{self.experiment_id} requires two complete updates, saved checkpoints and validation.")
             report.update(self.detailed_metrics(), status="passed", truncated_samples=0)
             gc.collect()
-        if self.experiment_id:
+        if self.experiment_id == APRS_SMALL_FOV_EXPERIMENT:
+            report.update(status="training_passed", training_pid=os.getpid())
+        elif self.experiment_id:
             from .exp001 import verify_saved_adapter
 
             if self.gpu_memory:
@@ -292,11 +297,12 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     dog = name in DOG_LORA_EXPERIMENTS
     detailed = exp003 or dog
     fov = name in HOS_FOV_LORA_EXPERIMENTS
+    aprs = experiment_id == APRS_SMALL_FOV_EXPERIMENT
     smoke = args.mode == "smoke"
     rank = getattr(args, "lora_rank", None)
     if rank is not None and not (exp003 and smoke):
         parser.error("--lora-rank requires EXP003 smoke mode")
-    if detailed and smoke and args.resume:
+    if (detailed or aprs) and smoke and args.resume:
         parser.error(f"{experiment_id} smoke requires a fresh run to verify optimizer updates")
     config = load_config(name)
     if dog and ((config["dataset"], config["eval_dataset"]) != ("dog_train", "dog_val")
@@ -311,23 +317,33 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         return
     if experiment_id and not smoke and args.output_dir:
         parser.error(f"{experiment_id} formal runs use the fixed experiment directory")
-    if (detailed or fov) and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
-                      for backend in ("DEEPSPEED", "FSDP")):
+    if (detailed or fov or aprs) and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
+                                         for backend in ("DEEPSPEED", "FSDP")):
         parser.error(f"{experiment_id} requires DeepSpeed and FSDP to be disabled")
     if "LOCAL_RANK" not in os.environ:
         # LLaMA-Factory expects the distributed launcher even on a single GPU.
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
-        os.execv(sys.executable, [sys.executable, "-m", "torch.distributed.run",
-                                "--standalone", "--nproc_per_node=1",
-                                "--module", entrypoint, *sys.argv[1:]])
+        command = [sys.executable, "-m", "torch.distributed.run", "--standalone",
+                   "--nproc_per_node=1", "--module", entrypoint, *sys.argv[1:]]
+        if aprs:
+            result = subprocess.run(command, check=False)
+            if result.returncode:
+                raise SystemExit(result.returncode)
+            root = Path(config["output_dir"])
+            adapter = (args.output_dir or root.with_name(f"{root.name}-smoke")) if smoke else root / "final_adapter"
+            verify = [sys.executable, "-m", "training.verify_aprs_small_fov", str(adapter)]
+            if smoke:
+                verify.append("--smoke")
+            os.execv(sys.executable, verify)
+        os.execv(sys.executable, command)
     started_at = perf_counter()
     from llamafactory.train.tuner import run_exp
 
     register_template()
-    if experiment_id and (detailed or not smoke):
-        if os.environ.get("WORLD_SIZE") != "1":
-            parser.error(f"{experiment_id} uses one GPU")
-    if (detailed or fov) and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False)):
+    if experiment_id and (detailed or aprs or not smoke) and os.environ.get("WORLD_SIZE") != "1":
+        parser.error(f"{experiment_id} uses one GPU")
+    if ((detailed or fov or aprs)
+            and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False))):
         parser.error(f"{experiment_id} requires a CUDA GPU with native BF16 support")
     if experiment_id and not smoke:
         from .exp001 import run_formal

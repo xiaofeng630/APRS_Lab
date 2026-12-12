@@ -12,9 +12,12 @@ EXP001_CONFIG = "exp001_qwen3vl2b_hos_lora_r64"
 EXP003_CONFIG = "exp003_qwen3vl4b_hos_lora"
 EXP004_CONFIG = "exp004_qwen3vl4b_dog_lora"
 EXP005_CONFIG = "exp005_qwen3vl4b_dog_overlay_lora"
+APRS_SMALL_FOV_CONFIG = "aprs_small_fov_v1_lora"
+APRS_SMALL_FOV_EXPERIMENT = "EXP008"
 HOS_LORA_EXPERIMENTS = {EXP001_CONFIG: "EXP001", EXP003_CONFIG: "EXP003"}
 DOG_LORA_EXPERIMENTS = {EXP004_CONFIG: "EXP004", EXP005_CONFIG: "EXP005"}
-LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, **DOG_LORA_EXPERIMENTS, **HOS_FOV_LORA_EXPERIMENTS}
+LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, **DOG_LORA_EXPERIMENTS, **HOS_FOV_LORA_EXPERIMENTS,
+                    APRS_SMALL_FOV_CONFIG: APRS_SMALL_FOV_EXPERIMENT}
 EXP003_SMOKE_ALPHA = {16: 32, 32: 64, 64: 64}
 
 
@@ -43,7 +46,7 @@ def load_config(name):
 
     config = yaml.safe_load((ROOT / "configs" / f"{name}.yaml").read_text())
     parent = {EXP003_CONFIG: EXP001_CONFIG, EXP004_CONFIG: EXP003_CONFIG, EXP005_CONFIG: EXP004_CONFIG}.get(name)
-    if name in HOS_FOV_LORA_EXPERIMENTS:
+    if name in HOS_FOV_LORA_EXPERIMENTS or name == APRS_SMALL_FOV_CONFIG:
         parent = EXP003_CONFIG
     if parent:
         config = {**load_config(parent), **config}

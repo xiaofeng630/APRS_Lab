@@ -6,6 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from .runtime import (
+    APRS_SMALL_FOV_EXPERIMENT,
     DOG_LORA_EXPERIMENTS,
     EXP005_CONFIG,
     HOS_FOV_LORA_EXPERIMENTS,
@@ -44,6 +45,14 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
     counts = Counter()
     directory = Path(config["dataset_dir"])
     fov = experiment_id in HOS_FOV_LORA_EXPERIMENTS.values()
+    aprs = experiment_id == APRS_SMALL_FOV_EXPERIMENT
+    expected_system = SYSTEM
+    if aprs:
+        from tools.aprs_annotator.small_fov_session import (
+            SYSTEM as APRS_SMALL_FOV_SYSTEM,
+        )
+
+        expected_system = APRS_SMALL_FOV_SYSTEM
     if dog:
         from .exp004 import dataset_manifest as dog_manifest
 
@@ -51,7 +60,7 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
         splits = ("train", "val")
     else:
         manifest = dataset_manifest(directory, experiment_id=experiment_id)
-        splits = SPLIT_SIZES
+        splits = ("train",) if aprs else SPLIT_SIZES
     report = {"cutoff_len": data_args.cutoff_len, "splits": {}}
     seen_scenes = set()
     ranked = {}
@@ -67,12 +76,13 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
             require(step >= 0 and (trajectory, step) not in steps, f"Invalid sample key: {context}")
             scenes.add(scene)
             steps.add((trajectory, step))
-            if dog or fov:
+            if dog or fov or aprs:
                 if dog:
                     require(trajectory.startswith("local_sample_"), f"Invalid Dog SFT trajectory: {context}")
                 images = [(directory / name).resolve(strict=True) for name in row["images"]]
+                ego_suffix = "_egosphere_numbered.png" if aprs else "_egosphere.png"
                 require(len(images) == 2 and images[0].name.endswith("_rgb.png")
-                        and images[1].name.endswith("_egosphere.png"), f"Wrong RGB/EgoSphere order: {context}")
+                        and images[1].name.endswith(ego_suffix), f"Wrong RGB/EgoSphere order: {context}")
             else:
                 prefix, trajectory_scene, task = trajectory.split("_")
                 require(prefix == "hos" and int(trajectory_scene) == scene, f"Invalid sample key: {context}")
@@ -83,7 +93,8 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
                 ]
                 require(images == expected_images, f"Wrong RGB/EgoSphere paths or order: {context}")
             user, assistant = (message["value"] for message in row["conversations"])
-            require(row["system"] == SYSTEM and [item["from"] for item in row["conversations"]] == ["human", "gpt"]
+            require(row["system"] == expected_system
+                    and [item["from"] for item in row["conversations"]] == ["human", "gpt"]
                     and user.startswith("Current observation: <image>\nEgoSphere: <image>\nReferring instruction: ")
                     and user.count("<image>") == 2, f"Invalid prompt: {context}")
             action = parse_action(assistant)["action"]

@@ -1,7 +1,6 @@
 """Local records and immutable output locations for HOS BF16 LoRA runs."""
 
 import json
-from math import ceil
 import os
 import shutil
 import signal
@@ -11,8 +10,10 @@ import traceback
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from fcntl import LOCK_EX, LOCK_NB, flock
-from hashlib import file_digest, sha256 as new_sha256
+from hashlib import file_digest
+from hashlib import sha256 as new_sha256
 from importlib.metadata import version
+from math import ceil
 from pathlib import Path
 from time import perf_counter
 
@@ -22,7 +23,11 @@ import yaml
 from configs.paths import CONVERSION_DIR, RAW_ROOT, ROOT
 from data_builder.prepare import read_jsonl
 
-from .runtime import DOG_LORA_EXPERIMENTS, HOS_FOV_LORA_EXPERIMENTS
+from .runtime import (
+    APRS_SMALL_FOV_EXPERIMENT,
+    DOG_LORA_EXPERIMENTS,
+    HOS_FOV_LORA_EXPERIMENTS,
+)
 
 EXPERIMENT_ID = "EXP001"
 VERSIONS = ("llamafactory", "torch", "transformers", "accelerate", "peft", "datasets", "bitsandbytes")
@@ -51,6 +56,8 @@ def timestamp():
 
 
 def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
+    if experiment_id == APRS_SMALL_FOV_EXPERIMENT:
+        return aprs_small_fov_manifest(directory)
     if experiment_id in DOG_LORA_EXPERIMENTS.values():
         from .exp004 import dataset_manifest as dog_manifest
 
@@ -73,6 +80,38 @@ def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
             raise ValueError(f"Unexpected HOS dataset registration or size: {path}")
         manifest["splits"][split] = {**report["splits"][split], "path": str(path), "sha256": sha256(path)}
     return manifest
+
+
+def aprs_small_fov_manifest(directory):
+    directory = directory.resolve(strict=True)
+    registry = directory / "dataset_info.json"
+    metadata = directory / "metadata.json"
+    train = directory / "train.jsonl"
+    report = json.loads(metadata.read_text())
+    registration = json.loads(registry.read_text())["aprs_small_fov_v1"]
+    train_hash = sha256(train)
+    if (report["version"] != "v1" or report["official_split"] != "train"
+            or report["train_jsonl_sha256"] != train_hash
+            or registration != {"file_name": train.name, "formatting": "sharegpt",
+                                 "columns": {"messages": "conversations", "system": "system", "images": "images"}}):
+        raise ValueError(f"Invalid APRS SmallFOV v1 manifest: {directory}")
+    rows = read_jsonl(train)
+    scenes = sorted({row["scene_id"] for row in rows})
+    images = {relative for row in rows for relative in row["images"]}
+    digest = new_sha256()
+    for relative in sorted(images):
+        path = directory / relative
+        if not path.is_relative_to(directory / "images") or path.resolve(strict=True) != path:
+            raise ValueError(f"Expected a local APRS SmallFOV image: {path}")
+        digest.update(relative.encode() + b"\0" + bytes.fromhex(sha256(path)))
+    if (len(rows) != report["split"]["train"] or len(scenes) != report["panorama_scenes"]
+            or len(images) != report["images"] or digest.hexdigest() != report["image_inventory_sha256"]):
+        raise ValueError(f"APRS SmallFOV records or images differ from the frozen snapshot: {directory}")
+    return {"dataset_dir": str(directory), "dataset_info_sha256": sha256(registry),
+            "metadata_sha256": sha256(metadata), "camera": report["camera"], "splits": {"train": {
+                "path": str(train), "sha256": train_hash, "samples": len(rows), "scene_ids": scenes,
+                "trajectories": report["trajectories"], "images_sha256": digest.hexdigest(), **report["actions"],
+            }}}
 
 
 def fov_dataset_manifest(directory, experiment_id):
@@ -180,7 +219,7 @@ def model_record(config):
             "sha256": {file.name: sha256(file) for file in files}}
 
 
-def verify_saved_adapter(config, output):
+def verify_saved_adapter(config, output, *, forward_check=None):
     from peft import PeftModel, get_peft_model_state_dict
     from safetensors.torch import load_file
     from transformers import AutoModelForImageTextToText, AutoProcessor
@@ -198,7 +237,11 @@ def verify_saved_adapter(config, output):
     saved = load_file(output / "adapter_model.safetensors")
     if loaded.keys() != saved.keys() or not all(torch.equal(loaded[key].cpu(), value) for key, value in saved.items()):
         raise RuntimeError("The reloaded LoRA tensors differ from the saved adapter.")
-    return {"adapter_reload_verified": True, "processor_reload_verified": True, "reloaded_lora_tensors": len(loaded)}
+    report = {"adapter_reload_verified": True, "processor_reload_verified": True,
+              "reloaded_lora_tensors": len(loaded)}
+    if forward_check is not None:
+        report.update(forward_check(model, processor))
+    return report
 
 
 def save_results(root, output, attempt, config, train_samples):
@@ -207,7 +250,9 @@ def save_results(root, output, attempt, config, train_samples):
     for file in output.iterdir():
         if file.name in METRIC_FILES or file.suffix == ".png":
             shutil.copy2(file, metrics / file.name)
-    required = ADAPTER_FILES | {"train_results.json", "eval_results.json"}
+    required = ADAPTER_FILES | {"train_results.json"}
+    if config["do_eval"]:
+        required.add("eval_results.json")
     if not all((output / name).is_file() for name in required):
         raise RuntimeError(f"Missing final adapter, processor, tokenizer or metrics in {output}")
     steps = ceil(ceil(train_samples / config["per_device_train_batch_size"]) / config["gradient_accumulation_steps"])

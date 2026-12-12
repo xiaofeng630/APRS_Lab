@@ -710,3 +710,19 @@ metadata/                         版本、相机、中文译文、恢复游标�
 闭环推理可创建 `EgoSphere(1920, 960, center_on_initial_pan=True)`，对每次实际取得的相机观测调用一次
 `update(Observation(...))`，然后用 `render_numbered()` 得到与 ShareGPT 相同的视觉输入。重复访问的
 编号在视角中心附近合并排列，经度边缘周期绘制。`rgb` 返回独立的纯视觉数据。
+
+### APRS SmallFOV v1 的 4B BF16 LoRA
+
+`EXP008` 使用冻结的 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v1`。
+沿用 4B BF16 LoRA Rank 64、原图像预算、2048 Token 上限和 3 轮训练。单卡微批量为 1，
+梯度累积 8。490 条样本全部用于训练，每轮保存可续训 Checkpoint。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  /home/xiaofeng/miniconda3/envs/qwen_vl/bin/python -m training.train_lora train --config aprs_small_fov_v1_lora
+```
+
+命令先运行训练并保存 `outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64/final_adapter/`。
+训练进程退出后，新进程从磁盘加载基座和 Adapter，逐张量核对并运行一次双图前向，结果写入
+`adapter_verification.json`。将 `train` 改为 `smoke` 可试训两步，随后执行同样的独立重载验证。
