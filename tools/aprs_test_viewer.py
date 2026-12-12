@@ -12,6 +12,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from data_builder.aprs_small_fov_rl import OUTPUT as RL_OUTPUT, SUBSETS
 from data_builder.aprs_small_fov_test import OUTPUT
 from memory.projection import erp_to_perspective
 
@@ -61,13 +62,14 @@ class Viewer(BaseHTTPRequestHandler):
     def show_image(self, task, kind):
         row = task["official"]
         name = row["Filename"]
-        if not isinstance(name, str) or Path(name).name != name or row["image_path"] != f"test/{name}":
+        split = self.server.official_split
+        if not isinstance(name, str) or Path(name).name != name or row["image_path"] != f"{split}/{name}":
             return self.send_error(404)
         # Selected tasks always use the self-contained physical copy. Excluded
         # tasks with a shared copy reuse it; other exclusions are reviewed in read-only mode.
         panorama = self.server.root / "panoramas" / name
         if not panorama.is_file() and not task["retained"]:
-            panorama = self.server.source / "test" / name
+            panorama = self.server.source / split / name
         if not panorama.is_file():
             return self.send_error(404)
         if kind == "panorama":
@@ -92,26 +94,47 @@ class Viewer(BaseHTTPRequestHandler):
         return self.send_content(encoded.tobytes(), "image/jpeg")
 
 
+def load_tasks(root, is_rl):
+    tasks = {}
+    if is_rl:
+        targets = json.loads((root / "reward/targets.json").read_text())
+        for split in ("train", "val"):
+            for item in json.loads((root / f"tasks/{split}.json").read_text()):
+                identity = item["id"]
+                tasks[identity] = {**targets[identity], "split": split}
+    else:
+        for name in ("test", "excluded"):
+            tasks.update({item["id"]: item for item in json.loads((root / f"tasks/{name}.json").read_text())})
+    return tasks
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", default=OUTPUT, type=Path)
-    parser.add_argument("--port", default=8781, type=int)
+    parser.add_argument("--rl", action="store_true", help="浏览 EXP009 RL 数据集，默认端口 8783")
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--port", type=int)
     args = parser.parse_args()
-    root = args.dataset.resolve()
+    root = (args.dataset or (RL_OUTPUT if args.rl else OUTPUT)).resolve()
     metadata = json.loads((root / "metadata.json").read_text())
     stats = json.loads((root / "statistics.json").read_text())
-    tasks = {}
-    for name in ("test", "excluded"):
-        tasks.update({item["id"]: item for item in json.loads((root / f"tasks/{name}.json").read_text())})
+    is_rl = metadata["dataset"] == RL_OUTPUT.name
+    tasks = load_tasks(root, is_rl)
     entries = [{"id": task["id"], "category": task["official"]["Category"], "retained": task["retained"],
-                "description": task["official"]["Description"], "reason": task["exclusion_reason"]}
+                "description": task["official"]["Description"], "reason": task["exclusion_reason"],
+                "split": task.get("split")}
                for task in sorted(tasks.values(), key=lambda task: task["id"])]
     cv2.setNumThreads(1)
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Viewer) as server:
+    port = args.port if args.port is not None else (8783 if is_rl else 8781)
+    with ThreadingHTTPServer(("127.0.0.1", port), Viewer) as server:
         server.root, server.source = root, Path(metadata["official_root"])
+        server.official_split = metadata["official_split"]
         server.tasks, server.camera = tasks, metadata["camera"]
         server.catalog = {"tasks": entries, "statistics": stats}
-        print(f"APRS SmallFOV Test 浏览器 http://127.0.0.1:{server.server_port}", flush=True)
+        if is_rl:
+            server.catalog["rl_manifests"] = {
+                name: json.loads((root / f"manifests/{name}.json").read_text())["task_ids"] for name in SUBSETS
+            }
+        print(f"{metadata['dataset']} 浏览器 http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

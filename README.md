@@ -871,3 +871,45 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m data_builder.aprs
 
 该固定样本包含 **195 张独立全景**，EGO 17 条、ALLO 101 条、UNIQ 67 条、MULTIHOP 15 条。
 最佳合法姿态的目标框可见率平均为 **96.44%**，最低为 **80.11%**，其中 **123 条**可完整入框。
+
+## EXP009 · APRS SmallFOV 强化学习数据集
+
+第一阶段生成 `/home/xiaofeng/datasets/APRS/APRS_RL_SmallFOV`。官方 `data/train.parquet` 提供任务和全景，
+沿用 EXP008 的 `train-<六位 Parquet 行号>` 任务 ID。以 EXP008 冻结的
+`APRS_SFT_SmallFOV_Train_v1/train.jsonl` 和轨迹索引确认训练任务，排除同场景的其他任务。
+官方 `data/test.parquet` 仅用于查重。场景查重同时比较文件名和全景图 SHA-256。
+
+可达性沿用 SmallFOV Test 的 52.76° HFOV、31.18° VFOV、从官方初始姿态出发的 15° yaw/pitch 格点，
+以及 ERP 目标框内 256×256 点的可见率。保留最佳合法姿态可见率至少 80% 的全部任务，
+为未达标任务记录格点最大可见率。按全景场景抽取约 10% 至 RL Val，其余场景进入 RL Train。
+场景划分和训练任务抽样分别以种子 42 初始化，从 Train 无放回随机抽取 300 条，
+取相同顺序的前 10 和 50 条作为 `debug10` 和 `pilot50`。
+
+- `panoramas/` 保存入选场景的全景实体副本。
+- `tasks/{train,val}.json` 保存任务 ID、描述、类别、初始姿态和全景路径。
+- `reward/targets.json` 按任务 ID 保存完整官方标注、目标框和球面坐标、最大可见率及最佳合法姿态，仅供环境、Reward 和人工审核使用。
+- `manifests/{debug10,pilot50,train300}.json` 保存固定顺序的 Train 任务 ID。
+- `audit/excluded.json`、`statistics.json`、`integrity.json` 和 `metadata.json` 保存排除记录、统计、完整性检查、来源与文件指纹。
+
+后续策略输入沿用 EXP008 的官方描述、当前 RGB 和已观测 EgoSphere。全景和初始姿态在环境中用于生成观测，
+目标真值和最佳姿态从 Reward 标注读取并留在环境端。数据集不含专家轨迹、推理文本或搜索轨迹。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m data_builder.aprs_small_fov_rl
+~/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_test_viewer --rl
+```
+
+构建需要尚未存在的输出目录，可用 `--output` 指定新目录。打开 [EXP009 RL 数据浏览](http://127.0.0.1:8783/)。
+网页支持 Train、Val 和固定子集切换，展示官方描述、全景上的官方框、初始 RGB 和最佳合法视角。
+通过 SSH 访问时可用 `ssh -L 8783:127.0.0.1:8783 <主机>` 转发端口。
+
+首次发布保留 **4,769 / 8,540** 条任务和 **2,816 / 3,480** 张全景，目录实际占用约 **1.32 GiB**。
+RL Train 有 **4,299 条 / 2,535 张**，RL Val 有 **470 条 / 281 张**。
+入选任务按类别计为 EGO 326、ALLO 2,743、UNIQ 1,504、MULTIHOP 196。最佳合法视角的可见率
+平均为 **95.94%**，2,733 条任务可完整入框。官方 Train 和 Test 的文件名无交集，发现 4 张字节一致的
+跨划分全景，涉及的 10 条 Train 任务已排除。RL Train、RL Val 与 EXP008 训练及官方 Test 均通过场景隔离检查。
+
+后续实验暂定从 EXP008 继续更新 Rank 64 LoRA，以 Group Size 8、最多 20 次搜索决策、Clip Ratio 0.2
+运行 GRPO。成功条件为主动 STOP 且目标框可见率至少 80%。本阶段仅发布数据和审核入口。
+方法参考 [Seek to Segment §4.2](https://arxiv.org/html/2607.02497v1#S4.SS2)。

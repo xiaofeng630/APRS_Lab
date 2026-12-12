@@ -37,6 +37,7 @@
 </header>
 <div class="filters">
   <label id="selection-filter">筛选 <select id="selection"><option value="retained">已入选</option><option value="excluded">未入选</option><option value="all">全部</option></select></label>
+  <label id="rl-filter" hidden>清单 <select id="rl-group"><option value="">全部</option><option value="train">RL Train</option><option value="val">RL Val</option></select></label>
   <label>类别 <select id="category"><option value="">全部</option></select></label>
   <label id="reason-filter" hidden>排除原因 <select id="reason"><option value="">全部</option></select></label>
   <label>查找 <input id="search" type="search" placeholder="任务 ID 或英文描述"></label>
@@ -72,7 +73,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-let catalog, matches = [], index = 0, request;
+let catalog, tasksById, matches = [], index = 0, request;
 const percent = value => value == null ? "—" : (value * 100).toFixed(2) + "%";
 const angleText = (yaw, pitch) => `Yaw ${yaw.toFixed(2)}° · Pitch ${pitch.toFixed(2)}°`;
 function updateImage(id, url) {
@@ -122,7 +123,8 @@ async function show() {
     if (!response.ok) throw Error("无法读取任务");
     const task = await response.json(), row = task.official;
     $("description").textContent = row.Description || "缺少官方目标描述";
-    $("result").textContent = `${task.id} · ${row.Category} · ${task.retained ? "入选" : "未入选"} · 最大可见率 ${percent(task.max_visible_fraction)}`;
+    const group = task.split ? `RL ${task.split === "train" ? "Train" : "Val"}` : (task.retained ? "入选" : "未入选");
+    $("result").textContent = `${task.id} · ${row.Category} · ${group} · 最大可见率 ${percent(task.max_visible_fraction)}`;
     const continuous = task.continuous_check;
     $("reason-text").textContent = task.annotation_error || catalog.statistics.exclusion_labels[task.exclusion_reason] || "";
     if (continuous?.witness_deg) $("reason-text").textContent += `（连续姿态见证 ${percent(continuous.visible_fraction)}）`;
@@ -143,9 +145,12 @@ async function show() {
 }
 function filter() {
   const wanted = $("selection").value, category = $("category").value, reason = $("reason").value;
+  const group = $("rl-group").value, manifest = catalog.rl_manifests?.[group];
+  const candidates = manifest ? manifest.map(id => tasksById.get(id)) : catalog.tasks;
   $("reason-filter").hidden = wanted !== "excluded";
   const query = $("search").value.trim().toLowerCase();
-  matches = catalog.tasks.filter(item => (wanted === "all" || item.retained === (wanted === "retained"))
+  matches = candidates.filter(item => (manifest || !group || item.split === group)
+    && (wanted === "all" || item.retained === (wanted === "retained"))
     && (!category || item.category === category) && (wanted !== "excluded" || !reason || item.reason === reason)
     && (!query || item.id.includes(query) || item.description?.toLowerCase().includes(query)));
   index = 0;
@@ -156,9 +161,16 @@ function filter() {
     const response = await fetch("/api/catalog");
     if (!response.ok) throw Error("无法读取数据集");
     catalog = await response.json();
+    tasksById = new Map(catalog.tasks.map(item => [item.id, item]));
     const stats = catalog.statistics;
     const fov = "HFOV 52.76° / VFOV 31.18°";
-    if (stats.sampling) {
+    if (catalog.rl_manifests) {
+      document.title = $("dataset-heading").textContent = "EXP009 · APRS SmallFOV RL";
+      $("selection-filter").hidden = true;
+      $("rl-filter").hidden = false;
+      for (const name of Object.keys(catalog.rl_manifests)) $("rl-group").add(new Option(name, name));
+      $("total").textContent = `${stats.splits.train.tasks} 条 Train · ${stats.splits.val.tasks} 条 Val · ${stats.panoramas_retained} 张全景 · ${fov}`;
+    } else if (stats.sampling) {
       const {sample_size, source_count, seed} = stats.sampling;
       $("dataset-heading").textContent = `APRS SmallFOV Test · 固定 ${sample_size} 条`;
       $("selection-filter").hidden = true;
@@ -170,7 +182,7 @@ function filter() {
     for (const [reason, count] of Object.entries(stats.exclusions)) {
       $("reason").add(new Option(`${catalog.statistics.exclusion_labels[reason]}（${count}）`,reason));
     }
-    for (const id of ["selection","category","reason"]) $(id).onchange = filter;
+    for (const id of ["selection","category","reason","rl-group"]) $(id).onchange = filter;
     $("search").oninput = filter;
     $("tasks").onchange = () => { index = matches.findIndex(item => item.id === $("tasks").value); show(); };
     $("previous").onclick = () => { index--; show(); };

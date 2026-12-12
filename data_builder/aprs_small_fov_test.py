@@ -62,10 +62,10 @@ def finite_pose(row, keys):
                for key, maximum in zip(keys, (180, 90), strict=True))
 
 
-def evaluate(job):
+def evaluate(job, *, split="test", diagnose_continuous=True):
     index, row, old, error = job
     task = {
-        "id": f"test-{index:06d}", "official_row_index": index,
+        "id": f"{split}-{index:06d}", "official_row_index": index,
         "official": {key: None if isinstance(value, float) and not math.isfinite(value) else value
                      for key, value in row.items()},
         "retained": False, "best_pose_deg": None, "max_visible_fraction": None,
@@ -93,13 +93,15 @@ def evaluate(job):
                 previous_reachable=old.get("small_fov_reachable"))
     if retained:
         task["panorama"] = f"panoramas/{row['Filename']}"
-    else:
+    elif diagnose_continuous:
         disposition, witness, fraction = continuous_fit(rays, best)
         if disposition == "unresolved":
             disposition, witness, fraction = continuous_pitch_sweep(rays)
         task["continuous_check"] = {"status": disposition, "witness_deg": witness, "visible_fraction": fraction}
         task["exclusion_reason"] = {"reachable": "grid_limited", "unreachable": "box_too_large",
                                     "unresolved": "continuous_unresolved"}[disposition]
+    else:
+        task["exclusion_reason"] = "below_visibility_threshold"
     return task
 
 
@@ -151,23 +153,23 @@ def statistics(tasks, rows_before, prior_used, files):
     return stats
 
 
-def jobs_for(dataset, rows, prior):
+def jobs_for(dataset, rows, prior, *, split="test"):
     sizes = {}
     for index, row in enumerate(rows):
         filename = row["Filename"]
         error = None
-        if not isinstance(filename, str) or row["image_path"] != f"test/{filename}" or Path(filename).name != filename:
-            error = "官方路径无效或不属于 Test"
+        if not isinstance(filename, str) or row["image_path"] != f"{split}/{filename}" or Path(filename).name != filename:
+            error = f"官方路径无效或不属于 {split}"
         else:
             if filename not in sizes:
                 try:
-                    with Image.open(dataset / "test" / filename) as image:
+                    with Image.open(dataset / split / filename) as image:
                         sizes[filename] = image.size
                 except OSError:
                     sizes[filename] = None
             if sizes[filename] != (row["Img_W"], row["Img_H"]):
                 error = "全景缺失或尺寸与官方标注不一致"
-        yield index, row, prior.get(f"test-{index:06d}", {}), error
+        yield index, row, prior.get(f"{split}-{index:06d}", {}), error
 
 
 def build(dataset, output, previous, workers):
@@ -231,9 +233,9 @@ def build(dataset, output, previous, workers):
     print(output)
 
 
-def verify_sample_pose(item):
+def verify_sample_pose(item, *, split="test"):
     row, best = item["official"], item["best_pose_deg"]
-    if (item["id"] != f"test-{item['official_row_index']:06d}"
+    if (item["id"] != f"{split}-{item['official_row_index']:06d}"
             or row["Category"] not in CATEGORIES or not row["Description"].strip()
             or not finite_pose(row, ("Pt_Theta", "Pt_Phi")) or not finite_pose(row, ("Box_Theta", "Box_Phi"))
             or not finite_pose(best, ("yaw_deg", "pitch_deg"))
