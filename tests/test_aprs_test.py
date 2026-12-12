@@ -6,6 +6,7 @@ from functools import partial
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 
@@ -119,14 +120,17 @@ class APRSTestMetrics(unittest.TestCase):
             self.assertTrue((output / failed_doc["observations"][0]["egosphere"]).is_file())
             saved = output / "exp008/test-000002/trajectory.json"
             snap = saved.stat().st_mtime_ns
+            rendezvous = Barrier(2, timeout=10)
 
             def resume(rgb, ego, description, *, pan, tilt):
+                self.assertEqual((pan, tilt), (0, 0))
                 calls.append(description)
+                rendezvous.wait()
                 return stop
 
             calls.clear()
-            report = run_full(*args, resume)
-            self.assertEqual(calls, ["api", "broken"])
+            report = run_full(*args, resume, concurrency=2)
+            self.assertCountEqual(calls, ["api", "broken"])
             self.assertTrue(report["complete"])
             self.assertEqual(report["summaries"]["exp008"]["sr_search"], 1.0)
             self.assertEqual(saved.stat().st_mtime_ns, snap)

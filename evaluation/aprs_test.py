@@ -5,12 +5,15 @@ import csv
 import json
 import re
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, CancelledError, ThreadPoolExecutor, wait
+from contextlib import closing
 from dataclasses import replace
 from functools import partial
 from io import StringIO
 from math import atan2, cos, degrees, isfinite, radians, sin, sqrt
 from pathlib import Path
 from random import Random
+from threading import Event
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
@@ -29,10 +32,10 @@ from data_builder.aprs_visibility import EPS, box_angles, frame_margin, frustum_
 from data_builder.hos_fov_pilot import file_hash
 from data_builder.teacher import lock_directory
 from memory.projection import erp_to_perspective
+from models.client import _connection, _session
 from models.inference import (
     IMAGE_MAX_PIXELS,
     IMAGE_MIN_PIXELS,
-    check_service,
     infer_action,
 )
 from tools.aprs_annotator.geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility
@@ -56,6 +59,7 @@ CAMERA = HFOV, VFOV, RGB_SIZE
 SEED, MAX_STEPS = 42, 20
 CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
 FULL = "full1448"
+BENCHMARK = "benchmark"
 FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
 FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
 API_ATTEMPTS = 3
@@ -337,9 +341,10 @@ def check_training_overlap(model, tasks):
 
 
 def check_adapter(endpoint, model, config):
-    check_service(base_url=endpoint, served_model=SERVED_MODEL)
-    response = requests.get(f"{endpoint}/models", timeout=15)
-    response.raise_for_status()
+    endpoint, key = _connection("local", endpoint, None)
+    with _session(key) as session:
+        response = session.get(f"{endpoint}/models", timeout=15)
+        response.raise_for_status()
     served = {item["id"]: item for item in response.json()["data"]}
     adapter = served[SERVED_MODEL]
     base = served[adapter["parent"]]
@@ -433,82 +438,130 @@ def retry_inference(request, *args, **kwargs):
     return reply
 
 
-def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request):
+def episode_results(names, run_episode, concurrency, stop):
+    if concurrency == 1:
+        yield from map(run_episode, names)
+        return
+    with ThreadPoolExecutor(max_workers=concurrency) as pool:
+        names = iter(names)
+        active = set()
+        try:
+            for _ in range(concurrency):
+                if (name := next(names, None)) is not None:
+                    active.add(pool.submit(run_episode, name))
+            while active:
+                done, active = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    yield future.result()
+                    if (name := next(names, None)) is not None:
+                        active.add(pool.submit(run_episode, name))
+        except BaseException:
+            stop.set()
+            for future in active:
+                future.cancel()
+            raise
+
+
+def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request, *, concurrency=1):
     tracks, failures = {}, {}
-    for name in tasks:
+
+    def restore_checkpoint(name):
         folder = output / "exp008" / name
         if (folder / "trajectory.json").is_file():
             tracks[name] = read_json(folder / "trajectory.json")
+            failures.pop(name, None)
         else:
             errors = sorted(folder.glob("attempt-*/failure.json"))
             if errors:
                 failures[name] = read_json(errors[-1])
+
+    for name in tasks:
+        restore_checkpoint(name)
     remaining = len(tasks) - len(tracks)
-    print(f"EXP008 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}）", flush=True)
+    print(f"EXP008 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}），"
+          f"任务并发 {concurrency}", flush=True)
     report = publish(output, plan, tasks, tracks, catalog, failures=failures)
     if not remaining:
         return report
-    started = monotonic()
     successes = sum(doc["metrics"]["success"] for doc in tracks.values())
     decisions = sum(doc["metrics"]["decisions"] for doc in tracks.values())
-    processed = 0
+    stop = Event()
+
+    def request_step(*args, **kwargs):
+        if stop.is_set():
+            raise CancelledError()
+        return request(*args, **kwargs)
+
+    def run_episode(name):
+        task_started = monotonic()
+        row, task = catalog["tasks"][name]["official"], tasks[name]
+        folder = output / "exp008" / name
+        number = max((int(path.name[8:]) for path in folder.glob("attempt-*")), default=0) + 1
+        attempt_dir = folder / f"attempt-{number:06d}"
+        attempt_dir.mkdir(parents=True)
+        failure = None
+        try:
+            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True)
+            policy_task = {key: task[key] for key in ("instruction", "initial_pose_deg")}
+            doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request_step,
+                            camera=CAMERA, numbered=True, attempt_dir=attempt_dir)
+            doc["task"] = task
+            doc["metrics"] = score_track(doc, row, True)
+            save_target_view(output, name, panorama, row)
+            doc["task_elapsed_seconds"] = monotonic() - task_started
+            if doc["end_reason"] == "api_error":
+                trajectory = attempt_dir / "trajectory.json"
+                write_json(trajectory, doc)
+                failure = {"end_reason": "api_error", "error": doc["steps"][-1]["error"],
+                           "trajectory_url": trajectory.relative_to(output).as_posix()}
+        except CancelledError:
+            raise
+        except Exception as error:
+            # A task can fail independently. Checkpoint writes still propagate.
+            failure = {"end_reason": "task_error", "error": f"{type(error).__name__}: {error}"}
+        if failure:
+            write_json(attempt_dir / "failure.json", failure)
+            return name, None, failure
+        write_json(folder / "trajectory.json", doc)
+        return name, doc, None
+
+    pending = [name for name in tasks if name not in tracks]
+    started = monotonic()
     try:
         check_adapter(endpoint, model, config)
-        for name, task in tasks.items():
-            if name in tracks:
-                continue
-            row = catalog["tasks"][name]["official"]
-            folder = output / "exp008" / name
-            number = max((int(path.name[8:]) for path in folder.glob("attempt-*")), default=0) + 1
-            attempt_dir = folder / f"attempt-{number:06d}"
-            attempt_dir.mkdir(parents=True)
-            failure = None
-            try:
-                panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True)
-                policy_task = {key: task[key] for key in ("instruction", "initial_pose_deg")}
-                doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request,
-                                camera=CAMERA, numbered=True, attempt_dir=attempt_dir)
-                doc["task"] = task
-                doc["metrics"] = score_track(doc, row, True)
-                save_target_view(output, name, panorama, row)
-                if doc["end_reason"] == "api_error":
-                    trajectory = attempt_dir / "trajectory.json"
-                    write_json(trajectory, doc)
-                    failure = {"end_reason": "api_error", "error": doc["steps"][-1]["error"],
-                               "trajectory_url": trajectory.relative_to(output).as_posix()}
-            except Exception as error:
-                # A task can fail independently of the service or scorer. Checkpoint writes still propagate.
-                failure = {"end_reason": "task_error", "error": f"{type(error).__name__}: {error}"}
-            if failure:
-                write_json(attempt_dir / "failure.json", failure)
-                failures[name] = failure
-                status = f"{failure['end_reason']}: {failure['error']}"
-            else:
-                write_json(folder / "trajectory.json", doc)
-                failures.pop(name, None)
-                tracks[name] = doc
-                decisions += doc["metrics"]["decisions"]
-                successes += doc["metrics"]["success"]
-                status = f"{doc['end_reason']}，可见率 {doc['metrics']['final_visible_fraction']:.1%}"
-            processed += 1
-            scored = len(tracks)
-            eta = (monotonic() - started) * (remaining - processed) / processed
-            rates = (f"SR_search {successes / scored:.2%}，平均决策步数 {decisions / scored:.2f}"
-                     if scored else "SR_search / 平均决策步数 待评分")
-            print(f"[{processed}/{remaining}] {name} {task['category']} {status} | "
-                  f"已评分 {scored}/{len(tasks)}，待重试 {len(failures)} | {rates} | ETA {eta / 60:.1f} 分钟",
-                  flush=True)
+        with closing(episode_results(pending, run_episode, concurrency, stop)) as results:
+            for processed, (name, doc, failure) in enumerate(results, 1):
+                if failure:
+                    failures[name] = failure
+                    status = f"{failure['end_reason']}: {failure['error']}"
+                else:
+                    failures.pop(name, None)
+                    tracks[name] = doc
+                    decisions += doc["metrics"]["decisions"]
+                    successes += doc["metrics"]["success"]
+                    status = f"{doc['end_reason']}，可见率 {doc['metrics']['final_visible_fraction']:.1%}"
+                scored = len(tracks)
+                eta = (monotonic() - started) * (remaining - processed) / processed
+                rates = (f"SR_search {successes / scored:.2%}，平均决策步数 {decisions / scored:.2f}"
+                         if scored else "SR_search / 平均决策步数 待评分")
+                print(f"[{processed}/{remaining}] {name} {tasks[name]['category']} {status} | "
+                      f"已评分 {scored}/{len(tasks)}，待重试 {len(failures)} | {rates} | ETA {eta / 60:.1f} 分钟",
+                      flush=True)
     finally:
+        if stop.is_set():
+            for name in pending:
+                if name not in tracks:
+                    restore_checkpoint(name)
         report = publish(output, plan, tasks, tracks, catalog, failures=failures)
     return report
 
 
-def run(dataset, output, model, endpoint, selection, catalog, selected, timeout):
+def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1):
     config = verify_training(model)
     names = selected[selection]
     adapter = model / "final_adapter"
     check_training_overlap(model, catalog["tasks"])
-    full = selection == FULL
+    full = selection in (FULL, BENCHMARK)
     if full:
         verify_model(model, config)
         for key in ("model_name_or_path", "dataset_dir"):
@@ -529,6 +582,8 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
     if full:
         plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
                     action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
+    if selection == BENCHMARK:
+        plan["concurrency"] = concurrency
     request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
                                             timeout=timeout, strict_response=True, system_prompt=SYSTEM,
                                             **GENERATION))
@@ -568,7 +623,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
                     tracks[name] = doc
         if full:
             return run_full(dataset, output, model, endpoint, config, plan, tasks, catalog,
-                            partial(retry_inference, request))
+                            partial(retry_inference, request), concurrency=concurrency)
         publish(output, plan, tasks, tracks, catalog)
         if len(tracks) < len(names):
             check_adapter(endpoint, model, config)
@@ -613,16 +668,29 @@ def print_full_summary(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL))
+    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL, BENCHMARK))
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--model", default=MODEL, type=Path)
     parser.add_argument("--plan-dir", default=OUTPUT / "plan", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-url", default="http://127.0.0.1:9016/v1")
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument("--concurrency", type=int, choices=(1, 2), default=1,
+                        help="同时运行的独立搜索任务数，适用于 full1448 和 benchmark")
+    parser.add_argument("--task-list", type=Path, help="benchmark 的 JSON 任务 ID 清单")
     parser.add_argument("--check-only", action="store_true", help="校验全量数据和模型文件，随即退出")
     args = parser.parse_args()
-    full = args.mode == FULL
+    full = args.mode in (FULL, BENCHMARK)
+    if args.mode == BENCHMARK:
+        if not args.output or not args.task_list:
+            parser.error("benchmark 需要独立的 --output 及 --task-list")
+        benchmark_output = args.output.resolve()
+        if benchmark_output.is_relative_to(FULL_OUTPUT) or FULL_OUTPUT.is_relative_to(benchmark_output):
+            parser.error("benchmark 输出目录必须独立于正式评测目录")
+    elif args.task_list:
+        parser.error("--task-list 仅适用于 benchmark")
+    if args.concurrency != 1 and not full:
+        parser.error("--concurrency 2 适用于 full1448 和 benchmark")
     dataset = (args.dataset or (SMALL_FOV_DATASET if full else DATASET)).resolve()
     model = args.model.resolve()
     directory = args.plan_dir.resolve()
@@ -646,7 +714,15 @@ def main():
                 print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 EXP008 本地模型")
                 print(json.dumps(FULL_COUNTS, ensure_ascii=False))
                 return
-            report = run(dataset, output, model, endpoint, FULL, catalog, {FULL: list(catalog["tasks"])}, args.timeout)
+            names = list(catalog["tasks"])
+            if args.mode == BENCHMARK:
+                names = read_json(args.task_list)
+                if (not isinstance(names, list) or not names or any(
+                    not isinstance(name, str) or name not in catalog["tasks"] for name in names
+                ) or len(names) != len(set(names))):
+                    raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
+            report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
+                         concurrency=args.concurrency)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):
                 print(output / filename)

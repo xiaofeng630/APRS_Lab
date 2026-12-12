@@ -750,7 +750,7 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 
 ### 运行
 
-终端一启动本地 EXP008 推理服务。命令选择第 0 张 GPU，采用 BF16、2048 Token 上限、单并发和 0.82 显存比例。启动前用 `nvidia-smi` 确认所选卡的空闲显存。
+终端一启动本地 EXP008 推理服务。命令选择第 0 张 GPU，采用 BF16、2048 Token 上限和 0.82 显存比例，允许同时处理两个请求。评测客户端仍默认串行。启动前用 `nvidia-smi` 确认所选卡的空闲显存。
 
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
@@ -759,7 +759,8 @@ adapter="$PWD/outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64/final
 env -u PYTHONPATH HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$base" \
   --host 127.0.0.1 --port 9016 --served-model-name Qwen3-VL-4B-Instruct \
   --dtype bfloat16 --seed 42 --max-model-len 2048 --enforce-eager \
-  --gpu-memory-utilization 0.82 --max-num-seqs 1 --generation-config vllm \
+  --gpu-memory-utilization 0.82 --max-num-seqs 2 --generation-config vllm \
+  --no-enable-prefix-caching --mm-processor-cache-gb 0 \
   --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
   --limit-mm-per-prompt '{"image":2,"video":0}' --enable-lora --max-lora-rank 64 \
   --lora-modules "aprs-exp008=$adapter"
@@ -777,6 +778,31 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_t
 ```
 
 中断后在终端二原样重跑上述命令。程序核对运行清单，跳过已提交 `trajectory.json` 的任务，并从官方初始姿态重试其余任务。每次模型 API 异常最多尝试 3 次，单条任务用尽重试后会保留错误与已有输出并继续。运行期间逐条打印进度、累计 SR_search、平均决策步数和预计剩余时间。
+
+### 任务级并发与性能对照
+
+`full1448` 支持 `--concurrency 1`（默认）和 `--concurrency 2`。双并发任务共享同一服务及同一组权重，每个任务独立维护相机和 EgoSphere，并按步串行请求。并发数可以在续跑时切换，原正式目录与已完成任务可继续使用。Ctrl+C 后，进行中的决策在当前请求及其重试完成或超时后结束，未评分任务下次从初始视角重试。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test full1448 \
+  --concurrency 2 --output outputs/evaluation/aprs-test/EXP008_smallfov_full1448
+```
+
+固定子集性能测试使用 `benchmark`，要求提供入选任务 ID 的 JSON 数组及独立输出目录。两组应在同一个服务上使用同一清单及同样的生成参数，计时前分别预热。为控制先后顺序带来的缓存差异，本次对照使用 `--no-enable-prefix-caching --mm-processor-cache-gb 0`。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+bench=outputs/evaluation/aprs-test/EXP008_concurrency_benchmark_controlled
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test benchmark \
+  --task-list "$bench/tasks.json" --concurrency 1 --output "$bench/repeat-c1"
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test benchmark \
+  --task-list "$bench/tasks.json" --concurrency 2 --output "$bench/repeat-c2"
+```
+
+本机 RTX 5060 Ti 16 GB 的受控对照中，两组各执行 81 次模型请求，端到端用时 113.17 秒和 75.27 秒，实际加速 1.50 倍。采样峰值显存分别为 12,157 MiB 和 12,153 MiB，SR_search 均为 50%。双并发组 277 次采样观测到两个请求同时运行，未采样到等待队列。
+
+对照目录包含 `comparison.csv`、固定十条任务清单、逐任务轨迹、显存与利用率采样及服务端请求计数。模型吞吐以 vLLM 已完成请求数除以闭环端到端耗时计算。`validation.json` 记录逐任务对照及正式目录前后校验。
 
 结束后，终端、`summary.json` 和 `summary.csv` 自动给出整体及四类任务的指标。若仍有技术失败，汇总会标明已评分、待重试和未运行数量，以已评分任务计算指标，命令以状态 1 结束。逐任务结果位于 `exp008/<task-id>/trajectory.json`，历次尝试的逐步 RGB、编号 EgoSphere 和失败记录位于对应的 `attempt-*/`。完整跑一遍最多产生 60,816 张逐帧 PNG，后续重试会额外占用磁盘。
 
