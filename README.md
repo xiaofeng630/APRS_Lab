@@ -777,3 +777,36 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_t
 ```bash
 ~/miniconda3/envs/qwen_vl/bin/python -m http.server 8780 --bind 127.0.0.1 --directory outputs/evaluation/aprs-test
 ```
+
+## APRS SmallFOV 独立测试数据集
+
+默认发布到 `/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV`。构建只读取官方 `data/test.parquet` 和
+`test/` 全景图，用于数据核查和后续评测准备。每个入选场景复制一张原始全景，原图编码与字节保持一致。
+
+### 筛选方法
+
+- 相机 HFOV 52.76°、VFOV 31.18°。以每条任务的官方初始方向为动作格点原点，yaw 按 360° 周期包裹，
+  pitch 保持在 ±90° 内，两轴间隔 15°。保存格点最大可见率和取得该值的合法姿态。
+- 可见率沿用标注工具原 ERP 目标框内 256×256 个采样点的视锥占比。复用上一轮结果的可达见证作为初值，
+  再用视锥平面保守上界裁剪格点。所有仍可能超过当前最佳值的格点都重新计算，因此求得的是此采样口径下的最大值。
+- 最大值不足 80% 时，对连续 yaw/pitch 空间做分支定界。找到满足阈值的见证姿态则归为格点限制。若所有姿态区域都被
+  证明无法达标，则归为目标框几何无法装入小视野。接近阈值时，额外在分段 yaw 区间上扫描细采样射线的允许 pitch
+  区间以收紧上界。若预算内不能判定，保留为独立的未证实类别。
+- `tasks/test.json` 和 `tasks/excluded.json` 合起来覆盖完整官方 Test。每条记录保留官方原始字段及用于追溯的
+  `test-<Parquet 行号>`。入选组的 `panorama` 字段引用本地实体副本。被排除的场景可在浏览网页中只读回看官方原图。
+
+### 构建与浏览
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m data_builder.aprs_small_fov_test
+~/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_test_viewer
+```
+
+浏览地址为 [http://127.0.0.1:8781](http://127.0.0.1:8781)。可切换入选与未入选任务，对照官方框、初始 RGB
+及最佳合法 RGB。预览在浏览时渲染。`metadata.json` 记录官方 Parquet 指纹、实体副本校验值和完整性检查。
+`statistics.json` 记录各类别保留率、排除原因及尺寸和最大可见率分布。
+
+当前发布包含 **1,448/2,559 条任务**和 **1,127/1,491 张全景**。保留：EGO 120/367、ALLO 787/1,021、
+UNIQ 461/1,023、MULTIHOP 80/148。未入选中 132 条受格点限制，978 条在连续姿态下也无法达到阈值，
+1 条缺少官方初始姿态。入选任务有 817 条可完整入框。

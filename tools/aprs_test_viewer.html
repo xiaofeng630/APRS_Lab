@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APRS SmallFOV Test</title>
+<style>
+  :root { color-scheme: dark; background: #11191c; color: #ecf3f5; font: 15px/1.55 system-ui, sans-serif }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: auto; max-width: 1320px; padding: 24px clamp(12px,3vw,36px) }
+  h1,h2,p,figure { margin: 0 }
+  h1 { font-size: 24px }
+  h2 { font-size: 16px }
+  .muted,figcaption { color: #abbfc6 }
+  label { display: inline-flex; align-items: center; gap: 6px }
+  select,button,input { font: inherit; padding: 5px 9px; border: 1px solid #52656c; border-radius: 5px; background: #233238 }
+  button:not(:disabled) { cursor:pointer }
+  #tasks { max-width: 100% }
+  .filters { display:flex; flex-wrap:wrap; gap:10px; margin: 16px 0; align-items:center }
+  #details { display:grid; gap:12px; margin-top:18px }
+  .cards { display:grid; gap:12px; grid-template-columns:1fr 1fr }
+  .card { background:#19262a; border:1px solid #35474c; border-radius:8px; padding:12px }
+  figure img { display:block; width:100%; background:#080d0f }
+  #panorama { position:relative }
+  #panorama img { height:auto; image-orientation:none }
+  .box { position:absolute; border:2px solid #ffd26e; background:#ffd26e15; pointer-events:none }
+  .center { position:absolute;transform:translate(-50%,-50%);color:#fff191;pointer-events:none;font-weight:bold }
+  .current { color:#9eeecf }
+  a { color:#9eeecf }
+  #error { color:#ffafb9 }
+  @media (max-width:725px) { .cards { grid-template-columns:1fr } }
+</style>
+<header>
+  <h1>APRS SmallFOV Test</h1>
+  <p id="total" class="muted"></p>
+  <a href="/statistics.json">完整统计 JSON</a>
+</header>
+<div class="filters">
+  <label>筛选 <select id="selection"><option value="retained">已入选</option><option value="excluded">未入选</option><option value="all">全部</option></select></label>
+  <label>类别 <select id="category"><option value="">全部</option></select></label>
+  <label id="reason-filter" hidden>排除原因 <select id="reason"><option value="">全部</option></select></label>
+  <label>查找 <input id="search" type="search" placeholder="任务 ID 或英文描述"></label>
+</div>
+<div class="filters">
+  <button id="previous" type="button">上一条</button>
+  <button id="next" type="button">下一条</button>
+  <label>任务 <select id="tasks"></select></label>
+  <span id="position" class="muted"></span>
+</div>
+<p id="error" role="status"></p>
+<main id="details" hidden>
+  <div class="card">
+    <h2 id="description"></h2>
+    <p id="result" class="current"></p>
+    <p id="reason-text" class="muted"></p>
+  </div>
+  <div class="cards">
+    <figure class="card">
+      <figcaption id="initial-caption">官方初始相机姿态</figcaption>
+      <img id="initial" alt="官方初始 RGB 视角">
+    </figure>
+    <figure class="card">
+      <figcaption id="best-caption">最佳合法小 FOV 姿态</figcaption>
+      <img id="best" alt="最佳合法 RGB 视角">
+    </figure>
+  </div>
+  <figure class="card">
+    <figcaption id="pano-caption">原始全景及官方目标框</figcaption>
+    <div id="panorama"><img id="pano-image" alt="原始全景"></div>
+  </figure>
+</main>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let catalog, matches = [], index = 0, request;
+const percent = value => value == null ? "—" : (value * 100).toFixed(2) + "%";
+const angleText = (yaw, pitch) => `Yaw ${yaw.toFixed(2)}° · Pitch ${pitch.toFixed(2)}°`;
+function updateImage(id, url) {
+  const image = $(id);
+  image.hidden = !url;
+  if (url) image.src = url;
+  else image.removeAttribute("src");
+}
+function overlay(row) {
+  document.querySelectorAll("#panorama .box, #panorama .center").forEach(node => node.remove());
+  const {Img_W: w, Img_H: h, Box_X: x, Box_Y: y, Box_W: bw, Box_H: bh} = row;
+  if ([w,h,x,y,bw,bh].some(value => value == null) || !w || !h) return;
+  const start = ((x % w) + w) % w;
+  const parts = [[start, Math.min(w - start, bw)]];
+  if (start + bw > w) parts.push([0, start + bw - w]);
+  for (const [left, width] of parts) {
+    const box = document.createElement("span");
+    box.className = "box";
+    Object.assign(box.style,{left:`${left / w * 100}%`,top:`${y / h * 100}%`,
+      width:`${width / w * 100}%`,height:`${bh / h * 100}%`});
+    $("panorama").append(box);
+  }
+  if (row.Box_Theta == null || row.Box_Phi == null) return;
+  const center = document.createElement("span");
+  center.className = "center";
+  center.textContent = "✚";
+  center.style.left = ((row.Box_Theta + 180) % 360) / 360 * 100 + "%";
+  center.style.top = (90 - row.Box_Phi) / 180 * 100 + "%";
+  $("panorama").append(center);
+}
+async function show() {
+  request?.abort();
+  const current = matches[index];
+  $("previous").disabled = index < 1;
+  $("next").disabled = index + 1 >= matches.length;
+  $("position").textContent = current ? `${index + 1} / ${matches.length}` : "0 条任务";
+  const first = Math.floor(index / 100) * 100;
+  $("tasks").replaceChildren(...matches.slice(first, first + 100).map(item =>
+    new Option(`${item.id} · ${item.category}`, item.id, false, item.id === current.id)));
+  $("details").hidden = true;
+  $("error").textContent = "";
+  if (!current) return;
+  request = new AbortController();
+  try {
+    const endpoint = "/api/" + current.id;
+    const response = await fetch(endpoint + "/task", {signal:request.signal});
+    if (!response.ok) throw Error("无法读取任务");
+    const task = await response.json(), row = task.official;
+    $("description").textContent = row.Description || "缺少官方目标描述";
+    $("result").textContent = `${task.id} · ${row.Category} · ${task.retained ? "入选" : "未入选"} · 最大可见率 ${percent(task.max_visible_fraction)}`;
+    const continuous = task.continuous_check;
+    $("reason-text").textContent = task.annotation_error || catalog.statistics.exclusion_labels[task.exclusion_reason] || "";
+    if (continuous?.witness_deg) $("reason-text").textContent += `（连续姿态见证 ${percent(continuous.visible_fraction)}）`;
+    const initialValid = row.Pt_Theta != null && row.Pt_Phi != null;
+    const best = task.best_pose_deg;
+    $("initial-caption").textContent = initialValid ? `官方初始 · ${angleText(row.Pt_Theta,row.Pt_Phi)}` : "官方初始姿态缺失";
+    $("best-caption").textContent = best ? `最佳合法 · ${angleText(best.yaw_deg,best.pitch_deg)}` : "最佳合法姿态不可计算";
+    $("pano-caption").textContent = row.Box_Theta != null && row.Box_Phi != null
+      ? `原始全景与官方框 · 目标中心 ${angleText(row.Box_Theta,row.Box_Phi)}` : "原始全景与官方框";
+    updateImage("initial", initialValid ? endpoint + "/initial" : null);
+    updateImage("best", best ? endpoint + "/best" : null);
+    updateImage("pano-image", endpoint + "/panorama");
+    overlay(row);
+    $("details").hidden = false;
+  } catch (error) {
+    if (error.name !== "AbortError") $("error").textContent = error.message;
+  }
+}
+function filter() {
+  const wanted = $("selection").value, category = $("category").value, reason = $("reason").value;
+  $("reason-filter").hidden = wanted !== "excluded";
+  const query = $("search").value.trim().toLowerCase();
+  matches = catalog.tasks.filter(item => (wanted === "all" || item.retained === (wanted === "retained"))
+    && (!category || item.category === category) && (wanted !== "excluded" || !reason || item.reason === reason)
+    && (!query || item.id.includes(query) || item.description?.toLowerCase().includes(query)));
+  index = 0;
+  show();
+}
+(async () => {
+  try {
+    const response = await fetch("/api/catalog");
+    if (!response.ok) throw Error("无法读取数据集");
+    catalog = await response.json();
+    const stats = catalog.statistics;
+    $("total").textContent = `${stats.tasks_retained} / ${stats.tasks_before} 条入选 · ${stats.panoramas_retained} / ${stats.panoramas_before} 张全景 · HFOV 52.76° / VFOV 31.18°`;
+    for (const category of Object.keys(stats.categories)) $("category").add(new Option(category, category));
+    for (const [reason, count] of Object.entries(stats.exclusions)) {
+      $("reason").add(new Option(`${catalog.statistics.exclusion_labels[reason]}（${count}）`,reason));
+    }
+    for (const id of ["selection","category","reason"]) $(id).onchange = filter;
+    $("search").oninput = filter;
+    $("tasks").onchange = () => { index = matches.findIndex(item => item.id === $("tasks").value); show(); };
+    $("previous").onclick = () => { index--; show(); };
+    $("next").onclick = () => { index++; show(); };
+    filter();
+  } catch (error) {
+    $("error").textContent = error.message;
+  }
+})();
+</script>
+</html>
