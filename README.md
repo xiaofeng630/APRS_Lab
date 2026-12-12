@@ -848,3 +848,26 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m data_builder.aprs
 当前发布包含 **1,448/2,559 条任务**和 **1,127/1,491 张全景**。保留：EGO 120/367、ALLO 787/1,021、
 UNIQ 461/1,023、MULTIHOP 80/148。未入选中 132 条受格点限制，978 条在连续姿态下也无法达到阈值，
 1 条缺少官方初始姿态。入选任务有 817 条可完整入框。
+
+### 固定 200 条阶段性测试集
+
+`APRS_Test_SmallFOV_200` 按源 `tasks/test.json` 的数组顺序，对 1,448 条入选任务使用
+`random.Random(42).sample` 无放回抽样。源清单顺序和随机种子决定抽样结果。每条入选记录完整保留其原始 ID、
+官方描述、目标框、初始朝向和最佳合法姿态，并复制字节一致的全景文件。非抽中任务留在原数据集，子集的
+`tasks/excluded.json` 为空。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m data_builder.aprs_small_fov_test --sample-200
+~/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_test_viewer \
+  --dataset /home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_200 --port 8782
+```
+
+复用工具在 [http://127.0.0.1:8782](http://127.0.0.1:8782) 浏览这 200 条任务；原全量浏览入口仍使用 8781。
+以后使用此数据集的 `tasks/test.json` 及 `sampling.json` 中固定的任务顺序。抽样清单记录种子、源清单指纹和
+原始任务 ID。`metadata.json` 保存数据集 SHA-256、指纹覆盖范围、逐图哈希和完整性检查。
+`statistics.json` 保存类别数量、最大可见率分布和全景字节数。构建会复核每条任务最佳姿态的 15° 格点约束，
+并重算其 52.76° × 31.18° 视场内的官方框可见率。发布时需要一个尚未存在的输出目录。
+
+该固定样本包含 **195 张独立全景**，EGO 17 条、ALLO 101 条、UNIQ 67 条、MULTIHOP 15 条。
+最佳合法姿态的目标框可见率平均为 **96.44%**，最低为 **80.11%**，其中 **123 条**可完整入框。

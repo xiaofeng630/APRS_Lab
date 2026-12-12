@@ -31,12 +31,12 @@
   @media (max-width:725px) { .cards { grid-template-columns:1fr } }
 </style>
 <header>
-  <h1>APRS SmallFOV Test</h1>
+  <h1 id="dataset-heading">APRS SmallFOV Test</h1>
   <p id="total" class="muted"></p>
   <a href="/statistics.json">完整统计 JSON</a>
 </header>
 <div class="filters">
-  <label>筛选 <select id="selection"><option value="retained">已入选</option><option value="excluded">未入选</option><option value="all">全部</option></select></label>
+  <label id="selection-filter">筛选 <select id="selection"><option value="retained">已入选</option><option value="excluded">未入选</option><option value="all">全部</option></select></label>
   <label>类别 <select id="category"><option value="">全部</option></select></label>
   <label id="reason-filter" hidden>排除原因 <select id="reason"><option value="">全部</option></select></label>
   <label>查找 <input id="search" type="search" placeholder="任务 ID 或英文描述"></label>
@@ -157,7 +157,15 @@ function filter() {
     if (!response.ok) throw Error("无法读取数据集");
     catalog = await response.json();
     const stats = catalog.statistics;
-    $("total").textContent = `${stats.tasks_retained} / ${stats.tasks_before} 条入选 · ${stats.panoramas_retained} / ${stats.panoramas_before} 张全景 · HFOV 52.76° / VFOV 31.18°`;
+    const fov = "HFOV 52.76° / VFOV 31.18°";
+    if (stats.sampling) {
+      const {sample_size, source_count, seed} = stats.sampling;
+      $("dataset-heading").textContent = `APRS SmallFOV Test · 固定 ${sample_size} 条`;
+      $("selection-filter").hidden = true;
+      $("total").textContent = `${sample_size} / ${source_count} 条抽样 · ${stats.panoramas_retained} 张全景 · 种子 ${seed} · ${fov}`;
+    } else {
+      $("total").textContent = `${stats.tasks_retained} / ${stats.tasks_before} 条入选 · ${stats.panoramas_retained} / ${stats.panoramas_before} 张全景 · ${fov}`;
+    }
     for (const category of Object.keys(stats.categories)) $("category").add(new Option(category, category));
     for (const [reason, count] of Object.entries(stats.exclusions)) {
       $("reason").add(new Option(`${catalog.statistics.exclusion_labels[reason]}（${count}）`,reason));

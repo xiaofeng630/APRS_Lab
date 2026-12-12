@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from itertools import pairwise
 from pathlib import Path
+from random import Random
 from tempfile import TemporaryDirectory
 
 import numpy as np
@@ -22,12 +23,17 @@ from data_builder.aprs_small_fov_geometry import (
     continuous_fit,
     continuous_pitch_sweep,
     grid_maximum,
+    legal_poses,
 )
 from tools.aprs_annotator.geometry import box_visibility
 from tools.aprs_annotator.session import write_json
 from tools.aprs_annotator.small_fov_catalog import CAMERA, DATASET, STEP, STOP_THRESHOLD
 
 OUTPUT = DATASET.with_name("APRS_Test_SmallFOV")
+SAMPLE_OUTPUT = OUTPUT.with_name("APRS_Test_SmallFOV_200")
+SAMPLE_SEED = 42
+SAMPLE_SIZE = 200
+SOURCE_SIZE = 1448
 PREVIOUS = ROOT / "outputs/evaluation/aprs-test/plan/official-test.json"
 CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
 REASONS = {
@@ -41,6 +47,14 @@ REASONS = {
 def sha(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def copy_panorama(original, destination, expected_digest):
+    shutil.copyfile(original, destination)
+    digest = sha(destination)
+    if destination.is_symlink() or destination.samefile(original) or digest != expected_digest:
+        raise RuntimeError(f"全景副本校验失败：{destination.name}")
+    return {"sha256": digest, "bytes": destination.stat().st_size}
 
 
 def finite_pose(row, keys):
@@ -188,11 +202,7 @@ def build(dataset, output, previous, workers):
             if relative not in files:
                 original = dataset / row["image_path"]
                 destination = stage / relative
-                shutil.copyfile(original, destination)
-                digest = sha(destination)
-                if destination.is_symlink() or destination.samefile(original) or digest != sha(original):
-                    raise RuntimeError(f"全景副本校验失败：{relative}")
-                files[relative] = {"sha256": digest, "bytes": destination.stat().st_size}
+                files[relative] = copy_panorama(original, destination, sha(original))
         verified = 0
         for item in tasks:
             best = item["best_pose_deg"]
@@ -221,17 +231,114 @@ def build(dataset, output, previous, workers):
     print(output)
 
 
+def verify_sample_pose(item):
+    row, best = item["official"], item["best_pose_deg"]
+    if (item["id"] != f"test-{item['official_row_index']:06d}"
+            or row["Category"] not in CATEGORIES or not row["Description"].strip()
+            or not finite_pose(row, ("Pt_Theta", "Pt_Phi")) or not finite_pose(row, ("Box_Theta", "Box_Phi"))
+            or not finite_pose(best, ("yaw_deg", "pitch_deg"))
+            or not all(math.isfinite(row[key]) for key in ("Box_X", "Box_Y", "Box_W", "Box_H"))
+            or min(row["Box_W"], row["Box_H"]) <= 0):
+        raise ValueError(f"无效的抽样任务标注：{item['id']}")
+    angles = best["yaw_deg"], best["pitch_deg"]
+    if not np.any(np.all(np.isclose(legal_poses(row), angles, rtol=0, atol=1e-8), axis=1)):
+        raise ValueError(f"最佳姿态不在起点的 15° 动作格点上：{item['id']}")
+    if box_visibility(row, *angles) != item["max_visible_fraction"]:
+        raise ValueError(f"最佳姿态的可见率与发布记录不一致：{item['id']}")
+
+
+def build_sample(dataset, output):
+    if output.exists():
+        raise FileExistsError(f"输出目录已存在：{output}")
+    source_tasks = dataset / "tasks/test.json"
+    source_metadata = dataset / "metadata.json"
+    metadata = json.loads(source_metadata.read_text())
+    tasks = json.loads(source_tasks.read_text())
+    expected = {"dataset": "APRS_Test_SmallFOV", "schema_version": 1, "official_split": "test",
+                "camera": CAMERA, "step_deg": STEP, "minimum_visibility": STOP_THRESHOLD,
+                "samples_per_erp_box_axis": SAMPLES}
+    if any(metadata[key] != value for key, value in expected.items()):
+        raise ValueError("源测试集版本或小 FOV 协议与预期不符")
+    if (len(tasks) != SOURCE_SIZE or len({item["id"] for item in tasks}) != SOURCE_SIZE
+            or any(item["retained"] is not True or not STOP_THRESHOLD <= item["max_visible_fraction"] <= 1
+                   for item in tasks)):
+        raise ValueError("源清单须包含 1,448 条不同且达到 80% 阈值的入选任务")
+    selected = Random(SAMPLE_SEED).sample(tasks, SAMPLE_SIZE)
+    manifest = {
+        "seed": SAMPLE_SEED, "method": "random.Random(seed).sample",
+        "source_order": "source tasks/test.json array order",
+        "source_dataset": str(dataset), "source_count": len(tasks), "sample_size": SAMPLE_SIZE,
+        "source_tasks_sha256": sha(source_tasks), "source_metadata_sha256": sha(source_metadata),
+        "task_ids": [item["id"] for item in selected],
+    }
+    with TemporaryDirectory(prefix=".aprs-small-fov-200-", dir=output.parent) as temporary:
+        stage = Path(temporary) / output.name
+        (stage / "panoramas").mkdir(parents=True)
+        (stage / "tasks").mkdir()
+        files, sizes = {}, {}
+        for item in selected:
+            verify_sample_pose(item)
+            row = item["official"]
+            filename, relative = row["Filename"], item["panorama"]
+            if Path(filename).name != filename or relative != f"panoramas/{filename}":
+                raise ValueError(f"无效的全景路径：{item['id']}")
+            if relative not in files:
+                original = dataset / relative
+                record = metadata["panoramas"][relative]
+                if original.is_symlink() or original.stat().st_size != record["bytes"]:
+                    raise ValueError(f"源全景须为经发布的实体图像：{relative}")
+                destination = stage / relative
+                files[relative] = copy_panorama(original, destination, record["sha256"])
+                with Image.open(destination) as image:
+                    image.load()
+                    sizes[relative] = image.size
+            if sizes[relative] != (row["Img_W"], row["Img_H"]):
+                raise ValueError(f"全景尺寸与官方记录不一致：{item['id']}")
+        write_json(stage / "tasks/test.json", selected)
+        write_json(stage / "tasks/excluded.json", [])
+        write_json(stage / "sampling.json", manifest)
+        fingerprints = {name: sha(stage / name) for name in ("tasks/test.json", "tasks/excluded.json", "sampling.json")}
+        fingerprints.update({name: record["sha256"] for name, record in files.items()})
+        dataset_sha256 = hashlib.sha256(json.dumps(fingerprints, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        stats = statistics(selected, [item["official"] for item in selected], False, files)
+        stats.update(sampling={key: manifest[key] for key in ("seed", "source_count", "sample_size")},
+                     disk_usage={"panorama_bytes": sum(file["bytes"] for file in files.values())})
+        write_json(stage / "statistics.json", stats)
+        write_json(stage / "metadata.json", {
+            **expected, "dataset": "APRS_Test_SmallFOV_200", "official_root": metadata["official_root"],
+            "official_test_sha256": metadata["official_test_sha256"], "panoramas": files,
+            "sampling_manifest": "sampling.json", "dataset_sha256": dataset_sha256,
+            "fingerprint_method": "sha256 of compact sorted JSON map from relative path to file sha256",
+            "fingerprint_json_files": ["tasks/test.json", "tasks/excluded.json", "sampling.json"],
+            "integrity": {"verified_panorama_copies": len(files), "verified_best_poses": len(selected),
+                          "partition_total": len(selected), "all_rows_preserved": True},
+        })
+        if output.exists():
+            raise FileExistsError(f"输出目录已存在：{output}")
+        stage.rename(output)
+    print(json.dumps({"path": str(output), "dataset_sha256": dataset_sha256, "tasks": len(selected),
+                      "panoramas": len(files), "categories": stats["categories"],
+                      "max_visible_fraction": stats["retained"]["max_visible_fraction"],
+                      "fully_visible": stats["retained"]["fully_visible"], "disk_usage": stats["disk_usage"]},
+                     ensure_ascii=False, indent=2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, default=DATASET)
-    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--dataset", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--sample-200", action="store_true", help="从已发布的 SmallFOV Test 无放回抽样")
     parser.add_argument("--previous", type=Path, default=PREVIOUS)
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
-    dataset, output = args.dataset.resolve(), args.output.resolve()
+    dataset = (args.dataset or (OUTPUT if args.sample_200 else DATASET)).resolve()
+    output = (args.output or (SAMPLE_OUTPUT if args.sample_200 else OUTPUT)).resolve()
     if dataset.is_relative_to(output) or output.is_relative_to(dataset) or args.workers < 1:
         parser.error("输出目录必须与官方原始数据分离，且 workers 必须为正整数")
-    build(dataset, output, args.previous, args.workers)
+    if args.sample_200:
+        build_sample(dataset, output)
+    else:
+        build(dataset, output, args.previous, args.workers)
 
 
 if __name__ == "__main__":
