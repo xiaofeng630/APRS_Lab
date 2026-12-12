@@ -1,0 +1,421 @@
+"""Prepare a deterministic APRS Test plan and run EXP008 small-FOV closed-loop evaluation."""
+
+import argparse
+import json
+from collections import Counter
+from dataclasses import replace
+from functools import partial
+from math import atan2, cos, degrees, isfinite, radians, sin, sqrt
+from pathlib import Path
+from random import Random
+from urllib.parse import urlsplit
+
+import cv2
+import numpy as np
+import pyarrow.parquet as pq
+import requests
+import yaml
+from PIL import Image
+
+from camera.hikvision import pan_delta
+from configs.paths import ROOT
+from data_builder.aprs_visibility import EPS, box_angles, frame_margin, frustum_planes
+from data_builder.hos_fov_pilot import file_hash
+from data_builder.teacher import lock_directory
+from memory.projection import erp_to_perspective
+from models.inference import (
+    IMAGE_MAX_PIXELS,
+    IMAGE_MIN_PIXELS,
+    check_service,
+    infer_action,
+)
+from tools.aprs_annotator.geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility
+from tools.aprs_annotator.session import atomic_write, png, write_json
+from tools.aprs_annotator.small_fov_catalog import (
+    ACTION_SPACE,
+    DATASET,
+    STOP_THRESHOLD,
+    reachable_pose,
+)
+from tools.aprs_annotator.small_fov_session import SYSTEM, read_json
+
+from .hos_rollout import GENERATION, average, ratio, run_track, write_page
+
+MODEL = ROOT / "outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64"
+OUTPUT = ROOT / "outputs/evaluation/aprs-test"
+SERVED_MODEL = "aprs-exp008"
+CAMERA = HFOV, VFOV, RGB_SIZE
+SEED, MAX_STEPS = 42, 20
+CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
+OFFICIAL_UNAVAILABLE = {
+    "SR": "缺少真实和预测分割掩码；公开环境默认 τ=0.3 rad，论文表格实际用值未确认",
+    "AS": "依赖官方成功判定；STOP 与最终主动对齐的计步口径未确认",
+    "SPL": "依赖官方成功判定；最终主动对齐是否纳入路径未确认",
+    "mIoU": "本地 Test 未提供匹配的真实分割掩码，试验未运行 SAM-3",
+}
+
+
+def official_metrics():
+    return {key: {"value": None, "reason": reason} for key, reason in OFFICIAL_UNAVAILABLE.items()}
+
+
+def source_tasks(dataset, output):
+    path = dataset / "data/test.parquet"
+    signature = {"dataset": str(dataset), "test_sha256": file_hash(path), "seed": SEED, "version": 1,
+                 "camera": [HFOV, VFOV, list(RGB_SIZE)], "visibility_threshold": STOP_THRESHOLD}
+    cache = output / "official-test.json"
+    if cache.is_file():
+        catalog = read_json(cache)
+        if catalog["signature"] != signature:
+            raise ValueError("官方 Test 或取景参数已更改，请使用新的计划目录")
+        return catalog
+    table = pq.read_table(path)
+    sizes = {}
+    tasks = {}
+    for index, row in enumerate(table.to_pylist()):
+        name = f"test-{index:06d}"
+        error = None
+        witness = None
+        try:
+            image_path = Path(row["image_path"])
+            if image_path.parts != ("test", row["Filename"]):
+                raise ValueError("不是 Test 场景路径")
+            if image_path not in sizes:
+                with Image.open(dataset / image_path) as image:
+                    sizes[image_path] = image.size
+            if sizes[image_path] != (row["Img_W"], row["Img_H"]):
+                raise ValueError("原图尺寸和标注不一致")
+            for key, limit in (("Pt_Theta", 180), ("Pt_Phi", 90), ("Box_Theta", 180), ("Box_Phi", 90)):
+                if not isinstance(row[key], (int, float)) or not -limit <= row[key] <= limit:
+                    raise ValueError(f"无效或缺失朝向 {key}")
+            if not row["Description"].strip() or row["Category"] not in CATEGORIES:
+                raise ValueError("目标描述或空间类别无效")
+            if not all(isinstance(row[key], (int, float)) and isfinite(row[key])
+                       for key in ("Box_X", "Box_Y", "Box_W", "Box_H")):
+                raise ValueError("目标框无效")
+            witness = reachable_pose(row)
+        except (ValueError, OSError, TypeError, AttributeError) as problem:
+            error = str(problem)
+        tasks[name] = {
+            "official": {k: None if isinstance(v, float) and not isfinite(v) else v for k, v in row.items()},
+            "small_fov_reachable": witness is not None if error is None else None,
+            "witness_deg": witness, "error": error,
+        }
+    statistics = {}
+    for category in ("all", *CATEGORIES):
+        rows = [item for item in tasks.values() if category == "all" or item["official"]["Category"] == category]
+        counts = Counter(item["small_fov_reachable"] for item in rows)
+        statistics[category] = {"tasks": len(rows), "scenes": len({item["official"]["Filename"] for item in rows}),
+                                "reachable": counts[True], "unreachable": counts[False], "invalid": counts[None]}
+    catalog = {"signature": signature, "columns": table.column_names, "statistics": statistics, "tasks": tasks}
+    write_json(cache, catalog)
+    return catalog
+
+
+def make_selection(catalog, directory):
+    rng = Random(SEED)
+    pools = {}
+    for category in CATEGORIES:
+        pool = [name for name, task in catalog["tasks"].items()
+                if task["error"] is None and task["official"]["Category"] == category]
+        rng.shuffle(pool)
+        pools[category] = pool
+    selected, scenes = [], set()
+    for i in range(100):
+        pool = pools[CATEGORIES[i % len(CATEGORIES)]]
+        for name in pool:
+            scene = catalog["tasks"][name]["official"]["Filename"]
+            if scene not in scenes:
+                selected.append(name)
+                scenes.add(scene)
+                break
+        else:
+            raise ValueError("Test 无法提供按类抽样所需的不同场景")
+    plan = {"seed": SEED, "test_sha256": catalog["signature"]["test_sha256"],
+            "rule": "25 per category, distinct panoramas; no visibility-based filtering",
+            "pilot5": selected[:5], "test100": selected}
+    path = directory / "selection.json"
+    if path.is_file():
+        if read_json(path) != plan:
+            raise ValueError("已有固定任务清单与当前抽样规则不一致")
+    else:
+        write_json(path, plan)
+    return plan
+
+
+def angle_distance(first, second):
+    """Great-circle distance in degrees, stable at the seam, poles and antipodes."""
+    yaw1, pitch1 = map(radians, first)
+    yaw2, pitch2 = map(radians, second)
+    a = sin((pitch2 - pitch1) / 2)**2 + cos(pitch1) * cos(pitch2) * sin((yaw2 - yaw1) / 2)**2
+    a = max(0.0, min(1.0, a))
+    return degrees(2 * atan2(sqrt(a), sqrt(1 - a)))
+
+
+def strict_move(request, rgb, ego, description, *, pan, tilt):
+    result = request(rgb, ego, description, pan=pan, tilt=tilt)
+    action = result.action
+    if action is None or action.action == "stop":
+        return result
+    if action.delta_theta not in ACTION_SPACE[0] or action.delta_phi not in ACTION_SPACE[1]:
+        return replace(result, action=None, validation_error="MOVE 的 yaw/pitch 必须在 15° 动作格点")
+    return replace(result, action=replace(action, target_pan=pan_delta(action.target_pan, 0)))
+
+
+def score_track(doc, row, reachable):
+    target = row["Box_Theta"], row["Box_Phi"]
+    box = box_angles(row)
+    observations = doc["observations"]
+    locations = [(item["yaw"], item["pitch"]) for item in observations]
+    path = 0.0
+    visits = []
+    for item, location in zip(observations, locations, strict=True):
+        if visits:
+            path += angle_distance(visits[-1], location)
+        fraction = box_visibility(row, *location)
+        item.update(
+            target_visible_fraction=fraction,
+            target_fully_in_frame=frame_margin(box, frustum_planes(
+                *map(radians, location), HFOV, VFOV)) >= -EPS,
+            target_angle_error_deg=angle_distance(location, target), path_so_far_deg=path,
+            revisit=any(abs(pan_delta(location[0], yaw)) < 1e-7 and abs(location[1] - pitch) < 1e-7
+                        for yaw, pitch in visits),
+        )
+        visits.append(location)
+    final = observations[-1]
+    end = doc["end_reason"]
+    stopped = end == "model_stop"
+    first_detection = next((i for i, obs in enumerate(observations)
+                            if obs["target_visible_fraction"] >= STOP_THRESHOLD), None)
+    success = stopped and final["target_visible_fraction"] >= STOP_THRESHOLD
+    shortest = angle_distance(locations[0], target)
+    length = max(shortest, path)
+    return {
+        "success": success, "detected": first_detection is not None, "search_completed": stopped,
+        "first_detection_frame": first_detection, "small_fov_reachable": reachable,
+        "wrong_stop": stopped and not success, "decisions": len(doc["steps"]), "moves": len(locations) - 1,
+        "shortest_path_deg": shortest, "actual_path_deg": path, "spl_search": (shortest / length if length else 1.0)
+        if success else 0.0, "final_angle_error_deg": final["target_angle_error_deg"],
+        "final_visible_fraction": final["target_visible_fraction"], "final_coverage": final["coverage"],
+        "revisits": sum(obs["revisit"] for obs in observations),
+        "repeat_pixels": sum(obs["repeat_pixels"] for obs in observations[1:]),
+        "move_view_pixels": sum(obs["view_pixels"] for obs in observations[1:]),
+        "invalid_actions": int(end == "invalid_action"),
+        "inference_seconds": sum(step["inference_seconds"] for step in doc["steps"]),
+        "failure_reason": None if success else "wrong_stop" if stopped else end,
+    }
+
+
+def summarize(tracks, planned):
+    metrics = [doc["metrics"] for doc in tracks.values()]
+    count = len(metrics)
+    stops = sum(m["search_completed"] for m in metrics)
+    success = [m for m in metrics if m["success"]]
+    return {
+        "planned": planned, "completed": count, "stops": stops, "successes": len(success),
+        "detections": sum(m["detected"] for m in metrics),
+        "cr": ratio(stops, count), "tdr": ratio(sum(m["detected"] for m in metrics), count),
+        "sr_search": ratio(len(success), count), "as_search": average(m["decisions"] for m in success),
+        "mean_success_moves": average(m["moves"] for m in success),
+        "spl_search": average(m["spl_search"] for m in metrics),
+        "mean_final_angle_error_deg": average(m["final_angle_error_deg"] for m in metrics),
+        "mean_final_visible_fraction": average(m["final_visible_fraction"] for m in metrics),
+        "mean_final_coverage": average(m["final_coverage"] for m in metrics),
+        "revisit_rate": ratio(sum(m["revisits"] for m in metrics), sum(m["moves"] for m in metrics)),
+        "repeat_area_rate": ratio(sum(m["repeat_pixels"] for m in metrics), sum(m["move_view_pixels"] for m in metrics)),
+        "invalid_action_rate": ratio(sum(m["invalid_actions"] for m in metrics), sum(m["decisions"] for m in metrics)),
+        "mean_steps": average(m["decisions"] for m in metrics),
+        "mean_inference_seconds": average(m["inference_seconds"] for m in metrics),
+        "end_reasons": dict(Counter(doc["end_reason"] for doc in tracks.values())),
+        "failure_reasons": dict(Counter(m["failure_reason"] for m in metrics if not m["success"])),
+        "step_distribution": dict(Counter(m["decisions"] for m in metrics)),
+    }
+
+
+def verify_training(model):
+    config = yaml.safe_load((model / "config.yaml").read_text())
+    training = Path(config["dataset_dir"])
+    camera = read_json(training / "metadata.json")["camera"]
+    if (config["template"] != "aprs_qwen3_vl"
+            or (config["image_min_pixels"], config["image_max_pixels"]) != (IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS)
+            or camera != {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
+                          "egosphere_size": list(ERP_SIZE)}):
+        raise ValueError("评测模板、图像预算或相机尺寸与 EXP008 训练配置不一致")
+    with (training / "train.jsonl").open(encoding="utf-8") as stream:
+        if {json.loads(line)["system"] for line in stream} != {SYSTEM}:
+            raise ValueError("评测系统提示与 EXP008 训练不一致")
+    return config
+
+
+def check_adapter(endpoint, model, config):
+    check_service(base_url=endpoint, served_model=SERVED_MODEL)
+    response = requests.get(f"{endpoint}/models", timeout=15)
+    response.raise_for_status()
+    served = {item["id"]: item for item in response.json()["data"]}
+    adapter = served[SERVED_MODEL]
+    base = served[adapter["parent"]]
+    if (Path(adapter["root"]).resolve() != model / "final_adapter"
+            or Path(base["root"]).resolve() != Path(config["model_name_or_path"]).resolve()):
+        raise ValueError("本地服务的基座或 Adapter 路径与 EXP008 不一致")
+
+
+def load_panorama(output, dataset, row, fingerprint):
+    relative = Path("panoramas") / row["Filename"]
+    destination = output / relative
+    destination.parent.mkdir(exist_ok=True)
+    if not destination.is_file() or file_hash(destination) != fingerprint:
+        atomic_write(destination, (dataset / row["image_path"]).read_bytes())
+    with Image.open(destination) as image:
+        return np.asarray(image.convert("RGB"))
+
+
+def save_target_view(output, name, panorama, row):
+    target = output / "target_views" / f"{name}.png"
+    target.parent.mkdir(exist_ok=True)
+    rgb, _, _ = erp_to_perspective(panorama, row["Box_Theta"], row["Box_Phi"], *RGB_SIZE, HFOV, VFOV)
+    atomic_write(target, png(rgb))
+
+
+def publish(output, plan, tasks, tracks, catalog):
+    report = {
+        "protocol": "aprs_search", "max_steps": MAX_STEPS, "selection": plan["selection"],
+        "official_metrics": official_metrics(), "test_statistics": catalog["statistics"],
+        "official_protocol": {
+            "public_environment_tau_rad": 0.3, "paper_table_tau_rad": None,
+            "gt_masks_available": False, "benchmark_evaluator_found": False,
+            "as_counts_stop": None, "as_counts_alignment": None, "spl_counts_alignment": None,
+        },
+        "summaries": {"exp008": summarize(tracks, len(tasks))},
+        "by_category": {category: summarize(
+            {name: doc for name, doc in tracks.items() if tasks[name]["category"] == category},
+            sum(task["category"] == category for task in tasks.values())) for category in CATEGORIES},
+        "by_reachability": {label: summarize(
+            {name: doc for name, doc in tracks.items() if tasks[name]["small_fov_reachable"] == reachable},
+            sum(task["small_fov_reachable"] == reachable for task in tasks.values()))
+            for label, reachable in (("reachable", True), ("unreachable", False))},
+        "results": {name: doc["metrics"] for name, doc in tracks.items()},
+    }
+    boxes = {name: task["annotation"] for name, task in tasks.items()}
+    write_json(output / "summary.json", report)
+    view = {"tasks": tasks, "tracks": {"exp008": tracks}, "report": report, "annotations": boxes,
+            "cameras": {"exp008": plan["camera"]}}
+    write_page(output, view, "APRS Test · EXP008 闭环搜索回放")
+
+
+def run(dataset, output, model, endpoint, selection, catalog, selected, timeout):
+    config = verify_training(model)
+    names = selected[selection]
+    adapter = model / "final_adapter"
+    training_manifest = read_json(model / "dataset_manifest.json")
+    trained_scenes = set(training_manifest["splits"]["train"]["scene_ids"])
+    leaked = sorted({task["official"]["Filename"] for task in catalog["tasks"].values()} & trained_scenes)
+    if leaked:
+        raise ValueError(f"Test 与 EXP008 训练全景文件名重叠：{leaked[:5]}")
+    plan = {
+        "version": 1, "selection": selection, "seed": SEED, "tasks": names, "endpoint": endpoint,
+        "test_sha256": catalog["signature"]["test_sha256"], "camera": [HFOV, VFOV, list(RGB_SIZE)],
+        "egosphere_size": list(ERP_SIZE), "max_steps": MAX_STEPS, "generation": GENERATION,
+        "system_prompt": SYSTEM, "image_pixels": [IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
+        "adapter_path": str(adapter), "adapter_sha256": file_hash(adapter / "adapter_model.safetensors"),
+        "chat_template_sha256": file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja")),
+        "scene_sha256": {catalog["tasks"][name]["official"]["Filename"]:
+                         file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
+    }
+    with lock_directory(output):
+        path = output / "manifest.json"
+        if path.is_file() and read_json(path) != plan:
+            raise ValueError("评测设置与已有结果不一致，请另选输出目录")
+        if not path.is_file():
+            if any(item.name != ".lock" for item in output.iterdir()):
+                raise ValueError("新评测输出目录必须为空")
+            write_json(path, plan)
+        tasks, tracks = {}, {}
+        for name in names:
+            row = catalog["tasks"][name]["official"]
+            width, height = row["Img_W"], row["Img_H"]
+            tasks[name] = {
+                "instruction": row["Description"], "category": row["Category"],
+                "small_fov_reachable": catalog["tasks"][name]["small_fov_reachable"],
+                "initial_pose_deg": [row["Pt_Theta"], row["Pt_Phi"]],
+                "review_image": f"panoramas/{row['Filename']}", "target_view": f"target_views/{name}.png",
+                "annotation": {"box": [(row["Box_X"] % width) / width, row["Box_Y"] / height,
+                                       row["Box_W"] / width, row["Box_H"] / height],
+                               "center": [(row["Box_Theta"] + 180) / 360 % 1,
+                                          (90 - row["Box_Phi"]) / 180]},
+            }
+            result = output / "exp008" / name / "trajectory.json"
+            if result.is_file():
+                doc = read_json(result)
+                if doc["end_reason"] != "api_error":
+                    doc["metrics"] = score_track(doc, row, catalog["tasks"][name]["small_fov_reachable"])
+                    if not (output / tasks[name]["target_view"]).is_file():
+                        panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]])
+                        save_target_view(output, name, panorama, row)
+                    tracks[name] = doc
+        publish(output, plan, tasks, tracks, catalog)
+        if len(tracks) < len(names):
+            check_adapter(endpoint, model, config)
+        request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
+                                                timeout=timeout, strict_response=True, system_prompt=SYSTEM,
+                                                **GENERATION))
+        cv2.setNumThreads(1)
+        for name in names:
+            if name in tracks:
+                continue
+            entry = catalog["tasks"][name]
+            row = entry["official"]
+            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]])
+            # Deliberately pass only policy-visible fields into the shared rollout.
+            policy_task = {key: tasks[name][key] for key in ("instruction", "initial_pose_deg")}
+            doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request,
+                            camera=CAMERA, numbered=True)
+            if doc["end_reason"] == "api_error":
+                raise RuntimeError(f"{name}: {doc['steps'][-1]['error']}。修复推理服务后可原目录续跑")
+            doc["metrics"] = score_track(doc, row, entry["small_fov_reachable"])
+            save_target_view(output, name, panorama, row)
+            write_json(output / "exp008" / name / "trajectory.json", doc)
+            tracks[name] = doc
+            publish(output, plan, tasks, tracks, catalog)
+            m = doc["metrics"]
+            print(f"{name} {row['Category']} {doc['end_reason']} {m['decisions']} steps "
+                  f"visible={m['final_visible_fraction']:.1%} success={m['success']}", flush=True)
+    return summarize(tracks, len(tasks))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mode", choices=("prepare", "pilot5", "test100"))
+    parser.add_argument("--dataset", default=DATASET, type=Path)
+    parser.add_argument("--model", default=MODEL, type=Path)
+    parser.add_argument("--plan-dir", default=OUTPUT / "plan", type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--base-url", default="http://127.0.0.1:9016/v1")
+    parser.add_argument("--timeout", type=float, default=120)
+    args = parser.parse_args()
+    dataset, model = args.dataset.resolve(), args.model.resolve()
+    directory = args.plan_dir.resolve()
+    output = (args.output or OUTPUT / args.mode).resolve()
+    endpoint = args.base_url.rstrip("/")
+    if (urlsplit(endpoint).hostname not in ("localhost", "127.0.0.1", "::1")
+            or not isfinite(args.timeout) or args.timeout <= 0):
+        parser.error("请提供本机推理服务地址和正数超时")
+    for path in (directory, output):
+        if any(path.is_relative_to(protected) or protected.is_relative_to(path) for protected in (dataset, model)):
+            parser.error("评测输出必须独立于原始数据和模型目录")
+    try:
+        with lock_directory(directory):
+            catalog = source_tasks(dataset, directory)
+            selection = make_selection(catalog, directory)
+        if args.mode == "prepare":
+            print(json.dumps(catalog["statistics"], ensure_ascii=False, indent=2))
+            print(directory / "selection.json")
+        else:
+            print(json.dumps(run(dataset, output, model, endpoint, args.mode, catalog, selection, args.timeout),
+                             ensure_ascii=False, indent=2))
+            print(output / "index.html")
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, requests.RequestException) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

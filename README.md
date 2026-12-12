@@ -726,3 +726,54 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 命令先运行训练并保存 `outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64/final_adapter/`。
 训练进程退出后，新进程从磁盘加载基座和 Adapter，逐张量核对并运行一次双图前向，结果写入
 `adapter_verification.json`。将 `train` 改为 `smoke` 可试训两步，随后执行同样的独立重载验证。
+
+## EXP008 · APRS 官方 Test 闭环搜索
+
+### 官方协议核查
+
+- 本机发布版的 `data/test.parquet` 有 **2,559** 条任务、**1,491** 张独立全景，含 EGO **367**、ALLO **1,021**、UNIQ **1,023**、MULTIHOP **148**。Test 有 23 个字段，原图位于 `test/`，包括 JPG 和 PNG。论文 §3.2 和 §5.1 给出全基准 7,420 条、4,971 场景和 7:3 划分，实际发布行数按 Parquet 统计。公开下载的 `data/` 只有 Train/Test 两份 Parquet，本机两者的字段中均没有掩码。本阶段也没有可与 Test 行对应的独立真值 masks。[论文 §3.2](https://arxiv.org/html/2607.02497v1#S3.SS2) · [官方数据下载](https://huggingface.co/datasets/FudanCVL/APRS_dataset)
+- 官方加载器用 `Pt_Theta/Pt_Phi`（度）作为初始 yaw/pitch，用 `Box_Theta/Box_Phi`（度）作为目标框中心。框采用 ERP 左上角 `Box_X/Box_Y` 及宽高 `Box_W/Box_H`，另有 `*_Norm`。ERP 左端为 yaw −180°，右端为 +180°，上端 pitch +90°，下端 −90°。这里以发布的框中心计算搜索角误差，论文公式中的真实掩码质心无法从这批文件独立复核。[官方加载器](https://github.com/FudanCVL/APRS/blob/06cd0a07076285bcc6df1dc225880142d12cf1a0/aprs/dataset.py) · [官方几何](https://github.com/FudanCVL/APRS/blob/06cd0a07076285bcc6df1dc225880142d12cf1a0/aprs/geometry.py)
+- 论文 §3.3 的 SR 同时要求最终方向至真值质心的球面距离小于 τ，以及预测分割掩码 IoU ≥ 0.5。论文没有给出 τ 数值。公开环境的 `SUCCESS_TAU_RAD = 0.3`，约 **17.19°**，这是 `is_target_centered` 的默认值。是否用此值生成论文结果表尚无法确认。[论文 §3.3](https://arxiv.org/html/2607.02497v1#S3.SS3) · [官方环境配置](https://github.com/FudanCVL/APRS/blob/06cd0a07076285bcc6df1dc225880142d12cf1a0/aprs/config.py) · [官方环境实现](https://github.com/FudanCVL/APRS/blob/06cd0a07076285bcc6df1dc225880142d12cf1a0/aprs/environment.py)
+- 论文按成功任务报告 AS，并以逐次大圆距离的累计路径计算 SPL。§4.3 的对齐发生在 STOP 之后，公开对齐模块调用 `env.step`，会增加环境内部的计数。公开提交 `06cd0a0` 提供了数据读取、投影、环境、对齐和 SAM-3 自身评测工具。在该提交中未找到复现 APRS 主结果表的端到端评测入口，无法确认论文 AS 是否计 STOP 或对齐动作，也无法确认论文 SPL 是否计对齐位移。[论文 §4.3](https://arxiv.org/html/2607.02497v1#S4.SS3) · [官方对齐实现](https://github.com/FudanCVL/APRS/blob/06cd0a07076285bcc6df1dc225880142d12cf1a0/panoseeker/alignment.py) · [公开代码树](https://github.com/FudanCVL/APRS/tree/06cd0a07076285bcc6df1dc225880142d12cf1a0)
+- 本阶段只评分搜索。官方 SR、AS、SPL 和 mIoU 在 JSON 和回放中分别保留为 `null` 并附原因。论文 §5.1 使用 120°×90° 的模型 RGB 视场，本项目沿用 EXP008 的 52.76°×31.18°、1920×1080 RGB 和 1920×960 编号 EgoSphere。[论文 §5.1](https://arxiv.org/html/2607.02497v1#S5.SS1)
+
+### 本项目搜索口径和固定任务清单
+
+每次模型只收到官方描述、当前 RGB 和以初始 yaw 居中的历史编号 EgoSphere。模型使用冻结训练数据的同一系统提示、训练图像预算和 APRS 双图模板；最多 20 次决策，合法 MOVE 的 yaw/pitch 均在 15° 格点上。无效动作结束该任务，推理服务异常中断并允许原目录续跑。GT 框、目标视角和可见率只用于评分及回放。
+
+- CR = 主动 STOP 比例。TDR = 任一已观察位姿（含初始及最后 MOVE 后的画面）目标框可见率达到 80% 的比例。可见率采用标注工具相同的原 ERP 框内 256×256 均匀采样。SR_search = 主动 STOP 且终点可见率 ≥80%。
+- AS_search = 成功轨迹决策数均值，含 STOP。另记成功轨迹 MOVE 数均值。SPL_search 采用论文的大圆距离公式，成功使用 SR_search。最短长度是官方起点到官方框中心的大圆角距。实际长度是所有执行 MOVE 的大圆角距之和。单位均为度，成功且两个长度都为零时记为 1。
+- 重访率按 MOVE 后重新到达已访问姿态的次数除以 MOVE 数。重复面积率按 MOVE 后观测 footprint 中已见 ERP 像素数除以 MOVE 后总观测像素数。覆盖率按最终累积已见 ERP 像素比例取任务均值。无效动作率按无效决策除以全部已评分决策计算。
+- 全量 2,559 条原始记录保存在计划目录的 `official-test.json`。以官方起点为原点在 15° 格点穷举合法姿态，可达到 80% 的 **1,448** 条，合法取景格点均不达标的 **1,110** 条，另 **1** 条缺初始 yaw。按 EGO/ALLO/UNIQ/MULTIHOP 顺序，可达数分别为 120、787、461、80。100 条固定清单用种子 42 抽样，每类 25 条、每场景 1 条。从可运行的全 Test 抽样，包含 52 条可达和 48 条不可达任务。全体与可达子组均单独报告，5 条试跑取固定清单前 5 条。
+
+### 运行
+
+终端一启动本地 EXP008 推理服务：
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
+adapter="$PWD/outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64/final_adapter"
+env -u PYTHONPATH HF_HUB_OFFLINE=1 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$base" \
+  --host 127.0.0.1 --port 9016 --served-model-name Qwen3-VL-4B-Instruct \
+  --dtype bfloat16 --seed 42 --max-model-len 2048 --enforce-eager \
+  --gpu-memory-utilization 0.82 --max-num-seqs 1 --generation-config vllm \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --enable-lora --max-lora-rank 64 \
+  --lora-modules "aprs-exp008=$adapter"
+```
+
+终端二运行正式 100 条评测：
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test test100
+```
+
+将 `test100` 换为 `prepare` 可只生成 Test 统计和阶段清单，换成 `pilot5` 可执行试跑或重建已有回放。
+结果在 `outputs/evaluation/aprs-test/`，按计划、5 条和 100 条分开放置。启动下列命令后在浏览器打开
+[5 条试跑回放](http://127.0.0.1:8780/pilot5/) 或 [100 条回放](http://127.0.0.1:8780/test100/)。
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m http.server 8780 --bind 127.0.0.1 --directory outputs/evaluation/aprs-test
+```

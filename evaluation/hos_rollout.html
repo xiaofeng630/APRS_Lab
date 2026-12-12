@@ -6,6 +6,7 @@
 <style>
   :root {color-scheme:dark; font:15px/1.5 system-ui,sans-serif; color:#eaf0ec; background:#141918}
   * {box-sizing:border-box}
+  [hidden] {display:none!important}
   body {margin:auto; max-width:1440px; padding:24px clamp(14px,3vw,36px)}
   h1,h2,h3,p,figure {margin:0}
   h1 {font-size:24px} h2 {font-size:18px} h3 {font-size:16px}
@@ -29,6 +30,9 @@
   #panorama {position:relative; user-select:none; touch-action:none; cursor:crosshair}
   #panorama img {display:block; width:100%; pointer-events:none}
   .box {position:absolute; border:2px solid #ffe17b; background:#ffe17b24; pointer-events:none}
+  .target-center {position:absolute; transform:translate(-50%,-50%); color:#fff59c; pointer-events:none}
+  .aprs-search figure:not(.ego) img {aspect-ratio:16/9}
+  .aprs-search #tracks {grid-template-columns:1fr}
   @media(max-width:700px) {.grid {grid-template-columns:1fr}}
 </style>
 <header>
@@ -44,8 +48,8 @@
 <section id="summaries" class="grid" aria-label="整体指标"></section>
 <section id="distributions" class="grid" aria-label="终止原因与搜索步数分布"></section>
 <section class="card">
-  <h2>目标可见率评估 SR / TDR</h2>
-  <p class="muted">SR 要求 STOP 画面目标可见率至少 80%。TDR 要求任一画面达到 80%。</p>
+  <h2 id="success-heading">目标可见率评估 SR / TDR</h2>
+  <p id="success-rule" class="muted">SR 要求 STOP 画面目标可见率至少 80%。TDR 要求任一画面达到 80%。</p>
   <p id="paired"></p>
 </section>
 </div>
@@ -57,9 +61,9 @@
   </div>
   <h2 id="instruction"></h2>
   <details>
-    <summary>原始全景与目标补标</summary>
-    <p>在全景上拖出目标框。目标跨左右边缘时，勾选跨接缝并框住中间的补集。</p>
-    <div class="controls">
+    <summary id="pano-heading">原始全景与目标补标</summary>
+    <p id="annotation-guide">在全景上拖出目标框。目标跨左右边缘时，勾选跨接缝并框住中间的补集。</p>
+    <div class="controls" id="annotation-controls">
       <label><input type="checkbox" id="wrap"> 跨接缝</label>
       <button id="clear">清除本任务目标框</button>
       <button id="download">导出 targets.json</button>
@@ -82,7 +86,8 @@ const $ = id => document.getElementById(id);
 const data = JSON.parse($("trajectory-data").textContent);
 const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
-const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV"};
+const aprs = report.protocol === "aprs_search";
+const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV"};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效", api_error:"推理异常"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
 const num = value => value == null ? "待定" : value.toFixed(2);
@@ -122,10 +127,18 @@ function panel(model, id, index) {
   const frame = doc.observations[step?.observation_index ?? doc.observations.length - 1];
   const final = doc.observations.at(-1);
   const fit = doc.metrics.fits_fov == null ? "待定" : doc.metrics.fits_fov ? "可完整入框" : "无法完整入框";
-  panel.append(element("p", `Yaw ${frame.yaw.toFixed(1)}° · Pitch ${frame.pitch.toFixed(1)}° · 累计覆盖 ${pct(frame.coverage)}`),
-               element("p", `目标可见 ${pct(frame.target_visible_fraction)} · 本帧完整入框 ${frame.target_fully_in_frame == null ? "待定" : frame.target_fully_in_frame ? "是" : "否"} · 此 FOV ${fit}`, "muted"),
-               picture(step ? "模型输入 RGB" : "轨迹终点 RGB", frame.rgb),
-               picture("EgoSphere · 网格、历史轨迹与当前准星", frame.egosphere, "ego"));
+  panel.append(element("p", `Yaw ${frame.yaw.toFixed(1)}° · Pitch ${frame.pitch.toFixed(1)}° · 累计覆盖 ${pct(frame.coverage)}`));
+  const views = aprs ? element("div", null, "grid") : panel;
+  if (aprs) {
+    const m = doc.metrics;
+    panel.append(element("p", `本帧目标可见 ${pct(frame.target_visible_fraction)} · 球面误差 ${num(frame.target_angle_error_deg)}° · 累计路径 ${num(frame.path_so_far_deg)}°`, "muted"),
+                 element("p", `最终可见 ${pct(m.final_visible_fraction)} · 最终误差 ${num(m.final_angle_error_deg)}° · 最短路径 ${num(m.shortest_path_deg)}° · 实际路径 ${num(m.actual_path_deg)}° · SPL_search ${num(m.spl_search)}`),
+                 element("p", `80% 格点取景 ${m.small_fov_reachable ? "可达" : "不可达"} · 首次检测画面 ${m.first_detection_frame ?? "未检测"} · 重访 ${m.revisits} 次`, "muted"), views);
+  } else {
+    panel.append(element("p", `目标可见 ${pct(frame.target_visible_fraction)} · 本帧完整入框 ${frame.target_fully_in_frame == null ? "待定" : frame.target_fully_in_frame ? "是" : "否"} · 此 FOV ${fit}`, "muted"));
+  }
+  views.append(picture(step ? "模型输入 RGB" : "轨迹终点 RGB", frame.rgb),
+               picture(aprs ? "编号 EgoSphere" : "EgoSphere · 网格、历史轨迹与当前准星", frame.egosphere, "ego"));
   if (step) {
     const after = doc.observations[step.result_observation_index];
     const action = step.action;
@@ -139,7 +152,8 @@ function panel(model, id, index) {
   const history = element("details");
   const positions = element("ol");
   for (const [i, view] of doc.observations.entries()) {
-    positions.append(element("li", `画面 ${i} · (${view.yaw}°, ${view.pitch}°) · 累计 ${pct(view.coverage)}`));
+    const detail = aprs ? ` · 目标可见 ${pct(view.target_visible_fraction)} · 路径 ${num(view.path_so_far_deg)}°` : "";
+    positions.append(element("li", `画面 ${i} · (${view.yaw}°, ${view.pitch}°) · 累计覆盖 ${pct(view.coverage)}${detail}`));
   }
   history.append(element("summary", `搜索轨迹 · 最终覆盖 ${pct(final.coverage)}`), positions);
   panel.append(history);
@@ -148,6 +162,11 @@ function panel(model, id, index) {
   ending.target = "_blank";
   ending.rel = "noopener";
   panel.append(ending);
+  if (aprs) {
+    const target = element("details");
+    target.append(element("summary", "真实目标中心视角（事后参考）"), picture("从官方目标框中心渲染", tasks[id].target_view));
+    panel.append(target);
+  }
   return panel;
 }
 function render() {
@@ -158,7 +177,7 @@ function render() {
   $("tracks").replaceChildren(...Object.keys(tracks).map(model => panel(model, id, index)));
 }
 function paintBox() {
-  $("panorama").querySelectorAll(".box").forEach(node => node.remove());
+  $("panorama").querySelectorAll(".box, .target-center").forEach(node => node.remove());
   const record = annotations[$("task").value];
   $("annotation").textContent = record ? "已有目标框，可重新绘制" : "待标注";
   if (!record) return;
@@ -170,11 +189,18 @@ function paintBox() {
     Object.assign(box.style, {left:`${left * 100}%`, top:`${y * 100}%`, width:`${width * 100}%`, height:`${h * 100}%`});
     $("panorama").append(box);
   }
+  if (record.center) {
+    const center = element("div", "✚", "target-center");
+    center.style.left = `${record.center[0] * 100}%`;
+    center.style.top = `${record.center[1] * 100}%`;
+    $("panorama").append(center);
+  }
 }
 function selectTask() {
   const id = $("task").value;
-  $("instruction").textContent = `${id} · ${tasks[id].instruction}`;
-  $("pano-image").src = tasks[id].review_image;
+  $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
+  if (!aprs || tracks.exp008[id]) $("pano-image").src = tasks[id].review_image;
+  else $("pano-image").removeAttribute("src");
   $("wrap").checked = false;
   const count = Math.max(...Object.values(tracks).map(group => group[id]?.steps.length ?? 0));
   $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
@@ -182,6 +208,27 @@ function selectTask() {
   render();
 }
 function renderRolloutOverview() {
+  if (aprs) {
+    document.body.classList.add("aprs-search");
+    const m = report.summaries.exp008;
+    $("cr-rule").textContent = `已评分 ${m.completed}/${m.planned} · CR ${pct(m.cr)} · 主动 STOP ${m.stops}`;
+    $("success-heading").textContent = "搜索判定与官方指标";
+    $("success-rule").textContent = "SR_search 要求主动 STOP 且终点可见率达到 80%。TDR 要求任一观测达到 80%。";
+    $("paired").textContent = Object.entries(report.official_metrics)
+      .map(([key, metric]) => `${key}：${metric.reason}`).join("。");
+    const card = element("article", null, "card");
+    card.append(element("h2", "搜索阶段"),
+      element("p", `TDR ${pct(m.tdr)} · SR_search ${pct(m.sr_search)} · AS_search ${num(m.as_search)} · SPL_search ${num(m.spl_search)}`),
+      element("p", `最终可见 ${pct(m.mean_final_visible_fraction)} · 最终球面误差 ${num(m.mean_final_angle_error_deg)}°`),
+      element("p", `重访 ${pct(m.revisit_rate)} · 覆盖 ${pct(m.mean_final_coverage)} · 无效动作 ${pct(m.invalid_action_rate)}`));
+    const reachable = report.by_reachability.reachable;
+    card.append(element("p", `80% 格点可达子组 · 已评分 ${reachable.completed}/${reachable.planned} · SR_search ${pct(reachable.sr_search)}`, "muted"));
+    $("summaries").append(card);
+    $("pano-heading").textContent = "原始全景与官方真实目标（事后可视化）";
+    $("annotation-controls").hidden = true;
+    $("annotation-guide").hidden = true;
+    return;
+  }
   const p = report.paired;
   $("paired").textContent = `均成功 ${p.both_success} · 仅大 FOV ${p.only_large} · 仅小 FOV ${p.only_small} · 均失败 ${p.both_failed} · 待判定 ${p.pending}`;
   const pc = report.paired_completion;
@@ -257,7 +304,7 @@ function position(event) {
   return [clamp((event.clientX - rect.left) / rect.width), clamp((event.clientY - rect.top) / rect.height)];
 }
 $("panorama").onpointerdown = event => {
-  if (event.button !== 0) return;
+  if (aprs || event.button !== 0) return;
   start = position(event);
   $("panorama").setPointerCapture(event.pointerId);
 };

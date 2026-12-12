@@ -58,10 +58,10 @@ def load_tasks(root, limit):
     return {name: tasks[name] for name in names}
 
 
-def run_track(output, model, name, task, panorama, max_steps, request):
+def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False):
     folder = output / model / name
     folder.mkdir(parents=True, exist_ok=True)
-    hfov, vfov, size = CAMERAS[VIEWS[model]]
+    hfov, vfov, size = camera or CAMERAS[VIEWS[model]]
     memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
     doc = {"task_id": name, "observations": [], "steps": []}
     yaw, pitch = task["initial_pose_deg"]
@@ -71,7 +71,7 @@ def run_track(output, model, name, task, panorama, max_steps, request):
         rgb, _, _ = erp_to_perspective(panorama, yaw, pitch, *size, hfov, vfov)
         previous = memory.mask
         _, footprint = memory.update(Observation(rgb, yaw, pitch, 1.0, hfov, vfov, *size, "", index))
-        ego = memory.render()
+        ego = memory.render_numbered() if numbered else memory.render()
         observation = {
             "yaw": yaw, "pitch": pitch, "coverage": memory.coverage,
             "view_pixels": int(footprint.sum()), "repeat_pixels": int((previous & footprint).sum()),
