@@ -913,3 +913,56 @@ RL Train 有 **4,299 条 / 2,535 张**，RL Val 有 **470 条 / 281 张**。
 后续实验暂定从 EXP008 继续更新 Rank 64 LoRA，以 Group Size 8、最多 20 次搜索决策、Clip Ratio 0.2
 运行 GRPO。成功条件为主动 STOP 且目标框可见率至少 80%。本阶段仅发布数据和审核入口。
 方法参考 [Seek to Segment §4.2](https://arxiv.org/html/2607.02497v1#S4.SS2)。
+
+### EXP009 第二阶段 · GRPO Rollout 采样
+
+采样器复用 EXP008 的虚拟相机、52.76° × 31.18° 视场、15° 动作格点、编号 EgoSphere 和双图 Action JSON
+模板。同一组使用同一份 EXP008 权重，每条轨迹重新初始化相机和 EgoSphere，每次决策使用由轨迹种子派生的独立请求种子。
+环境单独读取真实目标框和目标球面坐标，用于记录可见率、球面角距离和终止状态。策略请求仅含训练系统提示、
+当前 RGB、编号 EgoSphere 和官方目标描述。主动 STOP 且终点可见率达到 80% 才计成功。无效动作结束轨迹。
+
+沿用上文 EXP008 的 vLLM 启动命令。用于采集未变换的旧策略对数概率时，可在服务启动命令显式添加
+`--logprobs-mode raw_logprobs`。本机已运行的 vLLM 0.29.0 服务采用相同的默认值。核对服务配置后，
+采样命令加 `--confirm-raw-logprobs`，按返回的 token ID 对齐存储逐 token 概率。该值来自温度、top-p 和
+其他采样变换之前的 logits。若后续目标函数定义在经过变换的采样分布上，旧策略与新策略都须采用同一变换
+重新计算。省略该选项时仅请求实际 token ID，逐步保留冻结旧策略重算所需的完整输入。
+
+以下命令仅选择 `debug10` 中第一条任务。`--max-new-trajectories 1` 先生成首条，完成核验后换成
+`--max-new-trajectories 7` 原样续跑。同一输出目录中的已完成轨迹会跳过。清单、策略指纹与实质采样参数
+发生变化时使用新的输出目录。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+dataset=/home/xiaofeng/datasets/APRS/APRS_RL_SmallFOV
+out="$PWD/outputs/rollouts/EXP009_debug10_first"
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_rl_rollout \
+  --dataset "$dataset" --task-list "$dataset/manifests/debug10.json" --limit-tasks 1 \
+  --model "$PWD/outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64" \
+  --base-url http://127.0.0.1:9016/v1 --output "$out" \
+  --group-size 8 --concurrency 2 --max-steps 20 --temperature 0.8 --top-p 1 --seed 42 \
+  --confirm-raw-logprobs --max-new-trajectories 1
+```
+
+`--task-list` 接受任意含 `split` 与有序 `task_ids` 的 RL 清单，例如 `manifests/train300.json`。
+`--group-size` 和 `--concurrency` 可分别设置，服务端的 `--max-num-seqs` 决定同时处理的请求数。
+`--limit-tasks` 取清单的前 N 条。`--max-new-trajectories` 限制本次新增的轨迹数。
+
+- `run.json` 固定数据集和清单指纹、基座与 Adapter 文件哈希、后端和依赖版本、采样参数、种子、相机和动作协议。`chat_template.jinja` 保存实际使用的模板。
+- `groups/<group-id>/<trajectory-id>/trajectory.json` 保存任务 / 组 / 轨迹 ID、每步观测和执行结果的索引、实际提示与生成 token ID、逐 token 的旧策略对数概率、终止原因和搜索结果。
+- 每个轨迹目录中的 `*_rgb.png` 和 `*_egosphere.png` 保存全尺寸观测。`*_request.json.gz` 解压得到实际发送的完整 JSON，包含两个输入 PNG 的 data URL。`*_response.json` 保留服务器原始 JSON。
+- `summary.json` 统计组内路径、动作和 token 序列的多样性。`batch-*.json` 记录每批新增轨迹、耗时和并发。
+
+启动静态回放服务后打开 [EXP009 Rollout 回放](http://127.0.0.1:8784/)。页面按任务切换组内轨迹，
+逐步查看 RGB、EgoSphere、姿态、动作、可见率及原始请求和响应。
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m http.server 8784 --bind 127.0.0.1 --directory "$out"
+```
+
+通过 SSH 访问时可用 `ssh -L 8784:127.0.0.1:8784 <主机>` 转发端口。
+
+本机验证仅使用 `train-001989`。首条轨迹的命令耗时 **15.18 秒**，补齐 7 条的双并发命令耗时 **63.16 秒**。
+8 条轨迹共 70 次决策、1,155 个实采生成 token，产生 8 种动作序列、7 种姿态序列。
+5 条以成功 STOP 结束，2 条遇到无效动作，1 条达到 20 步上限。RTX 5060 Ti 的整卡显存峰值为 **12,176 MiB**，
+与采样起点的读数相同。复核从同一全景和各轨迹独立的初始相机、EgoSphere 重放了 71 帧观测，逐步核对实际双图请求、
+生成 token ID 和原始对数概率。详细结果保存在本地运行目录的 `validation.json`。

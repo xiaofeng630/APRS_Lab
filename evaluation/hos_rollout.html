@@ -58,6 +58,7 @@
   <div class="controls">
     <!-- CASE_FILTER -->
     <label>搜索任务 <select id="task"></select></label>
+    <label id="rollout-choice" hidden>组内轨迹 <select id="rollout-trajectory"></select></label>
     <!-- CASE_NAVIGATION -->
   </div>
   <h2 id="instruction"></h2>
@@ -87,7 +88,8 @@ const $ = id => document.getElementById(id);
 const data = JSON.parse($("trajectory-data").textContent);
 const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
-const aprs = report.protocol === "aprs_search";
+const rl = report.protocol === "aprs_rl_rollout";
+const aprs = rl || report.protocol === "aprs_search";
 const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV"};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
@@ -122,7 +124,8 @@ function panel(model, id, index) {
   const panel = element("article", null, "card");
   const [h, v] = cameras[model];
   const doc = tracks[model][id];
-  panel.append(element("h2", `${names[model]} · ${h.toFixed(2)}° × ${v.toFixed(2)}°`),
+  const label = rl ? `轨迹 ${Number(model.split("-").at(-1))}` : names[model];
+  panel.append(element("h2", `${label} · ${h.toFixed(2)}° × ${v.toFixed(2)}°`),
                element("p", status(doc)));
   if (!doc) return panel;
   if (doc.error) panel.append(element("p", doc.error));
@@ -152,6 +155,16 @@ function panel(model, id, index) {
     panel.append(element("h3", "模型输出"), element("pre", step.raw_response),
                  element("p", execution));
     if (step.error) panel.append(element("p", step.error));
+    if (rl) {
+      const links = element("p", `${step.generated_token_ids.length} 个生成 token · `, "muted");
+      const folder = frame.rgb.slice(0, frame.rgb.lastIndexOf("/") + 1);
+      for (const [label, path] of [["完整双图请求（gzip）", step.request_file], ["原始响应", step.response_file]]) {
+        const link = element("a", label);
+        link.href = folder + path;
+        links.append(link, " ");
+      }
+      panel.append(links);
+    }
   }
   const history = element("details");
   const positions = element("ol");
@@ -178,7 +191,8 @@ function render() {
   const index = $("step").selectedIndex;
   $("previous").disabled = index <= 0;
   $("next").disabled = index >= $("step").options.length - 1;
-  $("tracks").replaceChildren(...Object.keys(tracks).map(model => panel(model, id, index)));
+  const models = rl ? [$("rollout-trajectory").value] : Object.keys(tracks);
+  $("tracks").replaceChildren(...models.map(model => panel(model, id, index)));
 }
 function paintBox() {
   $("panorama").querySelectorAll(".box, .target-center").forEach(node => node.remove());
@@ -201,11 +215,25 @@ function paintBox() {
   }
 }
 let selection = 0;
-async function selectTask() {
+async function selectTask(keepTrajectory = false) {
   const current = ++selection;
   const id = $("task").value;
   $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
-  const track = aprs ? tracks.exp008[id] : null;
+  let model = "exp008";
+  if (rl) {
+    const slots = Object.keys(tracks), selector = $("rollout-trajectory"), previous = selector.value;
+    selector.replaceChildren(...slots.map((slot, i) => {
+      const option = new Option(`轨迹 ${i + 1} · ${status(tracks[slot][id])}`, slot);
+      option.disabled = !tracks[slot][id];
+      return option;
+    }));
+    model = keepTrajectory && tracks[previous]?.[id] ? previous : slots.find(slot => tracks[slot][id]) || slots[0];
+    selector.value = model;
+    selector.disabled = !tracks[model][id];
+    const group = report.groups[id];
+    $("cr-rule").textContent = `${group.group_id} · 已采样 ${group.completed}/${group.planned} · 成功 ${group.successes} · ${group.unique_action_sequences} 种动作序列`;
+  }
+  const track = aprs ? tracks[model][id] : null;
   if (!aprs || track?.observations || track?.trajectory_url) $("pano-image").src = tasks[id].review_image;
   else $("pano-image").removeAttribute("src");
   $("wrap").checked = false;
@@ -219,17 +247,28 @@ async function selectTask() {
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const doc = await response.json();
       if (current !== selection) return;
-      tracks.exp008[id] = doc;
+      tracks[model][id] = doc;
     } catch (error) {
       if (current === selection) $("tracks").replaceChildren(element("p", `无法加载轨迹：${error.message}`));
       return;
     }
   }
-  const count = Math.max(...Object.values(tracks).map(group => group[id]?.steps?.length ?? 0));
+  const count = rl ? (tracks[model][id]?.steps?.length ?? 0)
+    : Math.max(...Object.values(tracks).map(group => group[id]?.steps?.length ?? 0));
   $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
   render();
 }
 function renderRolloutOverview() {
+  if (rl) {
+    document.body.classList.add("aprs-search");
+    $("rollout-choice").hidden = false;
+    $("success-heading").textContent = "搜索成功判定";
+    $("success-rule").textContent = "主动 STOP 且终点目标框可见率至少 80%。";
+    $("pano-heading").textContent = "原始全景与官方目标框";
+    $("annotation-controls").hidden = true;
+    $("annotation-guide").hidden = true;
+    return;
+  }
   if (aprs) {
     document.body.classList.add("aprs-search");
     const m = report.summaries.exp008;
@@ -311,9 +350,10 @@ function populateTasks(ids, label) {
   $("task").replaceChildren(...ids.map(id => new Option(label(id), id)));
   if (ids.includes(selected)) $("task").value = selected;
 }
-populateTasks(Object.keys(tasks), id =>
+populateTasks(Object.keys(tasks), id => rl ? `${id} · ${tasks[id].instruction}` :
   `${id} · ${tasks[id].instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`);
-$("task").onchange = selectTask;
+$("task").onchange = () => selectTask();
+$("rollout-trajectory").onchange = () => selectTask(true);
 $("step").onchange = render;
 $("previous").onclick = () => { $("step").selectedIndex--; render(); };
 $("next").onclick = () => { $("step").selectedIndex++; render(); };
