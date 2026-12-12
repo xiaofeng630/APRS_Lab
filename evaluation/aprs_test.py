@@ -229,6 +229,10 @@ def strict_move(request, rgb, ego, description, *, pan, tilt):
     return replace(result, action=replace(action, target_pan=pan_delta(action.target_pan, 0)))
 
 
+def black_egosphere(request, rgb, ego, description, *, pan, tilt):
+    return request(rgb, np.zeros_like(ego), description, pan=pan, tilt=tilt)
+
+
 def score_track(doc, row, reachable):
     target = row["Box_Theta"], row["Box_Phi"]
     box = box_angles(row)
@@ -392,6 +396,10 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
             for label, reachable in (("reachable", True), ("unreachable", False))},
         "results": {name: doc["metrics"] for name, doc in tracks.items()},
     }
+    title = "APRS Test · EXP008 闭环搜索回放"
+    if "experiment_id" in plan:
+        report.update(experiment_id=plan["experiment_id"], egosphere_input=plan["egosphere_input"])
+        title = f"APRS Test · {plan['experiment_id']} 全黑 EgoSphere · 环境观测回放"
     replay_tracks = tracks
     if failures is not None:
         report["metric_scope"] = "APRS search stage; Seek segmentation metrics are reported separately as unavailable."
@@ -418,7 +426,7 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
     write_json(output / "summary.json", report)
     view = {"tasks": tasks, "tracks": {"exp008": replay_tracks}, "report": report, "annotations": boxes,
             "cameras": {"exp008": plan["camera"]}}
-    write_page(output, view, "APRS Test · EXP008 闭环搜索回放")
+    write_page(output, view, title)
     return report
 
 
@@ -478,7 +486,8 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     for name in tasks:
         restore_checkpoint(name)
     remaining = len(tasks) - len(tracks)
-    print(f"EXP008 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}），"
+    experiment = plan.get("experiment_id", "EXP008")
+    print(f"{experiment} 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}），"
           f"任务并发 {concurrency}", flush=True)
     report = publish(output, plan, tasks, tracks, catalog, failures=failures)
     if not remaining:
@@ -556,7 +565,8 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     return report
 
 
-def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1):
+def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
+        black_egosphere_baseline=None):
     config = verify_training(model)
     names = selected[selection]
     adapter = model / "final_adapter"
@@ -587,6 +597,19 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
                                             timeout=timeout, strict_response=True, system_prompt=SYSTEM,
                                             **GENERATION))
+    if black_egosphere_baseline is not None:
+        if (selection != BENCHMARK or output.is_relative_to(black_egosphere_baseline)
+                or black_egosphere_baseline.is_relative_to(output)):
+            raise ValueError("全黑 EgoSphere 需要独立于基线的 benchmark 输出目录")
+        source = black_egosphere_baseline / "manifest.json"
+        baseline = read_json(source)
+        if names != baseline["tasks"][:len(names)] or {
+            **plan, "tasks": baseline["tasks"]
+        } != baseline:
+            raise ValueError("全黑 EgoSphere 的任务顺序或推理设置与基线清单不一致")
+        plan.update(experiment_id="EXP010", egosphere_input="black_rgb",
+                    baseline_manifest_sha256=file_hash(source), timeout_seconds=timeout)
+        request = partial(black_egosphere, request)
     cv2.setNumThreads(1)
     with lock_directory(output):
         path = output / "manifest.json"

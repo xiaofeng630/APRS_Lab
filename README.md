@@ -966,3 +966,48 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_r
 5 条以成功 STOP 结束，2 条遇到无效动作，1 条达到 20 步上限。RTX 5060 Ti 的整卡显存峰值为 **12,176 MiB**，
 与采样起点的读数相同。复核从同一全景和各轨迹独立的初始相机、EgoSphere 重放了 71 帧观测，逐步核对实际双图请求、
 生成 token ID 和原始对数概率。详细结果保存在本地运行目录的 `validation.json`。
+
+## EXP010 · 全黑 EgoSphere 消融
+
+基线是 `outputs/evaluation/aprs-test/EXP008_smallfov_test200`。原闭环使用
+`python -m evaluation.aprs_test benchmark`，数据目录为 `APRS_Test_SmallFOV`，任务 ID 来自
+`APRS_Test_SmallFOV_200/sampling.json` 的有序 `task_ids`，并发 2，服务地址为
+`http://127.0.0.1:9016/v1`。EXP010 直接读取原运行 `manifest.json` 的 200 条任务及顺序，
+并在推理前核对数据、图像、Adapter 和模板指纹以及客户端推理设置。原组完成 200 条，
+SR_search 28.0%（56/200），TDR 33.5%（67/200）。
+
+沿用上文 EXP008 的 vLLM 启动命令和 `aprs-exp008`（Qwen3-VL-4B-Instruct + EXP008 Rank 64 LoRA），
+BF16、服务随机种子 42、双请求并发。客户端沿用官方初始姿态、52.76° × 31.18° FOV、
+15° 动作格点、最多 20 次决策、temperature 0、top_p 1、max_tokens 64、120 秒超时和最多 3 次 API 尝试。
+每次请求在双图编码前把第二张图替换为 1920 × 960 的纯黑 RGB，沿用原图像预算处理。第一张图仍是当前 RGB，
+文本和图像顺序沿用原协议。回放中的 EgoSphere 是环境正常更新并保存的真实记忆，覆盖率与评分也来自环境轨迹。
+
+确认 EXP008 服务运行后，手动运行正式 200 条消融。原命令可续跑未评分任务。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.aprs_egosphere_ablation run
+```
+
+冒烟入口为同一命令的 `smoke` 模式，取基线顺序的前 3 条，输出到
+`outputs/evaluation/aprs-test/EXP010_smallfov_smoke3_black_egosphere`。正式实验输出到
+`outputs/evaluation/aprs-test/EXP010_smallfov_test200_black_egosphere`，全部评分后生成
+`paired_comparison.json` 和 `paired_comparison.csv`。JSON 保存两组指标、消融减基线的差值和四类配对结果计数。
+CSV 按基线顺序每条任务一行。可用同一命令的 `compare` 模式离线重算正式对比，无需模型服务。
+两组按同一个任务 ID 和任务元数据配对，技术错误或未完成任务须补齐后才生成正式对比。
+
+### 配对指标口径
+
+- **SR_search / TDR**。SR_search 是主动 STOP 且终点目标框可见率达到 80% 的任务比例。TDR 是任一观测达到
+  同一可见率的任务比例，含初始帧以及最后一次 MOVE 后的帧。这里衡量搜索阶段。
+- **平均搜索步数 / 成功平均步数**。分别按全部任务和各组各自的成功任务计算决策数均值。计入 STOP，最后一次
+  无效决策也计入步数。
+- **重复探索率**。累加每次 MOVE 后视锥内已覆盖的 ERP 像素数，再除以 MOVE 后视锥像素数之和。初始帧参与
+  建立覆盖历史。另报精确姿态重访率，即回到任一先前姿态的 MOVE 次数除以 MOVE 总数。
+- **相机往返振荡**。滑动检查三个连续的实际观测姿态 A→B→A，A 与 B 必须不同。比较 yaw 时按 360° 回绕，
+  yaw 和 pitch 各用 1e-7° 容差。A→B→A→B 计两次。报告总次数和每任务平均次数。
+- **最终空间覆盖率**。每个任务最终已观测的 ERP 像素比例，再按任务取平均。
+- **错误 STOP 率**。主动 STOP 时终点可见率低于 80% 的任务数除以全部任务数。另报以主动 STOP 任务数为分母的
+  条件错误率。分母为零的指标记为 `null`。
+- **配对成功结果**。按 SR_search 判定双方均成功、仅基线成功、仅消融成功和双方均失败。新增指标依赖已有观测
+  姿态、像素覆盖记录和结束状态，两组都可离线计算。
