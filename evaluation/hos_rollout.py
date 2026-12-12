@@ -58,8 +58,9 @@ def load_tasks(root, limit):
     return {name: tasks[name] for name in names}
 
 
-def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False):
-    folder = output / model / name
+def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False,
+              attempt_dir=None):
+    folder = attempt_dir or output / model / name
     folder.mkdir(parents=True, exist_ok=True)
     hfov, vfov, size = camera or CAMERAS[VIEWS[model]]
     memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
@@ -94,6 +95,8 @@ def run_track(output, model, name, task, panorama, max_steps, request, *, camera
             "inference_seconds": reply.elapsed_seconds, "usage": reply.usage,
         }
         doc["steps"].append(step)
+        if "api_attempts" in reply.diagnostics:
+            step["api_attempts"] = reply.diagnostics["api_attempts"]
         if reply.validation_error is not None:
             step["error"] = reply.validation_error
             reason = ("invalid_action" if reply.diagnostics.get("response_received")

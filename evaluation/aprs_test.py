@@ -1,13 +1,17 @@
 """Prepare a deterministic APRS Test plan and run EXP008 small-FOV closed-loop evaluation."""
 
 import argparse
+import csv
 import json
+import re
 from collections import Counter
 from dataclasses import replace
 from functools import partial
+from io import StringIO
 from math import atan2, cos, degrees, isfinite, radians, sin, sqrt
 from pathlib import Path
 from random import Random
+from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 import cv2
@@ -19,6 +23,8 @@ from PIL import Image
 
 from camera.hikvision import pan_delta
 from configs.paths import ROOT
+from data_builder.aprs_small_fov_geometry import SAMPLES
+from data_builder.aprs_small_fov_test import OUTPUT as SMALL_FOV_DATASET, finite_pose
 from data_builder.aprs_visibility import EPS, box_angles, frame_margin, frustum_planes
 from data_builder.hos_fov_pilot import file_hash
 from data_builder.teacher import lock_directory
@@ -33,7 +39,9 @@ from tools.aprs_annotator.geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_vi
 from tools.aprs_annotator.session import atomic_write, png, write_json
 from tools.aprs_annotator.small_fov_catalog import (
     ACTION_SPACE,
+    CAMERA as CAMERA_METADATA,
     DATASET,
+    STEP,
     STOP_THRESHOLD,
     reachable_pose,
 )
@@ -47,6 +55,16 @@ SERVED_MODEL = "aprs-exp008"
 CAMERA = HFOV, VFOV, RGB_SIZE
 SEED, MAX_STEPS = 42, 20
 CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
+FULL = "full1448"
+FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
+FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
+API_ATTEMPTS = 3
+SEARCH_METRICS = {
+    "sr_search": "SR_search", "as_search": "AS_search", "spl_search": "SPL_search",
+    "tdr": "TDR", "cr": "CR", "revisit_rate": "Revisit Rate", "mean_final_coverage": "Coverage Rate",
+    "mean_final_visible_fraction": "Mean Visibility", "mean_final_angle_error_deg": "Mean Angular Error",
+    "invalid_action_rate": "Invalid Action Rate",
+}
 OFFICIAL_UNAVAILABLE = {
     "SR": "缺少真实和预测分割掩码；公开环境默认 τ=0.3 rad，论文表格实际用值未确认",
     "AS": "依赖官方成功判定；STOP 与最终主动对齐的计步口径未确认",
@@ -141,6 +159,51 @@ def make_selection(catalog, directory):
     else:
         write_json(path, plan)
     return plan
+
+
+def load_full_selection(dataset):
+    """Read the released SmallFOV split and verify its frozen task and panorama inventory."""
+    path = dataset / "tasks/test.json"
+    metadata = read_json(dataset / "metadata.json")
+    expected = {"dataset": "APRS_Test_SmallFOV", "schema_version": 1, "official_split": "test",
+                "camera": CAMERA_METADATA, "step_deg": STEP, "minimum_visibility": STOP_THRESHOLD,
+                "samples_per_erp_box_axis": SAMPLES}
+    if any(metadata[key] != value for key, value in expected.items()):
+        raise ValueError("SmallFOV 测试集版本或取景设置不匹配")
+    tasks, sizes, hashes = {}, {}, {}
+    for entry in read_json(path):
+        name, row = entry["id"], entry["official"]
+        filename = row["Filename"]
+        relative = f"panoramas/{filename}"
+        if (not re.fullmatch(r"test-\d{6}", name) or int(name[5:]) != entry["official_row_index"]
+                or name in tasks or entry["retained"] is not True
+                or not STOP_THRESHOLD <= entry["max_visible_fraction"] <= 1
+                or not finite_pose(row, ("Pt_Theta", "Pt_Phi"))
+                or not finite_pose(row, ("Box_Theta", "Box_Phi"))
+                or not all(isfinite(row[key]) for key in ("Box_X", "Box_Y", "Box_W", "Box_H"))
+                or min(row["Box_W"], row["Box_H"]) <= 0
+                or not row["Description"].strip() or any(mark in row["Description"] for mark in ("<image>", "<|"))
+                or Path(filename).name != filename or entry["panorama"] != relative):
+            raise ValueError(f"无效的 SmallFOV Test 记录：{name}")
+        if filename not in sizes:
+            image_path = dataset / relative
+            record = metadata["panoramas"][relative]
+            if (image_path.is_symlink() or image_path.stat().st_size != record["bytes"]
+                    or file_hash(image_path) != record["sha256"]):
+                raise ValueError(f"SmallFOV 全景副本校验失败：{relative}")
+            with Image.open(image_path) as image:
+                sizes[filename] = image.size
+            hashes[filename] = record["sha256"]
+        if sizes[filename] != (row["Img_W"], row["Img_H"]):
+            raise ValueError(f"SmallFOV 全景尺寸与官方记录不一致：{name}")
+        tasks[name] = {"official": row, "small_fov_reachable": True}
+    counts = Counter(task["official"]["Category"] for task in tasks.values())
+    if counts != FULL_COUNTS or len(sizes) != 1127:
+        raise ValueError(f"预期 1,448 条入选任务和 1,127 张全景，实际 {dict(counts)}，{len(sizes)} 张全景")
+    return {
+        "signature": {"test_sha256": metadata["official_test_sha256"], "selection_sha256": file_hash(path)},
+        "tasks": tasks, "scene_sha256": hashes, "statistics": read_json(dataset / "statistics.json"),
+    }
 
 
 def angle_distance(first, second):
@@ -242,9 +305,35 @@ def verify_training(model):
                           "egosphere_size": list(ERP_SIZE)}):
         raise ValueError("评测模板、图像预算或相机尺寸与 EXP008 训练配置不一致")
     with (training / "train.jsonl").open(encoding="utf-8") as stream:
-        if {json.loads(line)["system"] for line in stream} != {SYSTEM}:
-            raise ValueError("评测系统提示与 EXP008 训练不一致")
+        rows = [json.loads(line) for line in stream]
+    prefix = "Current observation: <image>\nEgoSphere: <image>\nReferring instruction: "
+    if {row["system"] for row in rows} != {SYSTEM} or any(
+        not row["conversations"][0]["value"].startswith(prefix) or len(row["images"]) != 2 for row in rows
+    ):
+        raise ValueError("评测系统提示或双图输入格式与 EXP008 训练不一致")
     return config
+
+
+def verify_model(model, config):
+    base = Path(config["model_name_or_path"]).resolve()
+    adapter = model / "final_adapter"
+    settings = read_json(adapter / "adapter_config.json")
+    shards = set(read_json(base / "model.safetensors.index.json")["weight_map"].values())
+    files = [base / filename for filename in shards | {"config.json", "tokenizer.json", "preprocessor_config.json"}]
+    if (not shards or any(not path.is_file() or not path.stat().st_size for path in files)
+            or not (adapter / "adapter_model.safetensors").stat().st_size
+            or settings["r"] != config["lora_rank"] or settings["r"] != 64
+            or Path(settings["base_model_name_or_path"]).resolve() != base
+            or not config["bf16"] or config["cutoff_len"] != 2048):
+        raise ValueError("EXP008 基座文件、Adapter 或训练精度配置不匹配")
+
+
+def check_training_overlap(model, tasks):
+    training_manifest = read_json(model / "dataset_manifest.json")
+    trained_scenes = set(training_manifest["splits"]["train"]["scene_ids"])
+    leaked = sorted({task["official"]["Filename"] for task in tasks.values()} & trained_scenes)
+    if leaked:
+        raise ValueError(f"Test 与 EXP008 训练全景文件名重叠：{leaked[:5]}")
 
 
 def check_adapter(endpoint, model, config):
@@ -257,14 +346,17 @@ def check_adapter(endpoint, model, config):
     if (Path(adapter["root"]).resolve() != model / "final_adapter"
             or Path(base["root"]).resolve() != Path(config["model_name_or_path"]).resolve()):
         raise ValueError("本地服务的基座或 Adapter 路径与 EXP008 不一致")
+    if base.get("max_model_len") != config["cutoff_len"]:
+        raise ValueError(f"本地服务的 max-model-len 应为 {config['cutoff_len']}")
 
 
-def load_panorama(output, dataset, row, fingerprint):
+def load_panorama(output, dataset, row, fingerprint, *, retained=False):
     relative = Path("panoramas") / row["Filename"]
     destination = output / relative
     destination.parent.mkdir(exist_ok=True)
     if not destination.is_file() or file_hash(destination) != fingerprint:
-        atomic_write(destination, (dataset / row["image_path"]).read_bytes())
+        source = relative if retained else row["image_path"]
+        atomic_write(destination, (dataset / source).read_bytes())
     with Image.open(destination) as image:
         return np.asarray(image.convert("RGB"))
 
@@ -276,7 +368,7 @@ def save_target_view(output, name, panorama, row):
     atomic_write(target, png(rgb))
 
 
-def publish(output, plan, tasks, tracks, catalog):
+def publish(output, plan, tasks, tracks, catalog, *, failures=None):
     report = {
         "protocol": "aprs_search", "max_steps": MAX_STEPS, "selection": plan["selection"],
         "official_metrics": official_metrics(), "test_statistics": catalog["statistics"],
@@ -295,22 +387,134 @@ def publish(output, plan, tasks, tracks, catalog):
             for label, reachable in (("reachable", True), ("unreachable", False))},
         "results": {name: doc["metrics"] for name, doc in tracks.items()},
     }
+    replay_tracks = tracks
+    if failures is not None:
+        report["metric_scope"] = "APRS search stage; Seek segmentation metrics are reported separately as unavailable."
+        report["complete"] = len(tracks) == len(tasks)
+        report["failed_tasks"] = failures
+        groups = {"all": report["summaries"]["exp008"], **report["by_category"]}
+        stream = StringIO(newline="")
+        writer = csv.writer(stream)
+        writer.writerow(["category", "planned", "scored", "failed", "pending", *SEARCH_METRICS.values()])
+        for category, metrics in groups.items():
+            failed = sum(category == "all" or tasks[name]["category"] == category for name in failures)
+            pending = metrics["planned"] - metrics["completed"] - failed
+            metrics.update(failed=failed, pending=pending)
+            writer.writerow([category, metrics["planned"], metrics["completed"], failed, pending,
+                             *(metrics[key] for key in SEARCH_METRICS)])
+        atomic_write(output / "summary.csv", stream.getvalue().encode("utf-8"))
+        replay_tracks = {
+            name: {"metrics": doc["metrics"], "trajectory_url": f"exp008/{name}/trajectory.json"}
+            for name, doc in tracks.items()
+        }
+        replay_tracks.update({name: {"metrics": {"failure_reason": failure["end_reason"]}, **failure}
+                              for name, failure in failures.items()})
     boxes = {name: task["annotation"] for name, task in tasks.items()}
     write_json(output / "summary.json", report)
-    view = {"tasks": tasks, "tracks": {"exp008": tracks}, "report": report, "annotations": boxes,
+    view = {"tasks": tasks, "tracks": {"exp008": replay_tracks}, "report": report, "annotations": boxes,
             "cameras": {"exp008": plan["camera"]}}
     write_page(output, view, "APRS Test · EXP008 闭环搜索回放")
+    return report
+
+
+def retry_inference(request, *args, **kwargs):
+    attempts = []
+    for attempt in range(API_ATTEMPTS):
+        reply = request(*args, **kwargs)
+        if not reply.validation_error or (reply.diagnostics.get("response_received")
+                                          and not reply.diagnostics.get("model_mismatch")):
+            break
+        attempts.append({"error": reply.validation_error, "response": reply.raw_response,
+                         "inference_seconds": reply.elapsed_seconds})
+        if attempt + 1 < API_ATTEMPTS:
+            sleep(2**attempt)
+    if attempts:
+        reply = replace(reply, diagnostics={**reply.diagnostics, "api_attempts": attempts})
+    return reply
+
+
+def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request):
+    tracks, failures = {}, {}
+    for name in tasks:
+        folder = output / "exp008" / name
+        if (folder / "trajectory.json").is_file():
+            tracks[name] = read_json(folder / "trajectory.json")
+        else:
+            errors = sorted(folder.glob("attempt-*/failure.json"))
+            if errors:
+                failures[name] = read_json(errors[-1])
+    remaining = len(tasks) - len(tracks)
+    print(f"EXP008 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}）", flush=True)
+    report = publish(output, plan, tasks, tracks, catalog, failures=failures)
+    if not remaining:
+        return report
+    started = monotonic()
+    successes = sum(doc["metrics"]["success"] for doc in tracks.values())
+    decisions = sum(doc["metrics"]["decisions"] for doc in tracks.values())
+    processed = 0
+    try:
+        check_adapter(endpoint, model, config)
+        for name, task in tasks.items():
+            if name in tracks:
+                continue
+            row = catalog["tasks"][name]["official"]
+            folder = output / "exp008" / name
+            number = max((int(path.name[8:]) for path in folder.glob("attempt-*")), default=0) + 1
+            attempt_dir = folder / f"attempt-{number:06d}"
+            attempt_dir.mkdir(parents=True)
+            failure = None
+            try:
+                panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True)
+                policy_task = {key: task[key] for key in ("instruction", "initial_pose_deg")}
+                doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request,
+                                camera=CAMERA, numbered=True, attempt_dir=attempt_dir)
+                doc["task"] = task
+                doc["metrics"] = score_track(doc, row, True)
+                save_target_view(output, name, panorama, row)
+                if doc["end_reason"] == "api_error":
+                    trajectory = attempt_dir / "trajectory.json"
+                    write_json(trajectory, doc)
+                    failure = {"end_reason": "api_error", "error": doc["steps"][-1]["error"],
+                               "trajectory_url": trajectory.relative_to(output).as_posix()}
+            except Exception as error:
+                # A task can fail independently of the service or scorer. Checkpoint writes still propagate.
+                failure = {"end_reason": "task_error", "error": f"{type(error).__name__}: {error}"}
+            if failure:
+                write_json(attempt_dir / "failure.json", failure)
+                failures[name] = failure
+                status = f"{failure['end_reason']}: {failure['error']}"
+            else:
+                write_json(folder / "trajectory.json", doc)
+                failures.pop(name, None)
+                tracks[name] = doc
+                decisions += doc["metrics"]["decisions"]
+                successes += doc["metrics"]["success"]
+                status = f"{doc['end_reason']}，可见率 {doc['metrics']['final_visible_fraction']:.1%}"
+            processed += 1
+            scored = len(tracks)
+            eta = (monotonic() - started) * (remaining - processed) / processed
+            rates = (f"SR_search {successes / scored:.2%}，平均决策步数 {decisions / scored:.2f}"
+                     if scored else "SR_search / 平均决策步数 待评分")
+            print(f"[{processed}/{remaining}] {name} {task['category']} {status} | "
+                  f"已评分 {scored}/{len(tasks)}，待重试 {len(failures)} | {rates} | ETA {eta / 60:.1f} 分钟",
+                  flush=True)
+    finally:
+        report = publish(output, plan, tasks, tracks, catalog, failures=failures)
+    return report
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout):
     config = verify_training(model)
     names = selected[selection]
     adapter = model / "final_adapter"
-    training_manifest = read_json(model / "dataset_manifest.json")
-    trained_scenes = set(training_manifest["splits"]["train"]["scene_ids"])
-    leaked = sorted({task["official"]["Filename"] for task in catalog["tasks"].values()} & trained_scenes)
-    if leaked:
-        raise ValueError(f"Test 与 EXP008 训练全景文件名重叠：{leaked[:5]}")
+    check_training_overlap(model, catalog["tasks"])
+    full = selection == FULL
+    if full:
+        verify_model(model, config)
+        for key in ("model_name_or_path", "dataset_dir"):
+            protected = Path(config[key]).resolve()
+            if output.is_relative_to(protected) or protected.is_relative_to(output):
+                raise ValueError("评测输出必须独立于基座模型和训练数据目录")
     plan = {
         "version": 1, "selection": selection, "seed": SEED, "tasks": names, "endpoint": endpoint,
         "test_sha256": catalog["signature"]["test_sha256"], "camera": [HFOV, VFOV, list(RGB_SIZE)],
@@ -318,9 +522,17 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
         "system_prompt": SYSTEM, "image_pixels": [IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
         "adapter_path": str(adapter), "adapter_sha256": file_hash(adapter / "adapter_model.safetensors"),
         "chat_template_sha256": file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja")),
-        "scene_sha256": {catalog["tasks"][name]["official"]["Filename"]:
-                         file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
+        "scene_sha256": catalog["scene_sha256"] if full else {
+            catalog["tasks"][name]["official"]["Filename"]:
+            file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
     }
+    if full:
+        plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
+                    action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
+    request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
+                                            timeout=timeout, strict_response=True, system_prompt=SYSTEM,
+                                            **GENERATION))
+    cv2.setNumThreads(1)
     with lock_directory(output):
         path = output / "manifest.json"
         if path.is_file() and read_json(path) != plan:
@@ -343,6 +555,8 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
                                "center": [(row["Box_Theta"] + 180) / 360 % 1,
                                           (90 - row["Box_Phi"]) / 180]},
             }
+            if full:
+                continue
             result = output / "exp008" / name / "trajectory.json"
             if result.is_file():
                 doc = read_json(result)
@@ -352,13 +566,12 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
                         panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]])
                         save_target_view(output, name, panorama, row)
                     tracks[name] = doc
+        if full:
+            return run_full(dataset, output, model, endpoint, config, plan, tasks, catalog,
+                            partial(retry_inference, request))
         publish(output, plan, tasks, tracks, catalog)
         if len(tracks) < len(names):
             check_adapter(endpoint, model, config)
-        request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
-                                                timeout=timeout, strict_response=True, system_prompt=SYSTEM,
-                                                **GENERATION))
-        cv2.setNumThreads(1)
         for name in names:
             if name in tracks:
                 continue
@@ -382,27 +595,64 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout)
     return summarize(tracks, len(tasks))
 
 
+def print_full_summary(report):
+    print("\nEXP008 · APRS 小 FOV 搜索阶段指标（Seek 官方指标还包含分割）")
+    for category, metrics in {"ALL": report["summaries"]["exp008"], **report["by_category"]}.items():
+        print(f"\n{category}  已评分 {metrics['completed']}/{metrics['planned']}  "
+              f"待重试 {metrics['failed']}  未运行 {metrics['pending']}")
+        for key, label in SEARCH_METRICS.items():
+            value = metrics[key]
+            if value is None:
+                result = "N/A"
+            elif key in ("as_search", "mean_final_angle_error_deg"):
+                result = f"{value:.3f}" + ("°" if key == "mean_final_angle_error_deg" else "")
+            else:
+                result = f"{value:.3%}"
+            print(f"  {label:<20} {result}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "pilot5", "test100"))
-    parser.add_argument("--dataset", default=DATASET, type=Path)
+    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL))
+    parser.add_argument("--dataset", type=Path)
     parser.add_argument("--model", default=MODEL, type=Path)
     parser.add_argument("--plan-dir", default=OUTPUT / "plan", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-url", default="http://127.0.0.1:9016/v1")
     parser.add_argument("--timeout", type=float, default=120)
+    parser.add_argument("--check-only", action="store_true", help="校验全量数据和模型文件，随即退出")
     args = parser.parse_args()
-    dataset, model = args.dataset.resolve(), args.model.resolve()
+    full = args.mode == FULL
+    dataset = (args.dataset or (SMALL_FOV_DATASET if full else DATASET)).resolve()
+    model = args.model.resolve()
     directory = args.plan_dir.resolve()
-    output = (args.output or OUTPUT / args.mode).resolve()
+    output = (args.output or (FULL_OUTPUT if full else OUTPUT / args.mode)).resolve()
     endpoint = args.base_url.rstrip("/")
     if (urlsplit(endpoint).hostname not in ("localhost", "127.0.0.1", "::1")
             or not isfinite(args.timeout) or args.timeout <= 0):
         parser.error("请提供本机推理服务地址和正数超时")
-    for path in (directory, output):
+    if args.check_only and not full:
+        parser.error("--check-only 需要 full1448")
+    for path in ((output,) if full else (directory, output)):
         if any(path.is_relative_to(protected) or protected.is_relative_to(path) for protected in (dataset, model)):
             parser.error("评测输出必须独立于原始数据和模型目录")
     try:
+        if full:
+            catalog = load_full_selection(dataset)
+            if args.check_only:
+                config = verify_training(model)
+                verify_model(model, config)
+                check_training_overlap(model, catalog["tasks"])
+                print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 EXP008 本地模型")
+                print(json.dumps(FULL_COUNTS, ensure_ascii=False))
+                return
+            report = run(dataset, output, model, endpoint, FULL, catalog, {FULL: list(catalog["tasks"])}, args.timeout)
+            print_full_summary(report)
+            for filename in ("summary.json", "summary.csv", "index.html"):
+                print(output / filename)
+            if not report["complete"]:
+                parser.exit(1, "仍有未评分任务，原命令可续跑。\n")
+            return
         with lock_directory(directory):
             catalog = source_tasks(dataset, directory)
             selection = make_selection(catalog, directory)
@@ -413,6 +663,10 @@ def main():
             print(json.dumps(run(dataset, output, model, endpoint, args.mode, catalog, selection, args.timeout),
                              ensure_ascii=False, indent=2))
             print(output / "index.html")
+    except KeyboardInterrupt:
+        if full:
+            parser.exit(130, "\n评测中断。使用原命令继续未评分任务。\n")
+        raise
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, requests.RequestException) as error:
         parser.error(str(error))
 

@@ -1,10 +1,25 @@
 """Regression tests for the APRS Test search-stage metrics."""
 
+import csv
+from contextlib import redirect_stdout
+from functools import partial
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
+
+from PIL import Image
 
 from evaluation.aprs_test import (
+    CAMERA,
+    FULL,
     angle_distance,
+    file_hash,
     official_metrics,
+    read_json,
+    retry_inference,
+    run_full,
     score_track,
     strict_move,
     summarize,
@@ -62,6 +77,65 @@ class APRSTestMetrics(unittest.TestCase):
         result = strict_move(request, None, None, "object", pan=0, tilt=0)
         self.assertIsNone(result.action)
         self.assertIn("15°", result.validation_error)
+
+    def test_full_pass_isolates_failures_and_resumes_only_unscored_tasks(self):
+        row = {"Filename": "scene.jpg", "Box_Theta": 0, "Box_Phi": 0, "Img_W": 360, "Img_H": 180,
+               "Box_X": 175, "Box_Y": 85, "Box_W": 10, "Box_H": 10}
+        tasks = {
+            f"test-{index:06d}": {"instruction": instruction, "category": category, "initial_pose_deg": [0, 0],
+                                  "annotation": {}, "small_fov_reachable": True}
+            for index, (instruction, category) in enumerate((("api", "EGO"), ("broken", "ALLO"), ("ok", "UNIQ")))
+        }
+        catalog = {"tasks": {name: {"official": row} for name in tasks}, "statistics": {}}
+        calls = []
+        stop = Inference("test", 0, "STOP", SFTAction("stop", 0, 0, 0, 0), None, "local", None)
+
+        def request(rgb, ego, description, *, pan, tilt):
+            self.assertEqual((pan, tilt), (0, 0))
+            calls.append(description)
+            if description == "api":
+                return Inference("test", 0, "busy", None, "server busy", "local", None)
+            if description == "broken":
+                raise ValueError("task-specific exception")
+            return stop
+
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), \
+                patch("evaluation.aprs_test.check_adapter"), patch("evaluation.aprs_test.sleep"):
+            root = Path(directory)
+            dataset, output = root / "dataset", root / "output"
+            output.mkdir()
+            source = dataset / "panoramas" / row["Filename"]
+            source.parent.mkdir(parents=True)
+            Image.new("RGB", (360, 180), (10, 20, 30)).save(source)
+            plan = {"selection": FULL, "camera": CAMERA, "scene_sha256": {row["Filename"]: file_hash(source)}}
+            args = dataset, output, Path("model"), "unused", {}, plan, tasks, catalog
+            report = run_full(*args, partial(retry_inference, request))
+            self.assertEqual(calls, ["api", "api", "api", "broken", "ok"])
+            self.assertFalse(report["complete"])
+            self.assertEqual(report["summaries"]["exp008"]["failed"], 2)
+            failure = report["failed_tasks"]["test-000000"]
+            failed_doc = read_json(output / failure["trajectory_url"])
+            self.assertEqual(len(failed_doc["steps"][0]["api_attempts"]), 3)
+            self.assertTrue((output / failed_doc["observations"][0]["egosphere"]).is_file())
+            saved = output / "exp008/test-000002/trajectory.json"
+            snap = saved.stat().st_mtime_ns
+
+            def resume(rgb, ego, description, *, pan, tilt):
+                calls.append(description)
+                return stop
+
+            calls.clear()
+            report = run_full(*args, resume)
+            self.assertEqual(calls, ["api", "broken"])
+            self.assertTrue(report["complete"])
+            self.assertEqual(report["summaries"]["exp008"]["sr_search"], 1.0)
+            self.assertEqual(saved.stat().st_mtime_ns, snap)
+            self.assertTrue((output / failure["trajectory_url"]).is_file())
+            self.assertTrue((output / "index.html").is_file())
+            with (output / "summary.csv").open() as stream:
+                groups = {item["category"]: item for item in csv.DictReader(stream)}
+            self.assertEqual(set(groups), {"all", "EGO", "ALLO", "UNIQ", "MULTIHOP"})
+            self.assertEqual(groups["all"]["SR_search"], "1.0")
 
 
 if __name__ == "__main__":

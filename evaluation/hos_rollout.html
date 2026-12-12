@@ -33,6 +33,7 @@
   .target-center {position:absolute; transform:translate(-50%,-50%); color:#fff59c; pointer-events:none}
   .aprs-search figure:not(.ego) img {aspect-ratio:16/9}
   .aprs-search #tracks {grid-template-columns:1fr}
+  .aprs-search #task {max-width: min(72vw, 980px)}
   @media(max-width:700px) {.grid {grid-template-columns:1fr}}
 </style>
 <header>
@@ -88,7 +89,8 @@ const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
 const aprs = report.protocol === "aprs_search";
 const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV"};
-const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效", api_error:"推理异常"};
+const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
+                 api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
 const num = value => value == null ? "待定" : value.toFixed(2);
 const element = (tag, content, className) => {
@@ -123,6 +125,8 @@ function panel(model, id, index) {
   panel.append(element("h2", `${names[model]} · ${h.toFixed(2)}° × ${v.toFixed(2)}°`),
                element("p", status(doc)));
   if (!doc) return panel;
+  if (doc.error) panel.append(element("p", doc.error));
+  if (!doc.observations?.length) return panel;
   const step = doc.steps[index];
   const frame = doc.observations[step?.observation_index ?? doc.observations.length - 1];
   const final = doc.observations.at(-1);
@@ -196,15 +200,33 @@ function paintBox() {
     $("panorama").append(center);
   }
 }
-function selectTask() {
+let selection = 0;
+async function selectTask() {
+  const current = ++selection;
   const id = $("task").value;
   $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
-  if (!aprs || tracks.exp008[id]) $("pano-image").src = tasks[id].review_image;
+  const track = aprs ? tracks.exp008[id] : null;
+  if (!aprs || track?.observations || track?.trajectory_url) $("pano-image").src = tasks[id].review_image;
   else $("pano-image").removeAttribute("src");
   $("wrap").checked = false;
-  const count = Math.max(...Object.values(tracks).map(group => group[id]?.steps.length ?? 0));
-  $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
   paintBox();
+  if (track?.trajectory_url) {
+    $("step").replaceChildren();
+    $("previous").disabled = $("next").disabled = true;
+    $("tracks").replaceChildren(element("p", "正在加载轨迹…"));
+    try {
+      const response = await fetch(track.trajectory_url);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const doc = await response.json();
+      if (current !== selection) return;
+      tracks.exp008[id] = doc;
+    } catch (error) {
+      if (current === selection) $("tracks").replaceChildren(element("p", `无法加载轨迹：${error.message}`));
+      return;
+    }
+  }
+  const count = Math.max(...Object.values(tracks).map(group => group[id]?.steps?.length ?? 0));
+  $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
   render();
 }
 function renderRolloutOverview() {
@@ -223,6 +245,12 @@ function renderRolloutOverview() {
       element("p", `重访 ${pct(m.revisit_rate)} · 覆盖 ${pct(m.mean_final_coverage)} · 无效动作 ${pct(m.invalid_action_rate)}`));
     const reachable = report.by_reachability.reachable;
     card.append(element("p", `80% 格点可达子组 · 已评分 ${reachable.completed}/${reachable.planned} · SR_search ${pct(reachable.sr_search)}`, "muted"));
+    if ("complete" in report) {
+      card.append(element("p", `待重试 ${m.failed} · 未运行 ${m.pending}`));
+      const csv = element("a", "下载整体与分类指标 CSV");
+      csv.href = "summary.csv";
+      card.append(csv);
+    }
     $("summaries").append(card);
     $("pano-heading").textContent = "原始全景与官方真实目标（事后可视化）";
     $("annotation-controls").hidden = true;

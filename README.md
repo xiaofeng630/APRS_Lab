@@ -739,22 +739,24 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 
 ### 本项目搜索口径和固定任务清单
 
-每次模型只收到官方描述、当前 RGB 和以初始 yaw 居中的历史编号 EgoSphere。模型使用冻结训练数据的同一系统提示、训练图像预算和 APRS 双图模板；最多 20 次决策，合法 MOVE 的 yaw/pitch 均在 15° 格点上。无效动作结束该任务，推理服务异常中断并允许原目录续跑。GT 框、目标视角和可见率只用于评分及回放。
+每次模型只收到官方描述、当前 RGB 和以初始 yaw 居中的历史编号 EgoSphere。模型沿用 EXP008 训练的系统提示、图像预算和 `aprs_qwen3_vl` 双图模板。从官方 `Pt_Theta/Pt_Phi` 出发，最多 20 次决策，MOVE 的 yaw 和 pitch 都以 15° 为单位。无效动作结束该任务。官方目标框、最佳观察位姿和可见率只用于离线评分及回放。
 
 - CR = 主动 STOP 比例。TDR = 任一已观察位姿（含初始及最后 MOVE 后的画面）目标框可见率达到 80% 的比例。可见率采用标注工具相同的原 ERP 框内 256×256 均匀采样。SR_search = 主动 STOP 且终点可见率 ≥80%。
 - AS_search = 成功轨迹决策数均值，含 STOP。另记成功轨迹 MOVE 数均值。SPL_search 采用论文的大圆距离公式，成功使用 SR_search。最短长度是官方起点到官方框中心的大圆角距。实际长度是所有执行 MOVE 的大圆角距之和。单位均为度，成功且两个长度都为零时记为 1。
 - 重访率按 MOVE 后重新到达已访问姿态的次数除以 MOVE 数。重复面积率按 MOVE 后观测 footprint 中已见 ERP 像素数除以 MOVE 后总观测像素数。覆盖率按最终累积已见 ERP 像素比例取任务均值。无效动作率按无效决策除以全部已评分决策计算。
-- 全量 2,559 条原始记录保存在计划目录的 `official-test.json`。以官方起点为原点在 15° 格点穷举合法姿态，可达到 80% 的 **1,448** 条，合法取景格点均不达标的 **1,110** 条，另 **1** 条缺初始 yaw。按 EGO/ALLO/UNIQ/MULTIHOP 顺序，可达数分别为 120、787、461、80。100 条固定清单用种子 42 抽样，每类 25 条、每场景 1 条。从可运行的全 Test 抽样，包含 52 条可达和 48 条不可达任务。全体与可达子组均单独报告，5 条试跑取固定清单前 5 条。
+- Mean Visibility 按终点目标框可见率取任务均值。Mean Angular Error 按终点视轴与官方目标框中心的大圆角距取任务均值，单位为度。
+- 正式入口 `full1448` 直接使用独立数据集 `APRS_Test_SmallFOV/tasks/test.json` 的全部 **1,448** 条入选记录。EGO、ALLO、UNIQ、MULTIHOP 分别为 **120、787、461、80** 条。历史 `prepare`、`pilot5` 和 `test100` 入口仍可使用各自的计划与结果目录。
+- SR_search、AS_search 和 SPL_search 均为本项目的搜索阶段指标。Seek 论文的官方指标还涉及分割、IoU 和最终对齐，另列于 JSON 的 `official_metrics`。
 
 ### 运行
 
-终端一启动本地 EXP008 推理服务：
+终端一启动本地 EXP008 推理服务。命令选择第 0 张 GPU，采用 BF16、2048 Token 上限、单并发和 0.82 显存比例。启动前用 `nvidia-smi` 确认所选卡的空闲显存。
 
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
 base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
 adapter="$PWD/outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64/final_adapter"
-env -u PYTHONPATH HF_HUB_OFFLINE=1 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$base" \
+env -u PYTHONPATH HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$base" \
   --host 127.0.0.1 --port 9016 --served-model-name Qwen3-VL-4B-Instruct \
   --dtype bfloat16 --seed 42 --max-model-len 2048 --enforce-eager \
   --gpu-memory-utilization 0.82 --max-num-seqs 1 --generation-config vllm \
@@ -763,20 +765,30 @@ env -u PYTHONPATH HF_HUB_OFFLINE=1 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$ba
   --lora-modules "aprs-exp008=$adapter"
 ```
 
-终端二运行正式 100 条评测：
+终端二运行正式全量评测。评测启动前校验测试清单、全景副本、训练输入和已加载的 Adapter。加上 `--check-only` 可离线核对测试集和本地模型文件。
 
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
-OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test test100
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_test full1448 \
+  --dataset /home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV \
+  --model outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64 \
+  --base-url http://127.0.0.1:9016/v1 \
+  --output outputs/evaluation/aprs-test/EXP008_smallfov_full1448
 ```
 
-将 `test100` 换为 `prepare` 可只生成 Test 统计和阶段清单，换成 `pilot5` 可执行试跑或重建已有回放。
-结果在 `outputs/evaluation/aprs-test/`，按计划、5 条和 100 条分开放置。启动下列命令后在浏览器打开
-[5 条试跑回放](http://127.0.0.1:8780/pilot5/) 或 [100 条回放](http://127.0.0.1:8780/test100/)。
+中断后在终端二原样重跑上述命令。程序核对运行清单，跳过已提交 `trajectory.json` 的任务，并从官方初始姿态重试其余任务。每次模型 API 异常最多尝试 3 次，单条任务用尽重试后会保留错误与已有输出并继续。运行期间逐条打印进度、累计 SR_search、平均决策步数和预计剩余时间。
+
+结束后，终端、`summary.json` 和 `summary.csv` 自动给出整体及四类任务的指标。若仍有技术失败，汇总会标明已评分、待重试和未运行数量，以已评分任务计算指标，命令以状态 1 结束。逐任务结果位于 `exp008/<task-id>/trajectory.json`，历次尝试的逐步 RGB、编号 EgoSphere 和失败记录位于对应的 `attempt-*/`。完整跑一遍最多产生 60,816 张逐帧 PNG，后续重试会额外占用磁盘。
+
+终端三启动静态回放。浏览器按需加载所选任务的轨迹，支持查看每步输入、响应、姿态和事后目标框。回放页面在评测启动、正常结束或 Ctrl+C 后更新。
 
 ```bash
-~/miniconda3/envs/qwen_vl/bin/python -m http.server 8780 --bind 127.0.0.1 --directory outputs/evaluation/aprs-test
+cd /home/xiaofeng/workspace/APRS_Lab
+~/miniconda3/envs/qwen_vl/bin/python -m http.server 8780 --bind 127.0.0.1 \
+  --directory outputs/evaluation/aprs-test/EXP008_smallfov_full1448
 ```
+
+打开 [EXP008 全量闭环回放](http://127.0.0.1:8780/)。
 
 ## APRS SmallFOV 独立测试数据集
 
