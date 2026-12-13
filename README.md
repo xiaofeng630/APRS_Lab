@@ -900,6 +900,10 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.apr
 `summary.json` 记录评分结果、平均请求耗时和基于 API 返回 token 用量的端到端吞吐，
 后者包含请求传输、预填充和生成时间。
 
+对于在 `/v1` 下提供 OpenAI 兼容接口的 Mac 服务，`--base-url` 须包含 `/v1`。
+使用 `--limit 2 --fail-fast` 可对固定清单前两条做串行试测，任何任务或 API 异常都会立即终止试测，
+保留错误和已渲染的观测。更换推理服务时请指定独立的 `--output`。
+
 客户端沿用 EXP008 的系统提示、RGB 与编号 EgoSphere 的顺序、预缩放和 PNG 编码，
 以及 temperature 0、top_p 1、max_tokens 64。Mac 请求显式发送 seed 42。
 Mac 的运行清单记录 EXP008 的模板指纹作为核对参考。正式比较还需在 Mac 上核对实际使用的

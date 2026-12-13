@@ -9,7 +9,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
@@ -19,6 +19,7 @@ from evaluation.aprs_test import (
     CAMERA,
     FULL,
     GENERATION,
+    MAC,
     MAC_MODEL,
     SYSTEM,
     angle_distance,
@@ -65,6 +66,36 @@ class APRSTestMetrics(unittest.TestCase):
         self.assertNotEqual(parts[1]["image_url"], parts[3]["image_url"])
         self.assertEqual(reply.action, SFTAction("move", 15, 0, 15, 0))
         self.assertEqual(reply.usage["completion_tokens"], 17)
+
+    def test_mac_fail_fast_archives_error_and_leaves_next_task_pending(self):
+        row = {"Filename": "scene.jpg", "Box_Theta": 0, "Box_Phi": 0, "Img_W": 360, "Img_H": 180,
+               "Box_X": 175, "Box_Y": 85, "Box_W": 10, "Box_H": 10}
+        names = ["test-000001", "test-000002"]
+        tasks = {name: {"instruction": name, "category": "EGO", "initial_pose_deg": [0, 0],
+                        "annotation": {}, "small_fov_reachable": True} for name in names}
+        catalog = {"tasks": {name: {"official": row} for name in names}, "statistics": {}}
+        endpoint = "http://192.168.1.113:8000/v1"
+        error = Inference(MAC_MODEL, 1.0, "server error body", None, "server error", "lan", None)
+        request = Mock(return_value=error)
+        with TemporaryDirectory() as directory, redirect_stdout(StringIO()), \
+                patch("evaluation.aprs_test._discover_model") as discover:
+            dataset, output = Path(directory) / "dataset", Path(directory) / "output"
+            output.mkdir()
+            panorama = dataset / "panoramas/scene.jpg"
+            panorama.parent.mkdir(parents=True)
+            Image.new("RGB", (360, 180)).save(panorama)
+            plan = {"selection": MAC, "camera": CAMERA, "served_model": MAC_MODEL, "fail_fast": True,
+                    "scene_sha256": {"scene.jpg": file_hash(panorama)}}
+            report = run_full(dataset, output, None, endpoint, None, plan, tasks, catalog, request)
+            discover.assert_called_once()
+            self.assertEqual(discover.call_args.args[1:], (endpoint, MAC_MODEL))
+            request.assert_called_once()
+            self.assertEqual(request.call_args.args[2], names[0])
+            summary = report["summaries"]["exp011"]
+            self.assertEqual((summary["completed"], summary["failed"], summary["pending"]), (0, 1, 1))
+            failure = report["failed_tasks"][names[0]]
+            step = read_json(output / failure["trajectory_url"])["steps"][0]
+            self.assertEqual((step["raw_response"], step["inference_seconds"]), ("server error body", 1.0))
 
     def test_great_circle_wrap_and_latitude(self):
         self.assertAlmostEqual(angle_distance((179, 0), (-179, 0)), 2)

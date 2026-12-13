@@ -33,7 +33,7 @@ from data_builder.aprs_visibility import EPS, box_angles, frame_margin, frustum_
 from data_builder.hos_fov_pilot import file_hash
 from data_builder.teacher import lock_directory
 from memory.projection import erp_to_perspective
-from models.client import _connection, _session
+from models.client import _connection, _discover_model, _session
 from models.inference import (
     IMAGE_MAX_PIXELS,
     IMAGE_MIN_PIXELS,
@@ -507,6 +507,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     tracks, failures = {}, {}
     mac = plan["selection"] == MAC
     track_name = "exp011" if mac else "exp008"
+    fail_fast = plan.get("fail_fast", False)
 
     def restore_checkpoint(name):
         folder = output / track_name / name
@@ -574,8 +575,11 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     try:
         if mac:
             with _session(None) as session:
-                response = session.get(f"{endpoint}/health", timeout=15)
-                response.raise_for_status()
+                if endpoint.endswith("/v1"):
+                    _discover_model(session, endpoint, plan["served_model"])
+                else:
+                    response = session.get(f"{endpoint}/health", timeout=15)
+                    response.raise_for_status()
         else:
             check_adapter(endpoint, model, config)
         with closing(episode_results(pending, run_episode, concurrency, stop)) as results:
@@ -596,6 +600,8 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
                 print(f"[{processed}/{remaining}] {name} {tasks[name]['category']} {status} | "
                       f"已评分 {scored}/{len(tasks)}，待重试 {len(failures)} | {rates} | ETA {eta / 60:.1f} 分钟",
                       flush=True)
+                if failure and fail_fast:
+                    break
     finally:
         if stop.is_set():
             for name in pending:
@@ -606,7 +612,9 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
-        black_egosphere_baseline=None, mac_model=None):
+        black_egosphere_baseline=None, mac_model=None, fail_fast=False):
+    if fail_fast and (selection != MAC or concurrency != 1):
+        raise ValueError("--fail-fast 仅适用于串行 Mac 评测")
     names = selected[selection]
     full = selection in (FULL, BENCHMARK, MAC)
     mac = selection == MAC
@@ -641,6 +649,8 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     if full:
         plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
                     action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
+    if fail_fast:
+        plan.update(fail_fast=True, api_attempts=1)
     if selection == BENCHMARK:
         plan["concurrency"] = concurrency
     request = partial(strict_move, partial(infer_action, served_model=mac_model if mac else SERVED_MODEL,
@@ -697,7 +707,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
                     tracks[name] = doc
         if full:
             return run_full(dataset, output, model, endpoint, config, plan, tasks, catalog,
-                            partial(retry_inference, request), concurrency=concurrency)
+                            request if fail_fast else partial(retry_inference, request), concurrency=concurrency)
         publish(output, plan, tasks, tracks, catalog)
         if len(tracks) < len(names):
             check_adapter(endpoint, model, config)
@@ -750,7 +760,8 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-url")
     parser.add_argument("--served-model", help="exp011-mac 的 Mac 模型路径")
-    parser.add_argument("--limit", type=int, choices=(10, SAMPLE_SIZE), help="exp011-mac 的任务数，默认 10")
+    parser.add_argument("--limit", type=int, choices=(2, 10, SAMPLE_SIZE), help="exp011-mac 的任务数，默认 10")
+    parser.add_argument("--fail-fast", action="store_true", help="串行 Mac 评测遇到任务或 API 异常立即停止")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--concurrency", type=int, choices=(1, 2), default=1,
                         help="同时运行的独立搜索任务数，适用于 full1448、benchmark 和 exp011-mac")
@@ -811,7 +822,8 @@ def main():
                 ) or len(names) != len(set(names))):
                     raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
             report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
-                         concurrency=args.concurrency, mac_model=(args.served_model or MAC_MODEL) if mac else None)
+                         concurrency=args.concurrency, mac_model=(args.served_model or MAC_MODEL) if mac else None,
+                         fail_fast=args.fail_fast)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):
                 print(output / filename)
