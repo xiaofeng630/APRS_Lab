@@ -967,6 +967,48 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_r
 与采样起点的读数相同。复核从同一全景和各轨迹独立的初始相机、EgoSphere 重放了 71 帧观测，逐步核对实际双图请求、
 生成 token ID 和原始对数概率。详细结果保存在本地运行目录的 `validation.json`。
 
+### EXP009 第三阶段 · 离线 Reward 和 Advantage
+
+论文将轨迹奖励定义为 $r=\sum_{t=1}^{T-1}R_{\mathrm{eff}}+R_{\mathrm{term}}$。逐步效率奖励为
+$R_{\mathrm{eff}}=\gamma[\operatorname{dist}(V_{t-1},V^*)-\operatorname{dist}(V_t,V^*)]-\eta$。
+论文在 STOP 时以 $\operatorname{dist}(V_T,V^*)<\tau$ 判定找到目标，成功奖励为
+$R_{\mathrm{base}}+\alpha\cdot\mathrm{IoU}$，失败奖励为 $-R_{\mathrm{pen}}$。论文式 (7) 后的
+Advantage 定义为组内减均值再除标准差，未指定标准差的自由度或零方差规则。式 (7) 中的 $\epsilon$
+是裁剪参数。[Seek to Segment §4.2](https://arxiv.org/html/2607.02497v1#S4.SS2)
+
+EXP009 用已执行 MOVE 前后与目标框中心的球面角距离，单位为度。默认距离权重为 0.02，
+每次 MOVE 扣 0.1 分。主动 STOP 且最终目标框可见率达到 80% 加 5 分，错误 STOP、达到步数上限
+或无效动作统一扣 3 分。STOP 和无效动作计入决策步数，步数惩罚按实际执行的 MOVE 计算。
+这些数值是本地搜索实验的暂定参数。往返移动的距离奖励相互抵消，各次 MOVE 仍分别扣分。
+同组使用总体标准差（`ddof=0`），按 `(Reward − 组均值) / (组标准差 + 1e-8)` 归一化。
+组内奖励相等时，Advantage 全部置零。正负由 Reward 与同组均值的关系决定。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.aprs_rl_reward \
+  --rollout outputs/rollouts/EXP009_debug10_first \
+  --output outputs/rewards/EXP009_debug10_first
+```
+
+以上命令只读 Rollout 的 JSON，在新输出目录写入 `scores.json` 和 `scores.csv`，并逐条打印完整评分。
+`--distance-weight`、`--move-penalty`、`--success-reward`、`--failure-reward`、
+`--stop-visibility` 可覆盖默认值。JSON 还保存输入 SHA-256、归一化参数及逐组均值和标准差。
+程序要求同一任务的整组轨迹齐全。测试命令为
+`~/miniconda3/envs/qwen_vl/bin/python -B -m unittest tests.test_aprs_rl_reward`。
+
+首组 8 条轨迹的 Reward 均值为 **2.6814**，总体标准差为 **4.2417**。
+最快成功的 `t04` 得 **6.2444**，与其终点距离相同、但多执行一次 MOVE 的 `t03` 得 **6.1444**。
+8 次 MOVE 后成功的 `t05` 得 **5.6820**。出现重访并耗尽 20 步的 `t06` 得 **−3.2556**，
+两条无效动作终止分别得 **−3.2729** 和 **−1.7556**。后两类即使最终可见率达到 100%，仍按失败终止计分。
+距离改善仍可区分同样以失败结束的轨迹。
+
+后续 GRPO 的重要性比率采用与实际行为策略一致的分布。对每个生成 token $y$ 及其提示和生成前缀，
+定义 $q_\theta(y)=\operatorname{softmax}(z_\theta/0.8)_y$，其中 $z_\theta$ 是全词表 logits，
+`top_p=1.0`。旧策略分母从冻结 EXP008 的 logits 重算，新策略分子采用相同变换。
+现有 `raw_logprobs` 来自温度变换前的模型分布。重算需要完整 logits 或等价的全词表归一化，
+单独的已采样 token 原始 logprob 无法给出温度变换后的归一化常数。
+本阶段只落盘轨迹级 Reward 和 Advantage。
+
 ## EXP010 · 全黑 EgoSphere 消融
 
 基线是 `outputs/evaluation/aprs-test/EXP008_smallfov_test200`。原闭环使用
