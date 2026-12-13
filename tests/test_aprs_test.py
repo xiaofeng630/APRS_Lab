@@ -36,6 +36,21 @@ from models.inference import Inference, SFTAction, infer_action
 
 
 class APRSTestMetrics(unittest.TestCase):
+    def test_cloud_uses_only_empty_bearer_for_explicit_http_endpoint(self):
+        from models.client import _connection, _session
+
+        base_url = "http://cloud.example.com:60532/v1"
+        with patch.dict("os.environ", {"DASHSCOPE_API_KEY": "remote-key", "ACTOR_API_KEY": "local-key"}):
+            endpoint, key = _connection("cloud", base_url, None)
+        self.assertEqual(endpoint, base_url)
+        with _session(key) as session:
+            self.assertEqual(session.headers["Authorization"], "Bearer EMPTY")
+            self.assertFalse(session.trust_env)
+        with self.assertRaises(ValueError):
+            _connection("cloud", base_url, "secret-key")
+        with self.assertRaises(ValueError):
+            _connection("cloud", None, None)
+
     def test_mac_api_preserves_double_image_protocol_and_parses_action(self):
         response = Response()
         response.status_code = 200

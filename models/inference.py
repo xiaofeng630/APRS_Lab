@@ -233,7 +233,7 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                 action = parse_action(answer, pan=pan, tilt=tilt)
             except (ValueError, KeyError, IndexError, TypeError, AttributeError, requests.HTTPError) as error:
                 error_text = _redact(str(error), key)
-                if backend == "lan" and isinstance(error, requests.HTTPError):
+                if backend in ("lan", "cloud") and isinstance(error, requests.HTTPError):
                     try:
                         detail = response.json().get("detail")
                     except (ValueError, AttributeError):

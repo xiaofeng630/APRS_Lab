@@ -63,6 +63,7 @@ CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
 FULL = "full1448"
 BENCHMARK = "benchmark"
 MAC = "exp011-mac"
+CLOUD = "cloud"
 MAC_MODEL = "/Users/liuzizhen/models/APRS/EXP011-BF16"
 MAC_PILOT = OUTPUT / "EXP011_mac_mps_peft_test2"
 MAC_FORMAL = OUTPUT / "EXP011_mac_mps_peft_test200"
@@ -217,7 +218,7 @@ def load_full_selection(dataset):
     }
 
 
-def load_mac_selection(dataset, catalog, limit):
+def load_fixed_selection(dataset, catalog):
     path = dataset.with_name(SAMPLE_OUTPUT.name) / "sampling.json"
     sampling = read_json(path)
     names = Random(SAMPLE_SEED).sample(list(catalog["tasks"]), SAMPLE_SIZE)
@@ -227,7 +228,11 @@ def load_mac_selection(dataset, catalog, limit):
             or sampling["source_metadata_sha256"] != file_hash(dataset / "metadata.json")):
         raise ValueError("固定 SmallFOV 200 条抽样与发布清单不一致")
     catalog["sampling_sha256"] = file_hash(path)
-    return names[:limit]
+    return names
+
+
+def rollout_track(plan):
+    return {MAC: "exp011", CLOUD: "cloud"}.get(plan["selection"], "exp008")
 
 
 def angle_distance(first, second):
@@ -398,8 +403,7 @@ def save_target_view(output, name, panorama, row):
 
 
 def publish(output, plan, tasks, tracks, catalog, *, failures=None, pause_reason=None):
-    mac = plan["selection"] == MAC
-    track_name = "exp011" if mac else "exp008"
+    track_name = rollout_track(plan)
     report = {
         "protocol": "aprs_search", "max_steps": MAX_STEPS, "selection": plan["selection"],
         "official_metrics": official_metrics(), "test_statistics": catalog["statistics"],
@@ -421,9 +425,12 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None, pause_reason
     title = "APRS Test · EXP008 闭环搜索回放"
     if "experiment_id" in plan:
         report.update(experiment_id=plan["experiment_id"], egosphere_input=plan["egosphere_input"])
-        title = (f"APRS Test · {plan['experiment_id']} Mac BF16 闭环搜索回放" if mac else
+        title = (f"APRS Test · {plan['experiment_id']} Mac BF16 闭环搜索回放" if track_name == "exp011" else
                  f"APRS Test · {plan['experiment_id']} 全黑 EgoSphere · 环境观测回放")
-    if mac:
+    if track_name == "cloud":
+        title = f"APRS Test · {plan['served_model']} 云端闭环搜索回放"
+        report["served_model"] = plan["served_model"]
+    if track_name in ("exp011", "cloud"):
         steps = [step for doc in tracks.values() for step in doc["steps"]]
         replies = [(step["inference_seconds"], (step["usage"] or {}).get("completion_tokens")) for step in steps]
         replies = [(seconds, tokens) for seconds, tokens in replies if type(tokens) is int and tokens >= 0]
@@ -512,8 +519,8 @@ def episode_results(names, run_episode, concurrency, stop):
 def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request, *, concurrency=1,
              prepare_only=False):
     tracks, failures = {}, {}
-    mac = plan["selection"] == MAC
-    track_name = "exp011" if mac else "exp008"
+    track_name = rollout_track(plan)
+    mac = track_name == "exp011"
     fail_fast = plan.get("fail_fast", False)
     api_error_limit = plan.get("consecutive_api_error_limit")
 
@@ -530,7 +537,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     for name in tasks:
         restore_checkpoint(name)
     remaining = len(tasks) - len(tracks)
-    experiment = plan.get("experiment_id", "EXP008")
+    experiment = plan.get("experiment_id", plan.get("served_model", "EXP008"))
     print(f"{experiment} 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}），"
           f"任务并发 {concurrency}", flush=True)
     report = publish(output, plan, tasks, tracks, catalog, failures=failures)
@@ -591,7 +598,11 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     pending = [name for name in tasks if name not in tracks]
     started = monotonic()
     try:
-        if mac:
+        if track_name == "cloud":
+            _, key = _connection("cloud", endpoint, None)
+            with _session(key) as session:
+                _discover_model(session, endpoint, plan["served_model"])
+        elif mac:
             with _session(None) as session:
                 if endpoint.endswith("/v1"):
                     _discover_model(session, endpoint, plan["served_model"])
@@ -644,17 +655,18 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
-        black_egosphere_baseline=None, mac_model=None, fail_fast=False, formal_mac=False, prepare_only=False):
+        black_egosphere_baseline=None, served_model=None, fail_fast=False, formal_mac=False, prepare_only=False):
     if fail_fast and (selection != MAC or concurrency != 1):
         raise ValueError("--fail-fast 仅适用于串行 Mac 评测")
     names = selected[selection]
-    full = selection in (FULL, BENCHMARK, MAC)
+    full = selection in (FULL, BENCHMARK, MAC, CLOUD)
     mac = selection == MAC
+    cloud = selection == CLOUD
     config = None
-    if not mac:
+    if not (mac or cloud):
         config = verify_training(model)
         check_training_overlap(model, catalog["tasks"])
-    if full and not mac:
+    if full and not (mac or cloud):
         verify_model(model, config)
         for key in ("model_name_or_path", "dataset_dir"):
             protected = Path(config[key]).resolve()
@@ -671,9 +683,13 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     }
     template_sha256 = file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja"))
     if mac:
-        plan.update(experiment_id="EXP011", egosphere_input="numbered_rgb", backend="lan", served_model=mac_model,
+        plan.update(experiment_id="EXP011", egosphere_input="numbered_rgb", backend="lan", served_model=served_model,
                     timeout_seconds=timeout, request_seed=SEED, reference_chat_template_sha256=template_sha256,
                     sampling_sha256=catalog["sampling_sha256"])
+    elif cloud:
+        plan.update(backend="cloud", served_model=served_model, egosphere_input="numbered_rgb",
+                    timeout_seconds=timeout, concurrency=concurrency,
+                    reference_chat_template_sha256=template_sha256, sampling_sha256=catalog["sampling_sha256"])
     else:
         adapter = model / "final_adapter"
         plan.update(adapter_path=str(adapter), adapter_sha256=file_hash(adapter / "adapter_model.safetensors"),
@@ -693,12 +709,13 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
         plan["api_attempts"] = 1
         fingerprints = validate_sources(plan, MAC_PILOT, EXP008_TEST200)
         plan.update(fingerprints, consecutive_api_error_limit=2, expected_service={
-            "model": mac_model, "device": "mps", "dtype": "bfloat16", "backend": "transformers-peft",
+            "model": served_model, "device": "mps", "dtype": "bfloat16", "backend": "transformers-peft",
         })
     if selection == BENCHMARK:
         plan["concurrency"] = concurrency
-    request = partial(strict_move, partial(infer_action, served_model=mac_model if mac else SERVED_MODEL,
-                                            backend="lan" if mac else "local", seed=SEED if mac else None,
+    backend = "lan" if mac else "cloud" if cloud else "local"
+    request = partial(strict_move, partial(infer_action, served_model=served_model if mac or cloud else SERVED_MODEL,
+                                            backend=backend, seed=SEED if mac else None,
                                             base_url=endpoint,
                                             timeout=timeout, strict_response=True, system_prompt=SYSTEM,
                                             **GENERATION))
@@ -792,7 +809,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
 
 
 def print_full_summary(report):
-    experiment = report.get("experiment_id", "EXP008")
+    experiment = report.get("experiment_id", report.get("served_model", "EXP008"))
     print(f"\n{experiment} · APRS 小 FOV 搜索阶段指标（Seek 官方指标还包含分割）")
     for category, metrics in {"ALL": next(iter(report["summaries"].values())), **report["by_category"]}.items():
         print(f"\n{category}  已评分 {metrics['completed']}/{metrics['planned']}  "
@@ -810,31 +827,38 @@ def print_full_summary(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL, BENCHMARK, MAC))
+    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL, BENCHMARK, MAC, CLOUD))
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--model", default=MODEL, type=Path)
     parser.add_argument("--plan-dir", default=OUTPUT / "plan", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--base-url")
-    parser.add_argument("--served-model", help="exp011-mac 的 Mac 模型路径")
-    parser.add_argument("--limit", type=int, choices=(2, 10, SAMPLE_SIZE), help="exp011-mac 的任务数，默认 10")
+    parser.add_argument("--served-model", help="Mac 模型路径或云端服务模型名")
+    parser.add_argument("--limit", type=int, choices=(2, 5, 10, SAMPLE_SIZE), help="Mac 或云端的任务数")
     parser.add_argument("--fail-fast", action="store_true", help="串行 Mac 评测遇到任务或 API 异常立即停止")
     parser.add_argument("--formal", action="store_true", help="Mac 正式 200 条评测，复用试测并自动生成配对报告")
     parser.add_argument("--prepare-only", action="store_true", help="校验并导入正式评测归档，随后离线退出")
     parser.add_argument("--timeout", type=float, default=120)
-    parser.add_argument("--concurrency", type=int, choices=(1, 2), default=1,
-                        help="同时运行的独立搜索任务数，适用于 full1448、benchmark 和 exp011-mac")
+    parser.add_argument("--concurrency", type=int, default=1,
+                        help="同时运行的搜索任务数，cloud 支持 1 至 8，其余批量模式支持 1 至 2")
     parser.add_argument("--task-list", type=Path, help="benchmark 的 JSON 任务 ID 清单")
     parser.add_argument("--check-only", action="store_true", help="离线校验数据和评测清单，EXP008 另校验本地模型文件")
     args = parser.parse_args()
     mac = args.mode == MAC
-    full = args.mode in (FULL, BENCHMARK, MAC)
+    cloud = args.mode == CLOUD
+    full = args.mode in (FULL, BENCHMARK, MAC, CLOUD)
     if args.formal and (not mac or args.limit not in (None, SAMPLE_SIZE) or args.fail_fast or args.concurrency != 1):
         parser.error("--formal 需要串行 exp011-mac，固定 200 条并使用连续错误暂停策略")
     if args.prepare_only and (not args.formal or args.check_only):
         parser.error("--prepare-only 需要 --formal")
-    if not mac and (args.served_model is not None or args.limit is not None):
-        parser.error("--served-model 和 --limit 仅适用于 exp011-mac")
+    if not (mac or cloud) and (args.served_model is not None or args.limit is not None):
+        parser.error("--served-model 和 --limit 仅适用于 exp011-mac 或 cloud")
+    if cloud and (not args.output or not args.served_model or args.limit not in (None, 5, SAMPLE_SIZE)):
+        parser.error("cloud 需要独立的 --output、--served-model，并支持 --limit 5 或 200")
+    if mac and args.limit == 5:
+        parser.error("--limit 5 仅适用于 cloud")
+    if not 1 <= args.concurrency <= (8 if cloud else 2 if full else 1):
+        parser.error("并发数超出当前评测模式支持的范围")
     if args.mode == BENCHMARK:
         if not args.output or not args.task_list:
             parser.error("benchmark 需要独立的 --output 及 --task-list")
@@ -843,12 +867,10 @@ def main():
             parser.error("benchmark 输出目录必须独立于正式评测目录")
     elif args.task_list:
         parser.error("--task-list 仅适用于 benchmark")
-    if args.concurrency != 1 and not full:
-        parser.error("--concurrency 2 适用于 full1448、benchmark 和 exp011-mac")
     dataset = (args.dataset or (SMALL_FOV_DATASET if full else DATASET)).resolve()
     model = args.model.resolve()
     directory = args.plan_dir.resolve()
-    limit = SAMPLE_SIZE if args.formal else args.limit or 10
+    limit = SAMPLE_SIZE if args.formal else args.limit or (5 if cloud else 10)
     if args.formal:
         default_output = MAC_FORMAL
     else:
@@ -857,21 +879,26 @@ def main():
     if not isfinite(args.timeout) or args.timeout <= 0:
         parser.error("请提供正数超时")
     try:
-        endpoint, _ = _connection("lan" if mac else "local",
-                                  args.base_url if mac else args.base_url or "http://127.0.0.1:9016/v1", None)
+        backend = "lan" if mac else "cloud" if cloud else "local"
+        endpoint, _ = _connection(backend, args.base_url if mac or cloud else
+                                  args.base_url or "http://127.0.0.1:9016/v1", None)
     except ValueError as error:
         parser.error(str(error))
     if args.check_only and not full:
-        parser.error("--check-only 需要 full1448、benchmark 或 exp011-mac")
+        parser.error("--check-only 需要 full1448、benchmark、exp011-mac 或 cloud")
     for path in ((output,) if full else (directory, output)):
         if any(path.is_relative_to(protected) or protected.is_relative_to(path) for protected in (dataset, model)):
             parser.error("评测输出必须独立于原始数据和模型目录")
     try:
         if full:
             catalog = load_full_selection(dataset)
-            names = load_mac_selection(dataset, catalog, limit) if mac else list(catalog["tasks"])
+            names = load_fixed_selection(dataset, catalog) if mac or cloud else list(catalog["tasks"])
+            if cloud and limit == 5:
+                names = Random(SEED).sample(names, 5)
+            elif mac:
+                names = names[:limit]
             if args.check_only:
-                if mac:
+                if mac or cloud:
                     print(f"已验证固定 SmallFOV 200 条清单和源全景，选中 {len(names)} 条")
                     print(json.dumps(names))
                     return
@@ -888,7 +915,7 @@ def main():
                 ) or len(names) != len(set(names))):
                     raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
             report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
-                         concurrency=args.concurrency, mac_model=(args.served_model or MAC_MODEL) if mac else None,
+                         concurrency=args.concurrency, served_model=args.served_model or (MAC_MODEL if mac else None),
                          fail_fast=args.fail_fast, formal_mac=args.formal, prepare_only=args.prepare_only)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):

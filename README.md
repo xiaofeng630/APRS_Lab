@@ -929,6 +929,23 @@ CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/pytho
 全部 200 条评分后自动生成 `paired_comparison.json` 和 `paired_comparison.csv`，记录两组指标、
 EXP011 减 EXP008 的差值、逐任务结果、四类配对成败计数和搜索成功率的精确 McNemar 检验。
 
+### 云端 OpenAI 兼容服务
+
+`cloud` 入口复用同一套双图闭环。用 `--limit 5` 以种子 42 从固定 200 条中随机抽取五条，
+用 `--limit 200` 按冻结清单顺序评测全部任务。命令需显式指定服务地址、模型名和独立输出目录，
+客户端发送的 Authorization 为 `Bearer EMPTY`。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B \
+  -m evaluation.aprs_test cloud --base-url http://xn-a.suanjiayun.com:60532/v1 \
+  --served-model aprs-lora --limit 200 --concurrency 4 \
+  --output outputs/evaluation/aprs-test/aprs_lora_cloud_test200_c4
+```
+
+云端的任务并发支持 1 至 8。同一轨迹的请求始终按决策顺序发送。重跑原命令会跳过已评分任务。
+测试 8 并发时使用 `--concurrency 8` 和新的输出目录。两次运行的摘要记录评分、请求耗时和 token 用量。
+
 ## APRS SmallFOV 独立测试数据集
 
 默认发布到 `/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV`。构建只读取官方 `data/test.parquet` 和

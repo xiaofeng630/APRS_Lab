@@ -90,7 +90,8 @@ const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
 const rl = report.protocol === "aprs_rl_rollout";
 const aprs = rl || report.protocol === "aprs_search";
-const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV", exp011:"EXP011 · 小 FOV"};
+const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV", exp011:"EXP011 · 小 FOV",
+               cloud:report.served_model};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";

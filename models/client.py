@@ -39,10 +39,12 @@ def _discover_model(session, base_url: str, model: str) -> str:
 
 
 def _connection(backend: str, base_url: str | None, api_key: str | None) -> tuple[str, str | None]:
-    if backend not in ("local", "remote", "lan"):
+    if backend not in ("local", "remote", "lan", "cloud"):
         raise ValueError(f"未知 VLM 后端：{backend}")
     if backend == "lan" and (not base_url or api_key is not None):
         raise ValueError("LAN VLM 需要显式 API 地址，使用无认证连接")
+    if backend == "cloud" and (not base_url or api_key not in (None, "EMPTY")):
+        raise ValueError("Cloud VLM 需要显式 API 地址，仅使用 EMPTY 占位 Key")
     remote = backend == "remote"
     endpoint = base_url or (os.getenv("APRS_REMOTE_BASE_URL") if remote else DEFAULT_BASE_URL)
     if not endpoint:
@@ -51,7 +53,11 @@ def _connection(backend: str, base_url: str | None, api_key: str | None) -> tupl
     url = urlsplit(endpoint)
     if not url.hostname or url.username is not None or url.query or url.fragment:
         raise ValueError("VLM API 地址必须包含主机，凭据请通过环境变量设置")
-    if backend == "lan":
+    if backend == "cloud":
+        if url.scheme not in ("http", "https"):
+            raise ValueError("Cloud VLM 需要 HTTP 或 HTTPS 地址")
+        key = "EMPTY"
+    elif backend == "lan":
         try:
             address = ip_address(url.hostname)
         except ValueError:
