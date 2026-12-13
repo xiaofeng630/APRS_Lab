@@ -1009,6 +1009,60 @@ cd /home/xiaofeng/workspace/APRS_Lab
 单独的已采样 token 原始 logprob 无法给出温度变换后的归一化常数。
 本阶段只落盘轨迹级 Reward 和 Advantage。
 
+### EXP009 第四阶段 · 单次 GRPO LoRA 更新
+
+使用现有 `EXP009_debug10_first` 的一组 8 条轨迹（70 次决策、1,155 个生成 token）及第三阶段的
+`scores.json`。CPU 预检用采样时的 Transformers、tokenizers 和 Pillow 重建实际发送的 RGB、EgoSphere、
+处理后的视觉网格及 prompt token IDs，并从原始响应核对实际生成 ID 和结束 token。训练在 `qwen_vl`
+环境中使用自带的 PyTorch 和项目锁定的 Transformers、PEFT，加载一份 BF16 基座及三份 EXP008 Rank 64 Adapter。
+保留 FP32 LoRA 权重、梯度和 AdamW 状态，前向使用 BF16。关闭 LoRA dropout，并保持非重入梯度检查点开启。
+PEFT 切换后显式恢复梯度标记，优化器只持有 Current 参数。
+
+采样服务使用 vLLM 0.29.0 和 `--generation-config vllm`。实际请求使用 temperature 0.8、top-p 1.0，
+服务默认 top-k 0、min-p 0、重复惩罚 1、频率和存在惩罚 0。三种策略对全词表 logits 做
+`log_softmax(logits / 0.8)`，仅取实际生成 token 的对数概率。Old 和 Reference 权重经逐字节校验一致，
+所以共用一次无梯度的重算结果。实际优化概率由本阶段的 Transformers 前向统一计算。归档的 raw logprobs
+用于核对 token 对齐和同温度（1.0）的跨后端误差。平均绝对误差大于 0.1 或最大绝对误差大于 1.0 时，
+程序在优化器更新前停止。
+逐决策明确传入全为 1 的 attention mask，避免 Transformers 4.57 把图像的 MRoPE 位置变化识别为打包序列边界。
+
+逐 token 使用 clipped surrogate 和采样 token 上的非负 KL 估计
+`expm1(log p_ref - log p_current) - (log p_ref - log p_current)`。每条轨迹按其生成 token 数取平均，
+再对 8 条轨迹等权取平均。每次决策独立前向、反向并累积梯度，含生成 STOP 和无效动作的所有 token。
+默认 clip 0.2、KL beta 0.01、学习率 1e-6、AdamW weight decay 0 和微批 1。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 \
+  ~/miniconda3/envs/qwen_vl/bin/python -B -m training.aprs_grpo_step \
+  --rollout outputs/rollouts/EXP009_debug10_first \
+  --scores outputs/rewards/EXP009_debug10_first/scores.json \
+  --model outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64 \
+  --output outputs/training/EXP009_debug_grpo_masked_step1 \
+  --learning-rate 1e-6 --clip 0.2 --beta 0.01
+```
+
+输出目录须为新目录。`report.json` 保存各阶段显存、耗时、损失、比率、梯度范数和参数变化。
+`frozen_logprobs.pt` 保存冻结策略的生成 token 对数概率。`adapter/current/` 保存一次更新后的调试 Adapter。
+回载在同一基座上验证权重指纹和首个决策的概率。临时视觉张量在命令退出时清理。
+
+训练前用 `nvidia-smi` 核对显存。本次检查时 9016 上的 EXP008 服务已经停止。
+如需恢复，执行 [EXP008 运行段落中的 vLLM 启动命令](#运行)，它会将原 EXP008 Adapter 注册到 9016。
+CPU 单元测试入口为 `~/miniconda3/envs/qwen_vl/bin/python -B -m unittest tests.test_aprs_grpo_step`。
+
+本机仅执行了一次真实 AdamW 更新。该次运行的内部 Ratio 为 1、KL 为 0，梯度范数为 0.57381，
+Current 参数变化 L2 范数为 0.01137，基座和两个冻结 Adapter 的参数指纹完全一致，调试 Adapter
+保存及回载通过。该次运行耗时 270.41 秒，整卡峰值 12,730 MiB。事后发现该次运行缺少显式 mask，
+Transformers 误用了打包序列掩码，因此该次更新只验证了工程链路。其报告、权重和旧概率作为调试记录存放在
+`outputs/training/EXP009_debug_grpo_step1`，权重目录标为 `adapter_pre_mask/current/`。
+
+修正后用相同温度 1.0 复核全部 1,155 个 token，Transformers 与 vLLM 归档原始对数概率的平均绝对误差为
+0.00664，最大为 0.22336。修正后的概率保存在 `frozen_logprobs_mask_corrected.pt`。在修正后的口径下，
+首次调试权重的 Total Loss 约为 −0.0000609，正负 Advantage 两组的平均 logprob 都上升。
+`mask_audit.json` 保存前向复核，`mask_gradient_audit.json` 保存修正后整组梯度核验。真实更新次数仍为 1，
+修正后的优化器更新尚待验证。修正版整组反向核验的初始 Ratio 为 1、KL 为 0，梯度范数为 0.20629。
+Current 前向耗时 41.09 秒、反向耗时 64.49 秒，前向与反向阶段的 PyTorch 已分配显存峰值为 11,326 MiB。
+
 ## EXP010 · 全黑 EgoSphere 消融
 
 基线是 `outputs/evaluation/aprs-test/EXP008_smallfov_test200`。原闭环使用
