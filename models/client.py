@@ -1,6 +1,7 @@
 """OpenAI-compatible VLM transport shared by inference and teacher generation."""
 
 import base64
+from ipaddress import ip_address
 import json
 import math
 import os
@@ -37,9 +38,11 @@ def _discover_model(session, base_url: str, model: str) -> str:
     return model
 
 
-def _connection(backend: str, base_url: str | None, api_key: str | None) -> tuple[str, str]:
-    if backend not in ("local", "remote"):
+def _connection(backend: str, base_url: str | None, api_key: str | None) -> tuple[str, str | None]:
+    if backend not in ("local", "remote", "lan"):
         raise ValueError(f"未知 VLM 后端：{backend}")
+    if backend == "lan" and (not base_url or api_key is not None):
+        raise ValueError("LAN VLM 需要显式 API 地址，使用无认证连接")
     remote = backend == "remote"
     endpoint = base_url or (os.getenv("APRS_REMOTE_BASE_URL") if remote else DEFAULT_BASE_URL)
     if not endpoint:
@@ -48,7 +51,15 @@ def _connection(backend: str, base_url: str | None, api_key: str | None) -> tupl
     url = urlsplit(endpoint)
     if not url.hostname or url.username is not None or url.query or url.fragment:
         raise ValueError("VLM API 地址必须包含主机，凭据请通过环境变量设置")
-    if remote:
+    if backend == "lan":
+        try:
+            address = ip_address(url.hostname)
+        except ValueError:
+            raise ValueError("LAN VLM 地址须使用内网 IP") from None
+        if url.scheme != "http" or not address.is_private or address.is_loopback or address.is_unspecified:
+            raise ValueError("LAN VLM 需要内网 HTTP 地址")
+        key = None
+    elif remote:
         if url.scheme != "https":
             raise ValueError("远程 VLM 需要 HTTPS 地址")
         key = (api_key or os.getenv("DASHSCOPE_API_KEY", "")).strip()
@@ -76,14 +87,15 @@ def load_api_key(path: Path | None, backend: str) -> str | None:
     return key.strip()
 
 
-def _session(api_key: str) -> requests.Session:
+def _session(api_key: str | None) -> requests.Session:
     session = requests.Session()
     # 延续历史调用的直连行为，禁止重定向转发凭据或图像。
     session.trust_env = False
     session.max_redirects = 0
-    session.headers["Authorization"] = f"Bearer {api_key}"
+    if api_key is not None:
+        session.headers["Authorization"] = f"Bearer {api_key}"
     return session
 
 
-def _redact(text: str, key: str) -> str:
-    return text.replace(key, "[REDACTED]") if key != "EMPTY" else text
+def _redact(text: str, key: str | None) -> str:
+    return text.replace(key, "[REDACTED]") if key not in (None, "EMPTY") else text

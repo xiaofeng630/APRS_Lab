@@ -880,6 +880,31 @@ cd /home/xiaofeng/workspace/APRS_Lab
 
 打开 [EXP008 全量闭环回放](http://127.0.0.1:8780/)。
 
+## EXP011 · Mac BF16 闭环评测
+
+Ubuntu 使用 `qwen_vl` 环境运行相机渲染、动作校验和评分。推理通过 Mac 的 MLX-VLM
+`/chat/completions` 接口完成，无需 API Key。命令校验固定 200 条的抽样指纹和顺序，
+默认运行前 10 条。先查看试测的 `summary.json`，确认服务与双图协议后，再显式指定 `--limit 200`。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.aprs_test exp011-mac \
+  --base-url http://192.168.1.113:8000 \
+  --served-model /Users/liuzizhen/models/APRS/EXP011-BF16 --limit 10
+```
+
+默认输出目录为 `outputs/evaluation/aprs-test/EXP011_mac_bf16_test10` 和
+`outputs/evaluation/aprs-test/EXP011_mac_bf16_test200`。原样重跑可从任务边界续跑。
+程序跳过已评分的任务，从初始姿态重试出现 API 异常或中断的任务。回放可通过本地静态 HTTP
+服务打开，例如 `python -m http.server 8780 --bind 127.0.0.1 --directory outputs/evaluation/aprs-test/EXP011_mac_bf16_test10`。
+`summary.json` 记录评分结果、平均请求耗时和基于 API 返回 token 用量的端到端吞吐，
+后者包含请求传输、预填充和生成时间。
+
+客户端沿用 EXP008 的系统提示、RGB 与编号 EgoSphere 的顺序、预缩放和 PNG 编码，
+以及 temperature 0、top_p 1、max_tokens 64。Mac 请求显式发送 seed 42。
+Mac 的运行清单记录 EXP008 的模板指纹作为核对参考。正式比较还需在 Mac 上核对实际使用的
+Tokenizer、渲染后的 Chat Template、视觉预处理和生效的生成配置。
+
 ## APRS SmallFOV 独立测试数据集
 
 默认发布到 `/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV`。构建只读取官方 `data/test.parquet` 和

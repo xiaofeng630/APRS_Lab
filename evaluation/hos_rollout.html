@@ -90,7 +90,7 @@ const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
 const rl = report.protocol === "aprs_rl_rollout";
 const aprs = rl || report.protocol === "aprs_search";
-const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV"};
+const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV", exp011:"EXP011 · 小 FOV"};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
@@ -219,7 +219,7 @@ async function selectTask(keepTrajectory = false) {
   const current = ++selection;
   const id = $("task").value;
   $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
-  let model = "exp008";
+  let model = Object.keys(tracks)[0];
   if (rl) {
     const slots = Object.keys(tracks), selector = $("rollout-trajectory"), previous = selector.value;
     selector.replaceChildren(...slots.map((slot, i) => {
@@ -271,7 +271,7 @@ function renderRolloutOverview() {
   }
   if (aprs) {
     document.body.classList.add("aprs-search");
-    const m = report.summaries.exp008;
+    const [m] = Object.values(report.summaries);
     $("cr-rule").textContent = `已评分 ${m.completed}/${m.planned} · CR ${pct(m.cr)} · 主动 STOP ${m.stops}`;
     $("success-heading").textContent = "搜索判定与官方指标";
     $("success-rule").textContent = "SR_search 要求主动 STOP 且终点可见率达到 80%。TDR 要求任一观测达到 80%。";

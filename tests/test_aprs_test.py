@@ -4,17 +4,23 @@ import csv
 from contextlib import redirect_stdout
 from functools import partial
 from io import StringIO
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
+from requests import Response
 
 from evaluation.aprs_test import (
     CAMERA,
     FULL,
+    GENERATION,
+    MAC_MODEL,
+    SYSTEM,
     angle_distance,
     file_hash,
     official_metrics,
@@ -25,10 +31,41 @@ from evaluation.aprs_test import (
     strict_move,
     summarize,
 )
-from models.inference import Inference, SFTAction
+from models.inference import Inference, SFTAction, infer_action
 
 
 class APRSTestMetrics(unittest.TestCase):
+    def test_mac_api_preserves_double_image_protocol_and_parses_action(self):
+        response = Response()
+        response.status_code = 200
+        response._content = json.dumps({
+            "model": MAC_MODEL,
+            "choices": [{"finish_reason": "stop", "message": {
+                "content": '{"action":"move","delta_theta":15,"delta_phi":0}',
+            }}],
+            "usage": {"completion_tokens": 17},
+        }).encode()
+        rgb = np.zeros((256, 256, 3), dtype=np.uint8)
+        ego = np.full_like(rgb, 255)
+        endpoint = "http://192.168.1.113:8000"
+        with patch("models.client.requests.Session.post", autospec=True, return_value=response) as post:
+            reply = strict_move(partial(infer_action, backend="lan", base_url=endpoint, served_model=MAC_MODEL,
+                                        strict_response=True, system_prompt=SYSTEM, seed=42, **GENERATION),
+                                rgb, ego, "the chair", pan=0, tilt=0)
+        session, url = post.call_args.args
+        self.assertEqual(url, f"{endpoint}/chat/completions")
+        self.assertNotIn("Authorization", session.headers)
+        self.assertFalse(session.trust_env)
+        body = post.call_args.kwargs["json"]
+        self.assertEqual({key: body[key] for key in GENERATION}, GENERATION)
+        self.assertEqual(body["seed"], 42)
+        self.assertEqual(body["messages"][0]["content"], SYSTEM)
+        parts = body["messages"][1]["content"]
+        self.assertEqual([part["type"] for part in parts], ["text", "image_url", "text", "image_url", "text"])
+        self.assertNotEqual(parts[1]["image_url"], parts[3]["image_url"])
+        self.assertEqual(reply.action, SFTAction("move", 15, 0, 15, 0))
+        self.assertEqual(reply.usage["completion_tokens"], 17)
+
     def test_great_circle_wrap_and_latitude(self):
         self.assertAlmostEqual(angle_distance((179, 0), (-179, 0)), 2)
         self.assertAlmostEqual(angle_distance((0, 80), (180, 80)), 20)

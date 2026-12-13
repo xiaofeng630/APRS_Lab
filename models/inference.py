@@ -170,7 +170,8 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                  model: str = MODEL_NAME, max_tokens: int | None = None, temperature: float = 0.0,
                  top_p: float | None = None, base_url: str | None = None,
                  backend: str = "local", served_model: str | None = None,
-                 strict_response: bool = False, system_prompt: str | None = None) -> Inference:
+                 strict_response: bool = False, system_prompt: str | None = None,
+                 seed: int | None = None) -> Inference:
     """发送按训练顺序排列的双图，返回原始响应和经过物理校验的动作。"""
     pan, tilt = _pose(pan, tilt)
     if hfov is not None or vfov is not None:
@@ -181,6 +182,8 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
     endpoint, key = _connection(backend, base_url, api_key)
     messages = build_messages(current_rgb, egosphere_rgb, target, model=model, system_prompt=system_prompt)
     parameters = generation_parameters(model, max_tokens=max_tokens, temperature=temperature, top_p=top_p)
+    if seed is not None:
+        parameters["seed"] = seed
     requested_model = served_model or model
     actual_model, usage = requested_model, None
     content = reasoning = finish_reason = action = error_text = None
@@ -230,6 +233,13 @@ def infer_action(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str
                 action = parse_action(answer, pan=pan, tilt=tilt)
             except (ValueError, KeyError, IndexError, TypeError, AttributeError, requests.HTTPError) as error:
                 error_text = _redact(str(error), key)
+                if backend == "lan" and isinstance(error, requests.HTTPError):
+                    try:
+                        detail = response.json().get("detail")
+                    except (ValueError, AttributeError):
+                        detail = None
+                    if isinstance(detail, str):
+                        error_text += f" ({detail})"
     if model == MODEL_NAME and not strict_response:
         return Inference(actual_model, elapsed, raw, action, error_text, backend, usage)
     return Inference(actual_model, elapsed, raw, action, error_text, backend, usage, diagnostics={

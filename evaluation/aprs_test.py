@@ -1,4 +1,4 @@
-"""Prepare a deterministic APRS Test plan and run EXP008 small-FOV closed-loop evaluation."""
+"""Prepare deterministic APRS Test plans and run SmallFOV closed-loop evaluation."""
 
 import argparse
 import csv
@@ -15,7 +15,6 @@ from pathlib import Path
 from random import Random
 from threading import Event
 from time import monotonic, sleep
-from urllib.parse import urlsplit
 
 import cv2
 import numpy as np
@@ -27,7 +26,9 @@ from PIL import Image
 from camera.hikvision import pan_delta
 from configs.paths import ROOT
 from data_builder.aprs_small_fov_geometry import SAMPLES
-from data_builder.aprs_small_fov_test import OUTPUT as SMALL_FOV_DATASET, finite_pose
+from data_builder.aprs_small_fov_test import (
+    OUTPUT as SMALL_FOV_DATASET, SAMPLE_OUTPUT, SAMPLE_SEED, SAMPLE_SIZE, finite_pose,
+)
 from data_builder.aprs_visibility import EPS, box_angles, frame_margin, frustum_planes
 from data_builder.hos_fov_pilot import file_hash
 from data_builder.teacher import lock_directory
@@ -60,6 +61,8 @@ SEED, MAX_STEPS = 42, 20
 CATEGORIES = ("EGO", "ALLO", "UNIQ", "MULTIHOP")
 FULL = "full1448"
 BENCHMARK = "benchmark"
+MAC = "exp011-mac"
+MAC_MODEL = "/Users/liuzizhen/models/APRS/EXP011-BF16"
 FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
 FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
 API_ATTEMPTS = 3
@@ -208,6 +211,19 @@ def load_full_selection(dataset):
         "signature": {"test_sha256": metadata["official_test_sha256"], "selection_sha256": file_hash(path)},
         "tasks": tasks, "scene_sha256": hashes, "statistics": read_json(dataset / "statistics.json"),
     }
+
+
+def load_mac_selection(dataset, catalog, limit):
+    path = dataset.with_name(SAMPLE_OUTPUT.name) / "sampling.json"
+    sampling = read_json(path)
+    names = Random(SAMPLE_SEED).sample(list(catalog["tasks"]), SAMPLE_SIZE)
+    if (sampling["task_ids"] != names or sampling["sample_size"] != SAMPLE_SIZE
+            or sampling["seed"] != SAMPLE_SEED
+            or sampling["source_tasks_sha256"] != catalog["signature"]["selection_sha256"]
+            or sampling["source_metadata_sha256"] != file_hash(dataset / "metadata.json")):
+        raise ValueError("固定 SmallFOV 200 条抽样与发布清单不一致")
+    catalog["sampling_sha256"] = file_hash(path)
+    return names[:limit]
 
 
 def angle_distance(first, second):
@@ -378,6 +394,8 @@ def save_target_view(output, name, panorama, row):
 
 
 def publish(output, plan, tasks, tracks, catalog, *, failures=None):
+    mac = plan["selection"] == MAC
+    track_name = "exp011" if mac else "exp008"
     report = {
         "protocol": "aprs_search", "max_steps": MAX_STEPS, "selection": plan["selection"],
         "official_metrics": official_metrics(), "test_statistics": catalog["statistics"],
@@ -386,7 +404,7 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
             "gt_masks_available": False, "benchmark_evaluator_found": False,
             "as_counts_stop": None, "as_counts_alignment": None, "spl_counts_alignment": None,
         },
-        "summaries": {"exp008": summarize(tracks, len(tasks))},
+        "summaries": {track_name: summarize(tracks, len(tasks))},
         "by_category": {category: summarize(
             {name: doc for name, doc in tracks.items() if tasks[name]["category"] == category},
             sum(task["category"] == category for task in tasks.values())) for category in CATEGORIES},
@@ -399,13 +417,28 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
     title = "APRS Test · EXP008 闭环搜索回放"
     if "experiment_id" in plan:
         report.update(experiment_id=plan["experiment_id"], egosphere_input=plan["egosphere_input"])
-        title = f"APRS Test · {plan['experiment_id']} 全黑 EgoSphere · 环境观测回放"
+        title = (f"APRS Test · {plan['experiment_id']} Mac BF16 闭环搜索回放" if mac else
+                 f"APRS Test · {plan['experiment_id']} 全黑 EgoSphere · 环境观测回放")
+    if mac:
+        steps = [step for doc in tracks.values() for step in doc["steps"]]
+        replies = [(step["inference_seconds"], (step["usage"] or {}).get("completion_tokens")) for step in steps]
+        replies = [(seconds, tokens) for seconds, tokens in replies if type(tokens) is int and tokens >= 0]
+        report["inference"] = {
+            "scored_decisions": len(steps),
+            "mean_request_seconds": average(step["inference_seconds"] for step in steps),
+            "token_counted_decisions": len(replies),
+            "completion_tokens": sum(tokens for _, tokens in replies),
+            "end_to_end_tokens_per_second": ratio(
+                sum(tokens for _, tokens in replies), sum(seconds for seconds, _ in replies)),
+            "api_retries_on_scored_tasks": sum(len(step.get("api_attempts", [])) for step in steps),
+            "invalid_action_errors": dict(Counter(step["error"] for step in steps if "error" in step)),
+        }
     replay_tracks = tracks
     if failures is not None:
         report["metric_scope"] = "APRS search stage; Seek segmentation metrics are reported separately as unavailable."
         report["complete"] = len(tracks) == len(tasks)
         report["failed_tasks"] = failures
-        groups = {"all": report["summaries"]["exp008"], **report["by_category"]}
+        groups = {"all": report["summaries"][track_name], **report["by_category"]}
         stream = StringIO(newline="")
         writer = csv.writer(stream)
         writer.writerow(["category", "planned", "scored", "failed", "pending", *SEARCH_METRICS.values()])
@@ -417,15 +450,15 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
                              *(metrics[key] for key in SEARCH_METRICS)])
         atomic_write(output / "summary.csv", stream.getvalue().encode("utf-8"))
         replay_tracks = {
-            name: {"metrics": doc["metrics"], "trajectory_url": f"exp008/{name}/trajectory.json"}
+            name: {"metrics": doc["metrics"], "trajectory_url": f"{track_name}/{name}/trajectory.json"}
             for name, doc in tracks.items()
         }
         replay_tracks.update({name: {"metrics": {"failure_reason": failure["end_reason"]}, **failure}
                               for name, failure in failures.items()})
     boxes = {name: task["annotation"] for name, task in tasks.items()}
     write_json(output / "summary.json", report)
-    view = {"tasks": tasks, "tracks": {"exp008": replay_tracks}, "report": report, "annotations": boxes,
-            "cameras": {"exp008": plan["camera"]}}
+    view = {"tasks": tasks, "tracks": {track_name: replay_tracks}, "report": report, "annotations": boxes,
+            "cameras": {track_name: plan["camera"]}}
     write_page(output, view, title)
     return report
 
@@ -472,9 +505,11 @@ def episode_results(names, run_episode, concurrency, stop):
 
 def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request, *, concurrency=1):
     tracks, failures = {}, {}
+    mac = plan["selection"] == MAC
+    track_name = "exp011" if mac else "exp008"
 
     def restore_checkpoint(name):
-        folder = output / "exp008" / name
+        folder = output / track_name / name
         if (folder / "trajectory.json").is_file():
             tracks[name] = read_json(folder / "trajectory.json")
             failures.pop(name, None)
@@ -504,7 +539,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     def run_episode(name):
         task_started = monotonic()
         row, task = catalog["tasks"][name]["official"], tasks[name]
-        folder = output / "exp008" / name
+        folder = output / track_name / name
         number = max((int(path.name[8:]) for path in folder.glob("attempt-*")), default=0) + 1
         attempt_dir = folder / f"attempt-{number:06d}"
         attempt_dir.mkdir(parents=True)
@@ -512,7 +547,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
         try:
             panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True)
             policy_task = {key: task[key] for key in ("instruction", "initial_pose_deg")}
-            doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request_step,
+            doc = run_track(output, track_name, name, policy_task, panorama, MAX_STEPS, request_step,
                             camera=CAMERA, numbered=True, attempt_dir=attempt_dir)
             doc["task"] = task
             doc["metrics"] = score_track(doc, row, True)
@@ -537,7 +572,12 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     pending = [name for name in tasks if name not in tracks]
     started = monotonic()
     try:
-        check_adapter(endpoint, model, config)
+        if mac:
+            with _session(None) as session:
+                response = session.get(f"{endpoint}/health", timeout=15)
+                response.raise_for_status()
+        else:
+            check_adapter(endpoint, model, config)
         with closing(episode_results(pending, run_episode, concurrency, stop)) as results:
             for processed, (name, doc, failure) in enumerate(results, 1):
                 if failure:
@@ -566,13 +606,15 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
-        black_egosphere_baseline=None):
-    config = verify_training(model)
+        black_egosphere_baseline=None, mac_model=None):
     names = selected[selection]
-    adapter = model / "final_adapter"
-    check_training_overlap(model, catalog["tasks"])
-    full = selection in (FULL, BENCHMARK)
-    if full:
+    full = selection in (FULL, BENCHMARK, MAC)
+    mac = selection == MAC
+    config = None
+    if not mac:
+        config = verify_training(model)
+        check_training_overlap(model, catalog["tasks"])
+    if full and not mac:
         verify_model(model, config)
         for key in ("model_name_or_path", "dataset_dir"):
             protected = Path(config[key]).resolve()
@@ -583,18 +625,27 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
         "test_sha256": catalog["signature"]["test_sha256"], "camera": [HFOV, VFOV, list(RGB_SIZE)],
         "egosphere_size": list(ERP_SIZE), "max_steps": MAX_STEPS, "generation": GENERATION,
         "system_prompt": SYSTEM, "image_pixels": [IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
-        "adapter_path": str(adapter), "adapter_sha256": file_hash(adapter / "adapter_model.safetensors"),
-        "chat_template_sha256": file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja")),
         "scene_sha256": catalog["scene_sha256"] if full else {
             catalog["tasks"][name]["official"]["Filename"]:
             file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
     }
+    template_sha256 = file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja"))
+    if mac:
+        plan.update(experiment_id="EXP011", egosphere_input="numbered_rgb", backend="lan", served_model=mac_model,
+                    timeout_seconds=timeout, request_seed=SEED, reference_chat_template_sha256=template_sha256,
+                    sampling_sha256=catalog["sampling_sha256"])
+    else:
+        adapter = model / "final_adapter"
+        plan.update(adapter_path=str(adapter), adapter_sha256=file_hash(adapter / "adapter_model.safetensors"),
+                    chat_template_sha256=template_sha256)
     if full:
         plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
                     action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
     if selection == BENCHMARK:
         plan["concurrency"] = concurrency
-    request = partial(strict_move, partial(infer_action, served_model=SERVED_MODEL, base_url=endpoint,
+    request = partial(strict_move, partial(infer_action, served_model=mac_model if mac else SERVED_MODEL,
+                                            backend="lan" if mac else "local", seed=SEED if mac else None,
+                                            base_url=endpoint,
                                             timeout=timeout, strict_response=True, system_prompt=SYSTEM,
                                             **GENERATION))
     if black_egosphere_baseline is not None:
@@ -674,8 +725,9 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
 
 
 def print_full_summary(report):
-    print("\nEXP008 · APRS 小 FOV 搜索阶段指标（Seek 官方指标还包含分割）")
-    for category, metrics in {"ALL": report["summaries"]["exp008"], **report["by_category"]}.items():
+    experiment = report.get("experiment_id", "EXP008")
+    print(f"\n{experiment} · APRS 小 FOV 搜索阶段指标（Seek 官方指标还包含分割）")
+    for category, metrics in {"ALL": next(iter(report["summaries"].values())), **report["by_category"]}.items():
         print(f"\n{category}  已评分 {metrics['completed']}/{metrics['planned']}  "
               f"待重试 {metrics['failed']}  未运行 {metrics['pending']}")
         for key, label in SEARCH_METRICS.items():
@@ -691,19 +743,24 @@ def print_full_summary(report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL, BENCHMARK))
+    parser.add_argument("mode", choices=("prepare", "pilot5", "test100", FULL, BENCHMARK, MAC))
     parser.add_argument("--dataset", type=Path)
     parser.add_argument("--model", default=MODEL, type=Path)
     parser.add_argument("--plan-dir", default=OUTPUT / "plan", type=Path)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--base-url", default="http://127.0.0.1:9016/v1")
+    parser.add_argument("--base-url")
+    parser.add_argument("--served-model", help="exp011-mac 的 Mac 模型路径")
+    parser.add_argument("--limit", type=int, choices=(10, SAMPLE_SIZE), help="exp011-mac 的任务数，默认 10")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--concurrency", type=int, choices=(1, 2), default=1,
-                        help="同时运行的独立搜索任务数，适用于 full1448 和 benchmark")
+                        help="同时运行的独立搜索任务数，适用于 full1448、benchmark 和 exp011-mac")
     parser.add_argument("--task-list", type=Path, help="benchmark 的 JSON 任务 ID 清单")
-    parser.add_argument("--check-only", action="store_true", help="校验全量数据和模型文件，随即退出")
+    parser.add_argument("--check-only", action="store_true", help="离线校验数据和评测清单，EXP008 另校验本地模型文件")
     args = parser.parse_args()
-    full = args.mode in (FULL, BENCHMARK)
+    mac = args.mode == MAC
+    full = args.mode in (FULL, BENCHMARK, MAC)
+    if not mac and (args.served_model is not None or args.limit is not None):
+        parser.error("--served-model 和 --limit 仅适用于 exp011-mac")
     if args.mode == BENCHMARK:
         if not args.output or not args.task_list:
             parser.error("benchmark 需要独立的 --output 及 --task-list")
@@ -713,31 +770,40 @@ def main():
     elif args.task_list:
         parser.error("--task-list 仅适用于 benchmark")
     if args.concurrency != 1 and not full:
-        parser.error("--concurrency 2 适用于 full1448 和 benchmark")
+        parser.error("--concurrency 2 适用于 full1448、benchmark 和 exp011-mac")
     dataset = (args.dataset or (SMALL_FOV_DATASET if full else DATASET)).resolve()
     model = args.model.resolve()
     directory = args.plan_dir.resolve()
-    output = (args.output or (FULL_OUTPUT if full else OUTPUT / args.mode)).resolve()
-    endpoint = args.base_url.rstrip("/")
-    if (urlsplit(endpoint).hostname not in ("localhost", "127.0.0.1", "::1")
-            or not isfinite(args.timeout) or args.timeout <= 0):
-        parser.error("请提供本机推理服务地址和正数超时")
+    limit = args.limit or 10
+    default_output = OUTPUT / f"EXP011_mac_bf16_test{limit}" if mac else FULL_OUTPUT if full else OUTPUT / args.mode
+    output = (args.output or default_output).resolve()
+    if not isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("请提供正数超时")
+    try:
+        endpoint, _ = _connection("lan" if mac else "local",
+                                  args.base_url if mac else args.base_url or "http://127.0.0.1:9016/v1", None)
+    except ValueError as error:
+        parser.error(str(error))
     if args.check_only and not full:
-        parser.error("--check-only 需要 full1448")
+        parser.error("--check-only 需要 full1448、benchmark 或 exp011-mac")
     for path in ((output,) if full else (directory, output)):
         if any(path.is_relative_to(protected) or protected.is_relative_to(path) for protected in (dataset, model)):
             parser.error("评测输出必须独立于原始数据和模型目录")
     try:
         if full:
             catalog = load_full_selection(dataset)
+            names = load_mac_selection(dataset, catalog, limit) if mac else list(catalog["tasks"])
             if args.check_only:
+                if mac:
+                    print(f"已验证固定 SmallFOV 200 条清单和源全景，选中 {len(names)} 条")
+                    print(json.dumps(names))
+                    return
                 config = verify_training(model)
                 verify_model(model, config)
                 check_training_overlap(model, catalog["tasks"])
                 print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 EXP008 本地模型")
                 print(json.dumps(FULL_COUNTS, ensure_ascii=False))
                 return
-            names = list(catalog["tasks"])
             if args.mode == BENCHMARK:
                 names = read_json(args.task_list)
                 if (not isinstance(names, list) or not names or any(
@@ -745,7 +811,7 @@ def main():
                 ) or len(names) != len(set(names))):
                     raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
             report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
-                         concurrency=args.concurrency)
+                         concurrency=args.concurrency, mac_model=(args.served_model or MAC_MODEL) if mac else None)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):
                 print(output / filename)
