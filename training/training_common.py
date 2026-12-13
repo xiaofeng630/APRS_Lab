@@ -22,7 +22,7 @@ from data_builder.action_control import CONTROL_NAME, restore_control
 from models.actions import parse_action
 
 from .runtime import (
-    APRS_SMALL_FOV_EXPERIMENT,
+    APRS_SMALL_FOV_EXPERIMENTS,
     DOG_LORA_EXPERIMENTS,
     EXP003_CONFIG,
     EXP003_SMOKE_ALPHA,
@@ -268,7 +268,7 @@ class TrainingChecks(TrainerCallback):
                 raise RuntimeError(f"{self.experiment_id} requires two complete updates, saved checkpoints and validation.")
             report.update(self.detailed_metrics(), status="passed", truncated_samples=0)
             gc.collect()
-        if self.experiment_id == APRS_SMALL_FOV_EXPERIMENT:
+        if self.experiment_id in APRS_SMALL_FOV_EXPERIMENTS.values():
             report.update(status="training_passed", training_pid=os.getpid())
         elif self.experiment_id:
             from .exp001 import verify_saved_adapter
@@ -297,7 +297,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     dog = name in DOG_LORA_EXPERIMENTS
     detailed = exp003 or dog
     fov = name in HOS_FOV_LORA_EXPERIMENTS
-    aprs = experiment_id == APRS_SMALL_FOV_EXPERIMENT
+    aprs = name in APRS_SMALL_FOV_EXPERIMENTS
     smoke = args.mode == "smoke"
     rank = getattr(args, "lora_rank", None)
     if rank is not None and not (exp003 and smoke):
@@ -331,7 +331,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
                 raise SystemExit(result.returncode)
             root = Path(config["output_dir"])
             adapter = (args.output_dir or root.with_name(f"{root.name}-smoke")) if smoke else root / "final_adapter"
-            verify = [sys.executable, "-m", "training.verify_aprs_small_fov", str(adapter)]
+            verify = [sys.executable, "-m", "training.verify_aprs_small_fov", str(adapter), "--config", name]
             if smoke:
                 verify.append("--smoke")
             os.execv(sys.executable, verify)

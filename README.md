@@ -736,6 +736,61 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 输出目录需尚未存在。结果沿用原 ShareGPT 注册名 `aprs_small_fov_v1`，统计及逐任务核查结果见
 `metadata/incremental_report.json`。请在标注服务退出后运行，以读取一致的发布快照。
 
+### EXP011 · APRS SmallFOV 增量 SFT
+
+EXP011 使用 Train_v2 的 168 张全景、170 条搜索轨迹和 922 条单步样本。以 EXP008 的 490 条样本为对照，
+从原始 Qwen3-VL-4B-Instruct 基座训练新的 Adapter。数据注册名为 `aprs_small_fov_v1`。
+`aprs_small_fov_v2_lora` 继承 EXP008 的配置，仅覆盖数据集与输出目录。单卡 BF16 LoRA 使用
+Rank 64、Alpha 64、Dropout 0.05、学习率 1e-4、3 Epoch、单卡批大小 1 和梯度累积 8。
+
+在算家云服务器同步代码并设置路径。EXP008 也支持这两个环境变量，运行时请指向对应的冻结数据集。
+
+```bash
+cd /root/sj-tmp/APRS_Lab
+git switch main && git pull --ff-only origin main
+export APRS_SMALL_FOV_MODEL_PATH=/root/sj-fs/models/Qwen3-VL-4B-Instruct
+export APRS_SMALL_FOV_DATASET_PATH=/root/sj-tmp/datasets/APRS_SFT_SmallFOV_Train_v2
+```
+
+先在 CPU 上核对数据清单和图片指纹并登记实验。可另做全量双图 Token 与动作标签审计。
+
+```bash
+CUDA_VISIBLE_DEVICES="" /root/miniconda3/bin/python -m training.train_lora prepare --config aprs_small_fov_v2_lora
+CUDA_VISIBLE_DEVICES="" /root/miniconda3/bin/python -m training.audit --config aprs_small_fov_v2_lora
+```
+
+在单张 RTX 4090D 上先运行两步试训，再开始正式训练。试训输出到独立的 `-smoke` 目录。
+
+```bash
+env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  /root/miniconda3/bin/python -m training.train_lora smoke --config aprs_small_fov_v2_lora
+env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  /root/miniconda3/bin/python -m training.train_lora train --config aprs_small_fov_v2_lora
+```
+
+正式实验目录为 `outputs/training/EXP011_qwen3vl4b_aprs_small_fov_v2_lora_r64/`，包含
+`logs/`、`checkpoints/`、`metrics/` 和训练结束后生成的 `final_adapter/`。
+试训和正式训练结束后都会启动独立进程，从基座重载保存的 Adapter 并校验权重和双图前向。
+中断后沿用相同环境和配置，传入本次 EXP011 的完整 Checkpoint。以下命令自动选择最新完整的一份。
+
+```bash
+exp_dir="$PWD/outputs/training/EXP011_qwen3vl4b_aprs_small_fov_v2_lora_r64"
+checkpoint="$(/root/miniconda3/bin/python - "$exp_dir" <<'PY'
+import sys
+from pathlib import Path
+from training.exp001 import complete_checkpoint
+
+checkpoints = Path(sys.argv[1]).glob("checkpoints/attempt-*/checkpoint-*")
+latest = max((p for p in checkpoints if complete_checkpoint(p)),
+             key=lambda p: (int(p.name.removeprefix("checkpoint-")), p.parent.name), default=None)
+if latest is None:
+    sys.exit("No complete EXP011 checkpoint found.")
+print(latest)
+PY
+)" && env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_VISIBLE_DEVICES=0 \
+  /root/miniconda3/bin/python -m training.train_lora train --config aprs_small_fov_v2_lora --resume "$checkpoint"
+```
+
 ## EXP008 · APRS 官方 Test 闭环搜索
 
 ### 官方协议核查

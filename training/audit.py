@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 
 from .runtime import (
-    APRS_SMALL_FOV_EXPERIMENT,
+    APRS_SMALL_FOV_EXPERIMENTS,
     DOG_LORA_EXPERIMENTS,
     EXP005_CONFIG,
     HOS_FOV_LORA_EXPERIMENTS,
@@ -45,7 +45,7 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
     counts = Counter()
     directory = Path(config["dataset_dir"])
     fov = experiment_id in HOS_FOV_LORA_EXPERIMENTS.values()
-    aprs = experiment_id == APRS_SMALL_FOV_EXPERIMENT
+    aprs = experiment_id in APRS_SMALL_FOV_EXPERIMENTS.values()
     expected_system = SYSTEM
     if aprs:
         from tools.aprs_annotator.small_fov_session import (

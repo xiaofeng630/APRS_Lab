@@ -1,4 +1,4 @@
-"""Local records and immutable output locations for HOS BF16 LoRA runs."""
+"""Local records and immutable output locations for BF16 LoRA experiments."""
 
 import json
 import os
@@ -24,7 +24,7 @@ from configs.paths import CONVERSION_DIR, RAW_ROOT, ROOT
 from data_builder.prepare import read_jsonl
 
 from .runtime import (
-    APRS_SMALL_FOV_EXPERIMENT,
+    APRS_SMALL_FOV_DATASET_VERSIONS,
     DOG_LORA_EXPERIMENTS,
     HOS_FOV_LORA_EXPERIMENTS,
 )
@@ -56,8 +56,8 @@ def timestamp():
 
 
 def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
-    if experiment_id == APRS_SMALL_FOV_EXPERIMENT:
-        return aprs_small_fov_manifest(directory)
+    if experiment_id in APRS_SMALL_FOV_DATASET_VERSIONS:
+        return aprs_small_fov_manifest(directory, dataset_version=APRS_SMALL_FOV_DATASET_VERSIONS[experiment_id])
     if experiment_id in DOG_LORA_EXPERIMENTS.values():
         from .exp004 import dataset_manifest as dog_manifest
 
@@ -82,7 +82,7 @@ def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
     return manifest
 
 
-def aprs_small_fov_manifest(directory):
+def aprs_small_fov_manifest(directory, *, dataset_version="v1"):
     directory = directory.resolve(strict=True)
     registry = directory / "dataset_info.json"
     metadata = directory / "metadata.json"
@@ -90,20 +90,28 @@ def aprs_small_fov_manifest(directory):
     report = json.loads(metadata.read_text())
     registration = json.loads(registry.read_text())["aprs_small_fov_v1"]
     train_hash = sha256(train)
-    if (report["version"] != "v1" or report["official_split"] != "train"
+    if (report["version"] != dataset_version or report["official_split"] != "train"
             or report["train_jsonl_sha256"] != train_hash
             or registration != {"file_name": train.name, "formatting": "sharegpt",
                                  "columns": {"messages": "conversations", "system": "system", "images": "images"}}):
-        raise ValueError(f"Invalid APRS SmallFOV v1 manifest: {directory}")
+        raise ValueError(f"Invalid APRS SmallFOV {dataset_version} manifest: {directory}")
     rows = read_jsonl(train)
     scenes = sorted({row["scene_id"] for row in rows})
     images = {relative for row in rows for relative in row["images"]}
-    digest = new_sha256()
+    image_hashes = {}
     for relative in sorted(images):
         path = directory / relative
         if not path.is_relative_to(directory / "images") or path.resolve(strict=True) != path:
             raise ValueError(f"Expected a local APRS SmallFOV image: {path}")
-        digest.update(relative.encode() + b"\0" + bytes.fromhex(sha256(path)))
+        image_hashes[relative] = sha256(path)
+    digest = new_sha256()
+    if dataset_version == "v1":
+        # Keep the historical digest used by existing EXP008 runs and resume records.
+        for relative, image_hash in image_hashes.items():
+            digest.update(relative.encode() + b"\0" + bytes.fromhex(image_hash))
+    else:
+        # Train_v2 records the digest of the sorted JSON path-to-hash mapping.
+        digest.update(json.dumps(image_hashes, sort_keys=True).encode())
     if (len(rows) != report["split"]["train"] or len(scenes) != report["panorama_scenes"]
             or len(images) != report["images"] or digest.hexdigest() != report["image_inventory_sha256"]):
         raise ValueError(f"APRS SmallFOV records or images differ from the frozen snapshot: {directory}")

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .runtime import (
     APRS_SMALL_FOV_CONFIG,
+    APRS_SMALL_FOV_EXPERIMENTS,
     inference_args,
     load_config,
     register_template,
@@ -57,6 +58,7 @@ def check_forward(config, model, processor):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adapter", type=Path)
+    parser.add_argument("--config", choices=APRS_SMALL_FOV_EXPERIMENTS, default=APRS_SMALL_FOV_CONFIG)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args()
     setup_local_runtime()
@@ -73,7 +75,7 @@ def main():
             raise RuntimeError("Expected a different training process and two complete smoke checkpoints.")
     else:
         path = adapter.parent / "adapter_verification.json"
-    config = load_config(APRS_SMALL_FOV_CONFIG)
+    config = load_config(args.config)
     report["verification_pid"] = os.getpid()
     try:
         report.update(verify_saved_adapter(
