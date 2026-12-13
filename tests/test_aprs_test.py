@@ -97,6 +97,23 @@ class APRSTestMetrics(unittest.TestCase):
             step = read_json(output / failure["trajectory_url"])["steps"][0]
             self.assertEqual((step["raw_response"], step["inference_seconds"]), ("server error body", 1.0))
 
+            names = [f"test-{index:06d}" for index in range(5)]
+            tasks = {name: {**next(iter(tasks.values())), "instruction": name} for name in names}
+            catalog["tasks"] = {name: {"official": row} for name in names}
+            recurring = output / "consecutive"
+            recurring.mkdir()
+            plan.pop("fail_fast")
+            plan["consecutive_api_error_limit"] = 2
+            stop = Inference(MAC_MODEL, 1.0, '{"action":"stop"}', SFTAction("stop", 0, 0, 0, 0),
+                             None, "lan", None)
+            request.reset_mock()
+            request.side_effect = [error, stop, error, error]
+            report = run_full(dataset, recurring, None, endpoint, None, plan, tasks, catalog, request)
+            self.assertEqual([call.args[2] for call in request.call_args_list], names[:4])
+            self.assertEqual(report["pause_reason"], "连续 2 次 API 异常")
+            summary = report["summaries"]["exp011"]
+            self.assertEqual((summary["completed"], summary["failed"], summary["pending"]), (1, 3, 1))
+
     def test_great_circle_wrap_and_latitude(self):
         self.assertAlmostEqual(angle_distance((179, 0), (-179, 0)), 2)
         self.assertAlmostEqual(angle_distance((0, 80), (180, 80)), 20)

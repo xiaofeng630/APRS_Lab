@@ -909,6 +909,26 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.apr
 Mac 的运行清单记录 EXP008 的模板指纹作为核对参考。正式比较还需在 Mac 上核对实际使用的
 Tokenizer、渲染后的 Chat Template、视觉预处理和生效的生成配置。
 
+### EXP011 · Mac MPS + PEFT 正式 200 条
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+CUDA_VISIBLE_DEVICES= OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B \
+  -m evaluation.aprs_test exp011-mac --formal \
+  --base-url http://192.168.1.113:8000/v1 \
+  --served-model /Users/liuzizhen/models/APRS/EXP011-BF16
+```
+
+首次运行前可加 `--prepare-only` 离线校验并导入已完成的两条。程序核对两条试测的推理设置与固定
+200 条 EXP008 基线的共同评测协议，在 `outputs/evaluation/aprs-test/EXP011_mac_mps_peft_test200`
+保存逐任务轨迹和 `index.html` 回放。每步请求一次，连续两次 API 异常或一次任务执行异常时暂停。
+修复服务后重跑原命令，已评分任务会跳过，未评分任务从初始姿态开始。启动时核对 Mac 报告的
+模型、BF16、MPS 和 Transformers + PEFT。
+
+`pilot_comparison.json` 和 `pilot_comparison.csv` 记录前两条历史配对结果。
+全部 200 条评分后自动生成 `paired_comparison.json` 和 `paired_comparison.csv`，记录两组指标、
+EXP011 减 EXP008 的差值、逐任务结果、四类配对成败计数和搜索成功率的精确 McNemar 检验。
+
 ## APRS SmallFOV 独立测试数据集
 
 默认发布到 `/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV`。构建只读取官方 `data/test.parquet` 和

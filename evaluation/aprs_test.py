@@ -51,6 +51,7 @@ from tools.aprs_annotator.small_fov_catalog import (
 )
 from tools.aprs_annotator.small_fov_session import SYSTEM, read_json
 
+from .aprs_exp011 import load_tracks, reuse_pilot, validate_sources, write_pairs
 from .hos_rollout import GENERATION, average, ratio, run_track, write_page
 
 MODEL = ROOT / "outputs/training/EXP008_qwen3vl4b_aprs_small_fov_v1_lora_r64"
@@ -63,6 +64,9 @@ FULL = "full1448"
 BENCHMARK = "benchmark"
 MAC = "exp011-mac"
 MAC_MODEL = "/Users/liuzizhen/models/APRS/EXP011-BF16"
+MAC_PILOT = OUTPUT / "EXP011_mac_mps_peft_test2"
+MAC_FORMAL = OUTPUT / "EXP011_mac_mps_peft_test200"
+EXP008_TEST200 = OUTPUT / "EXP008_smallfov_test200"
 FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
 FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
 API_ATTEMPTS = 3
@@ -393,7 +397,7 @@ def save_target_view(output, name, panorama, row):
     atomic_write(target, png(rgb))
 
 
-def publish(output, plan, tasks, tracks, catalog, *, failures=None):
+def publish(output, plan, tasks, tracks, catalog, *, failures=None, pause_reason=None):
     mac = plan["selection"] == MAC
     track_name = "exp011" if mac else "exp008"
     report = {
@@ -434,6 +438,8 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None):
             "invalid_action_errors": dict(Counter(step["error"] for step in steps if "error" in step)),
         }
     replay_tracks = tracks
+    if pause_reason:
+        report["pause_reason"] = pause_reason
     if failures is not None:
         report["metric_scope"] = "APRS search stage; Seek segmentation metrics are reported separately as unavailable."
         report["complete"] = len(tracks) == len(tasks)
@@ -503,11 +509,13 @@ def episode_results(names, run_episode, concurrency, stop):
             raise
 
 
-def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request, *, concurrency=1):
+def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, request, *, concurrency=1,
+             prepare_only=False):
     tracks, failures = {}, {}
     mac = plan["selection"] == MAC
     track_name = "exp011" if mac else "exp008"
     fail_fast = plan.get("fail_fast", False)
+    api_error_limit = plan.get("consecutive_api_error_limit")
 
     def restore_checkpoint(name):
         folder = output / track_name / name
@@ -526,16 +534,26 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
     print(f"{experiment} 已评分 {len(tracks)}/{len(tasks)}，待运行 {remaining}（含上次失败 {len(failures)}），"
           f"任务并发 {concurrency}", flush=True)
     report = publish(output, plan, tasks, tracks, catalog, failures=failures)
-    if not remaining:
+    if not remaining or prepare_only:
         return report
     successes = sum(doc["metrics"]["success"] for doc in tracks.values())
     decisions = sum(doc["metrics"]["decisions"] for doc in tracks.values())
     stop = Event()
+    api_errors = 0
+    pause_reason = None
 
     def request_step(*args, **kwargs):
+        nonlocal api_errors
         if stop.is_set():
             raise CancelledError()
-        return request(*args, **kwargs)
+        reply = request(*args, **kwargs)
+        if api_error_limit:
+            if (reply.validation_error and (not reply.diagnostics.get("response_received")
+                                            or reply.diagnostics.get("model_mismatch"))):
+                api_errors += 1
+            else:
+                api_errors = 0
+        return reply
 
     def run_episode(name):
         task_started = monotonic()
@@ -577,6 +595,12 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
             with _session(None) as session:
                 if endpoint.endswith("/v1"):
                     _discover_model(session, endpoint, plan["served_model"])
+                    if expected := plan.get("expected_service"):
+                        response = session.get(f"{endpoint.removesuffix('/v1')}/health", timeout=10)
+                        response.raise_for_status()
+                        health = response.json()
+                        if any(health.get(key) != value for key, value in expected.items()):
+                            raise ValueError("Mac 服务与试测使用的 Transformers + MPS + PEFT BF16 配置不符")
                 else:
                     response = session.get(f"{endpoint}/health", timeout=15)
                     response.raise_for_status()
@@ -602,17 +626,25 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
                       flush=True)
                 if failure and fail_fast:
                     break
+                if api_error_limit and failure:
+                    if api_errors >= api_error_limit:
+                        pause_reason = f"连续 {api_errors} 次 API 异常"
+                    elif failure["end_reason"] == "task_error":
+                        pause_reason = "任务执行异常"
+                    if pause_reason:
+                        print(f"评测已暂停（{pause_reason}），修复后用原命令续跑。", flush=True)
+                        break
     finally:
         if stop.is_set():
             for name in pending:
                 if name not in tracks:
                     restore_checkpoint(name)
-        report = publish(output, plan, tasks, tracks, catalog, failures=failures)
+        report = publish(output, plan, tasks, tracks, catalog, failures=failures, pause_reason=pause_reason)
     return report
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
-        black_egosphere_baseline=None, mac_model=None, fail_fast=False):
+        black_egosphere_baseline=None, mac_model=None, fail_fast=False, formal_mac=False, prepare_only=False):
     if fail_fast and (selection != MAC or concurrency != 1):
         raise ValueError("--fail-fast 仅适用于串行 Mac 评测")
     names = selected[selection]
@@ -651,6 +683,18 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
                     action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
     if fail_fast:
         plan.update(fail_fast=True, api_attempts=1)
+    if formal_mac:
+        if selection != MAC or len(names) != SAMPLE_SIZE or concurrency != 1 or fail_fast:
+            raise ValueError("Mac 正式评测须串行运行固定 200 条并使用连续错误暂停策略")
+        for source in (MAC_PILOT, EXP008_TEST200):
+            source = source.resolve()
+            if output.is_relative_to(source) or source.is_relative_to(output):
+                raise ValueError("Mac 正式评测输出必须独立于两条试测和 EXP008 基线")
+        plan["api_attempts"] = 1
+        fingerprints = validate_sources(plan, MAC_PILOT, EXP008_TEST200)
+        plan.update(fingerprints, consecutive_api_error_limit=2, expected_service={
+            "model": mac_model, "device": "mps", "dtype": "bfloat16", "backend": "transformers-peft",
+        })
     if selection == BENCHMARK:
         plan["concurrency"] = concurrency
     request = partial(strict_move, partial(infer_action, served_model=mac_model if mac else SERVED_MODEL,
@@ -706,8 +750,21 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
                         save_target_view(output, name, panorama, row)
                     tracks[name] = doc
         if full:
-            return run_full(dataset, output, model, endpoint, config, plan, tasks, catalog,
-                            request if fail_fast else partial(retry_inference, request), concurrency=concurrency)
+            if formal_mac:
+                original = load_tracks(EXP008_TEST200, "exp008", tasks)
+                pilot = load_tracks(MAC_PILOT, "exp011", {name: tasks[name] for name in names[:2]})
+                reuse_pilot(output, MAC_PILOT, pilot, plan["scene_sha256"])
+                write_pairs(output, "pilot_comparison", {name: original[name] for name in pilot},
+                            pilot, summarize, fingerprints)
+            report = run_full(
+                dataset, output, model, endpoint, config, plan, tasks, catalog,
+                request if fail_fast or formal_mac else partial(retry_inference, request),
+                concurrency=concurrency, prepare_only=prepare_only,
+            )
+            if formal_mac and report["complete"]:
+                write_pairs(output, "paired_comparison", original, load_tracks(output, "exp011", tasks),
+                            summarize, fingerprints)
+            return report
         publish(output, plan, tasks, tracks, catalog)
         if len(tracks) < len(names):
             check_adapter(endpoint, model, config)
@@ -762,6 +819,8 @@ def main():
     parser.add_argument("--served-model", help="exp011-mac 的 Mac 模型路径")
     parser.add_argument("--limit", type=int, choices=(2, 10, SAMPLE_SIZE), help="exp011-mac 的任务数，默认 10")
     parser.add_argument("--fail-fast", action="store_true", help="串行 Mac 评测遇到任务或 API 异常立即停止")
+    parser.add_argument("--formal", action="store_true", help="Mac 正式 200 条评测，复用试测并自动生成配对报告")
+    parser.add_argument("--prepare-only", action="store_true", help="校验并导入正式评测归档，随后离线退出")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--concurrency", type=int, choices=(1, 2), default=1,
                         help="同时运行的独立搜索任务数，适用于 full1448、benchmark 和 exp011-mac")
@@ -770,6 +829,10 @@ def main():
     args = parser.parse_args()
     mac = args.mode == MAC
     full = args.mode in (FULL, BENCHMARK, MAC)
+    if args.formal and (not mac or args.limit not in (None, SAMPLE_SIZE) or args.fail_fast or args.concurrency != 1):
+        parser.error("--formal 需要串行 exp011-mac，固定 200 条并使用连续错误暂停策略")
+    if args.prepare_only and (not args.formal or args.check_only):
+        parser.error("--prepare-only 需要 --formal")
     if not mac and (args.served_model is not None or args.limit is not None):
         parser.error("--served-model 和 --limit 仅适用于 exp011-mac")
     if args.mode == BENCHMARK:
@@ -785,8 +848,11 @@ def main():
     dataset = (args.dataset or (SMALL_FOV_DATASET if full else DATASET)).resolve()
     model = args.model.resolve()
     directory = args.plan_dir.resolve()
-    limit = args.limit or 10
-    default_output = OUTPUT / f"EXP011_mac_bf16_test{limit}" if mac else FULL_OUTPUT if full else OUTPUT / args.mode
+    limit = SAMPLE_SIZE if args.formal else args.limit or 10
+    if args.formal:
+        default_output = MAC_FORMAL
+    else:
+        default_output = OUTPUT / f"EXP011_mac_bf16_test{limit}" if mac else FULL_OUTPUT if full else OUTPUT / args.mode
     output = (args.output or default_output).resolve()
     if not isfinite(args.timeout) or args.timeout <= 0:
         parser.error("请提供正数超时")
@@ -823,11 +889,11 @@ def main():
                     raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
             report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
                          concurrency=args.concurrency, mac_model=(args.served_model or MAC_MODEL) if mac else None,
-                         fail_fast=args.fail_fast)
+                         fail_fast=args.fail_fast, formal_mac=args.formal, prepare_only=args.prepare_only)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):
                 print(output / filename)
-            if not report["complete"]:
+            if not report["complete"] and not args.prepare_only:
                 parser.exit(1, "仍有未评分任务，原命令可续跑。\n")
             return
         with lock_directory(directory):
