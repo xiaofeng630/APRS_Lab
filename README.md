@@ -1113,6 +1113,48 @@ RTX 5060 Ti 整卡峰值为 13,164 MiB，PyTorch 预留峰值为 12.33 GiB，两
 保存两个 checkpoint 后，以相同的全局步数上限恢复第二个 checkpoint，核对 Current、AdamW 计数与动量、
 随机数状态和任务游标。恢复核验未追加采样或更新。完整结果保存在调试目录的 `validation.json`。
 
+### EXP009 正式安排 · 固定 Rollout GRPO
+
+正式实验使用已经生成的 `outputs/rollouts/EXP009_train300` 和第三阶段的
+`outputs/rewards/EXP009_train300/scores.json`。归档包含 300 个任务组、2,400 条轨迹和 25,607 次决策，
+约占 54 GiB。成功轨迹 772 条（32.17%），混合组 238 个、全失败组 60 个、全成功组 2 个。
+固定模式与在线模式使用独立训练入口和输出目录。
+
+Current、Old 和 Reference 都从原始 EXP008 初始化。Old 和 Reference 全程固定为 EXP008。
+训练按归档顺序处理完整任务组，复用原双图预处理、显式 attention mask、Teacher Forcing、逐决策梯度累积
+和 AdamW。每条轨迹内对生成 token 取平均、组内轨迹等权。每个有效组只用冻结 EXP008 计算一份
+`softmax(logits / 0.8)` 的逐 token 对数概率，由 Old 和 Reference 共用，缓存于输出目录。
+用同温度 1.0 重算的结果与 vLLM 的归档 raw logprobs 比较，平均绝对误差须 ≤0.1，最大绝对误差须 ≤1.0。
+归档 raw logprobs 只用于该检查。临时视觉输入每次只重建当前组，处理完毕即清理。
+
+固定模式记录 Current/行为策略 Ratio 的均值、范围和加权 P05/P50/P95、Clip Fraction、
+行为策略到 Current 的 KL 估计和有效样本比例。令 `r = p_current / p_old`，KL 使用行为样本上的
+`mean(r - 1 - log(r))`，有效样本比例为 `mean(r)^2 / mean(r^2)`。两项均沿用轨迹等权、轨迹内
+token 等权的聚合规则。默认当 KL 大于 0.02、Clip Fraction 大于 25% 或有效样本比例低于 80% 时，
+对当前组停止在优化器更新前并保存最近安全状态。完整 Ratio 分布保存在 `metrics/group-*.json`。
+阈值通过训练命令配置并写进运行计划，续训沿用原计划。停下来的组仍是 checkpoint 的下一组。
+
+奖励方差为零的 `train-005656-g0001` 跳过输入重建和 AdamW 更新。任务组游标、跳过数与真实 optimizer
+steps 分开保存。每 25 次真实更新保存一次 checkpoint，完成或受保护停止时也保存。若遍历完整归档且未提前
+触发保护，最多更新 299 次。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 \
+  ~/miniconda3/envs/qwen_vl/bin/python -B -m training.aprs_grpo_fixed \
+  --rollout outputs/rollouts/EXP009_train300 \
+  --scores outputs/rewards/EXP009_train300/scores.json \
+  --output outputs/training/EXP009_fixed_rollout_train300 \
+  --learning-rate 1e-6 --clip 0.2 --beta 0.01 --checkpoint-interval 25 \
+  --max-behavior-kl 0.02 --max-clip-fraction 0.25 --min-effective-sample-fraction 0.80
+```
+
+原命令加 `--resume` 从最新 checkpoint 恢复 Current、AdamW、随机数状态和独立组游标。
+可用 `--max-optimizer-steps` 设置全局真实更新上限。变更超参数或保护阈值时使用独立的输出目录。
+`--check-only` 在 CPU 核对归档、评分和原始策略文件指纹，不启动训练。
+本次在 CPU 完成全归档审计和首组 71 次决策、1,160 个生成 token 的输入重建，训练核心沿用第四阶段的
+GPU 单步验证。本阶段只交付固定训练入口与测试。
+
 ## EXP010 · 全黑 EgoSphere 消融
 
 基线是 `outputs/evaluation/aprs-test/EXP008_smallfov_test200`。原闭环使用

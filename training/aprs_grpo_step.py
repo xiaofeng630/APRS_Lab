@@ -28,6 +28,14 @@ from training.runtime import setup_local_runtime
 ADAPTERS = ("current", "old", "reference")
 
 
+class NonfiniteGroup(RuntimeError):
+    pass
+
+
+def backend_probabilities_match(diagnostic):
+    return (0 <= diagnostic["mean_abs_error"] <= 0.1 and 0 <= diagnostic["max_abs_error"] <= 1.0)
+
+
 def parameter_groups(model):
     groups = {name: {} for name in ("base", *ADAPTERS)}
     for name, param in model.named_parameters():
@@ -209,10 +217,16 @@ def summarize(terms_records, beta, clip):
     return totals
 
 
-def evaluate_group(model, inputs_dir, jobs, old, args, *, backward, reference=None, batch_loader=None, group_size=8):
+def evaluate_group(model, inputs_dir, jobs, old, args, *, backward, reference=None, batch_loader=None, group_size=8,
+                   monitor_behavior=False):
     import torch
 
-    from training.aprs_grpo_loss import Terms, decision_loss, grpo_terms
+    from training.aprs_grpo_loss import (
+        Terms,
+        behavior_statistics,
+        decision_loss,
+        grpo_terms,
+    )
 
     records, timings = [], {"forward_seconds": 0.0, "backward_seconds": 0.0}
     sign_deltas = {name: [0.0, 0.0] for name in ("positive", "negative", "zero")}
@@ -225,8 +239,8 @@ def evaluate_group(model, inputs_dir, jobs, old, args, *, backward, reference=No
             ref = reference[index].to("cuda") if reference is not None else frozen
             terms = grpo_terms(current, frozen, ref, advantage, args.clip)
             loss = decision_loss(terms, args.beta, track_tokens, group_size)
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Nonfinite loss at decision {index + 1}")
+            if not (torch.isfinite(loss) & torch.isfinite(terms.ratio).all()):
+                raise NonfiniteGroup(f"Nonfinite loss or importance ratio at decision {index + 1}")
             torch.cuda.synchronize()
             timings["forward_seconds"] += monotonic() - started
             if backward:
@@ -245,7 +259,11 @@ def evaluate_group(model, inputs_dir, jobs, old, args, *, backward, reference=No
             if (index + 1) % 10 == 0:
                 print(f"[EXP009] {'forward/backward' if backward else 'post-update'} {index + 1}/{len(jobs)}", flush=True)
     deltas = {name: total / weight for name, (total, weight) in sign_deltas.items() if weight}
-    return summarize(records, args.beta, args.clip) | timings | {"logprob_delta_by_advantage_sign": deltas}
+    metrics = summarize(records, args.beta, args.clip) | timings | {"logprob_delta_by_advantage_sign": deltas}
+    if monitor_behavior:
+        metrics.update(behavior_statistics([(values - frozen, weight)
+                                             for (_, values, weight), frozen in zip(records, old, strict=True)]))
+    return metrics
 
 
 def gradient_norm(groups):
@@ -258,7 +276,7 @@ def gradient_norm(groups):
         raise RuntimeError("Missing Current gradient or unexpected frozen gradient")
     norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(gradients))).item()
     if not math.isfinite(norm):
-        raise RuntimeError(f"Invalid Current gradient norm: {norm}")
+        raise NonfiniteGroup(f"Invalid Current gradient norm: {norm}")
     return norm
 
 
@@ -300,7 +318,7 @@ def update(args, inputs_dir, output, report):
     with phase(report, "old_reference_logprobs"):
         old, diagnostic = cache_frozen_probabilities(model, inputs_dir, jobs)
         report["untempered_backend_diagnostic"] = diagnostic
-        if diagnostic["mean_abs_error"] > 0.1 or diagnostic["max_abs_error"] > 1.0:
+        if not backend_probabilities_match(diagnostic):
             raise RuntimeError(f"Frozen HF vs vLLM logprobs mismatch before optimizer.step: {diagnostic}")
         report["old_reference_probability_reuse"] = True
         torch.save({"old": old, "reference_shares_old": True, "temperature": TEMPERATURE,

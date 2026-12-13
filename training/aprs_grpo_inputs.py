@@ -44,62 +44,72 @@ def verify_sampling(request, policy, seed):
         raise ValueError("Archived request differs from the audited EXP008 sampling configuration")
 
 
-def prepare(rollout, scores_file, model, output):
+def load_processor(rollout, policy):
     from importlib.metadata import version
 
+    from transformers import AutoProcessor
+
+    for package in ("transformers", "tokenizers", "Pillow"):
+        if version(package) != policy["client_versions"][package]:
+            raise ValueError(f"Use the original rollout runtime for preprocessing: {package}")
+    base = Path(policy["base_path"])
+    template_path = rollout / "chat_template.jinja"
+    if sha(template_path) != policy["template_sha256"]:
+        raise ValueError("Archived chat template checksum mismatch")
+    template = template_path.read_text()
+    processor = AutoProcessor.from_pretrained(base, use_fast=True, local_files_only=True)
+    config = json.loads((base / "config.json").read_text())
+    if config["text_config"]["attention_dropout"] != 0:
+        raise ValueError("Expected zero attention dropout in the EXP008 base")
+    return processor, template, config["image_token_id"]
+
+
+def valid_completion(reason, tokens, eos):
+    return (reason == "stop" and tokens[-1] == eos
+            or reason == "length" and len(tokens) == GENERATION["max_tokens"] and tokens[-1] != eos)
+
+
+def prepare_group(rollout, rows, fingerprints, policy, output, processor, template, image_token_id):
     import numpy as np
     import torch
     from PIL import Image
-    from transformers import AutoProcessor
 
     from evaluation.aprs_rl_rollout import token_trace
     from evaluation.diagnose_exp002 import expand_images
     from models.inference import build_messages
 
     started = monotonic()
-    scores = json.loads(scores_file.read_text())
-    for relative, digest in scores["source_sha256"].items():
-        if sha(rollout / relative) != digest:
-            raise ValueError(f"Rollout changed since rewards were computed: {relative}")
-    plan = json.loads((rollout / "run.json").read_text())
-    rows = scores["trajectories"]
-    if (plan["group_size"] != 8 or plan["max_steps"] != 20 or plan["generation"] != GENERATION
-            or len(scores["groups"]) != 1 or len(rows) != 8
-            or [item["group_slot"] for item in rows] != list(range(1, 9))):
-        raise ValueError("Expected the single complete debug group at the archived sampling settings")
-    policy = plan["policy"]
-    for package in ("transformers", "tokenizers", "Pillow"):
-        if version(package) != policy["client_versions"][package]:
-            raise ValueError(f"Use the original rollout runtime for preprocessing: {package}")
-    base, adapter = Path(policy["base_path"]), model / "final_adapter"
-    verify_weights(policy, base, adapter)
-    template_path = rollout / "chat_template.jinja"
-    if sha(template_path) != policy["template_sha256"]:
-        raise ValueError("Archived chat template checksum mismatch")
-    template = template_path.read_text()
-    processor = AutoProcessor.from_pretrained(base, use_fast=True, local_files_only=True)
-    tokenizer = processor.tokenizer
-    config = json.loads((base / "config.json").read_text())
-    if config["text_config"]["attention_dropout"] != 0:
-        raise ValueError("Expected zero attention dropout in the EXP008 base")
     output.mkdir()
     prepared, shapes = [], set()
+    input_digest = hashlib.sha256()
+    tokenizer = processor.tokenizer
     for row in rows:
         group, identity = row["group_id"], row["trajectory_id"]
         folder = rollout / "groups" / group / identity
-        doc = json.loads((folder / "trajectory.json").read_text())
+        relative = (folder / "trajectory.json").relative_to(rollout).as_posix()
+        content = (rollout / relative).read_bytes()
+        if hashlib.sha256(content).hexdigest() != fingerprints[relative]:
+            raise ValueError(f"Rollout changed since rewards were computed: {relative}")
+        doc = json.loads(content)
+        input_digest.update(hashlib.sha256(content).digest())
         if (not isfinite(row["advantage"]) or doc["policy"] != policy or doc["generation"] != GENERATION
                 or doc["task_id"] != row["task_id"] or doc["trajectory_id"] != identity
                 or doc["group_id"] != group or len(doc["steps"]) != row["decisions"]):
             raise ValueError(f"Rollout/Reward identity or policy mismatch: {identity}")
         records = []
         for index, step in enumerate(doc["steps"]):
-            request = json.loads(gzip.decompress((folder / step["request_file"]).read_bytes()))
+            request_bytes = gzip.decompress((folder / step["request_file"]).read_bytes())
+            response_bytes = (folder / step["response_file"]).read_bytes()
+            input_digest.update(hashlib.sha256(request_bytes).digest())
+            input_digest.update(hashlib.sha256(response_bytes).digest())
+            request = json.loads(request_bytes)
             verify_sampling(request, policy, step["request_seed"])
             choice, prompt, generated, raw_logprobs = token_trace(
-                json.loads((folder / step["response_file"]).read_text()))
+                json.loads(response_bytes))
             if (prompt != step["prompt_token_ids"] or generated != step["generated_token_ids"]
-                    or generated[-1] != tokenizer.eos_token_id
+                    or raw_logprobs != step["old_policy_token_logprobs"]
+                    or choice["finish_reason"] != step["finish_reason"]
+                    or not valid_completion(choice["finish_reason"], generated, tokenizer.eos_token_id)
                     or tokenizer.decode(generated, skip_special_tokens=True, clean_up_tokenization_spaces=False)
                     != choice["message"]["content"]):
                 raise ValueError(f"Archived prompt or generated token mismatch: {identity}/{index}")
@@ -125,7 +135,7 @@ def prepare(rollout, scores_file, model, output):
             rendered = tokenizer.apply_chat_template(messages, chat_template=template, tokenize=False,
                                                      add_generation_prompt=True)
             encoded = tokenizer.encode(expand_images(rendered, counts), add_special_tokens=False)
-            if prompt != encoded or sum(counts) != prompt.count(config["image_token_id"]):
+            if prompt != encoded or sum(counts) != prompt.count(image_token_id):
                 raise ValueError(f"Retokenized prompt/vision tokens differ: {identity}/{index}")
             shapes.add(tuple(tuple(item) for item in grid.tolist()))
             name = f"{identity}-{index:02d}.pt"
@@ -140,14 +150,46 @@ def prepare(rollout, scores_file, model, output):
         prepared.append({"trajectory_id": identity, "advantage": row["advantage"], "steps": records})
     decisions = sum(len(track["steps"]) for track in prepared)
     tokens = sum(step["tokens"] for track in prepared for step in track["steps"])
-    if (decisions, tokens) != (70, 1155):
-        raise ValueError(f"Expected 70 decisions and 1,155 generated tokens, got {decisions}, {tokens}")
     report = {"trajectories": prepared, "decisions": decisions, "generated_tokens": tokens,
-              "policy": policy, "vision_grids": sorted(shapes), "sampling": GENERATION,
-              "rollout_sha256": scores["source_sha256"], "scores_sha256": sha(scores_file),
+              "vision_grids": sorted(shapes), "input_sha256": input_digest.hexdigest(),
               "preparation_seconds": monotonic() - started}
     (output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def prepare(rollout, scores_file, model, output):
+    scores = json.loads(scores_file.read_text())
+    for relative, digest in scores["source_sha256"].items():
+        if sha(rollout / relative) != digest:
+            raise ValueError(f"Rollout changed since rewards were computed: {relative}")
+    plan = json.loads((rollout / "run.json").read_text())
+    rows = scores["trajectories"]
+    if (plan["group_size"] != 8 or plan["max_steps"] != 20 or plan["generation"] != GENERATION
+            or len(scores["groups"]) != 1 or len(rows) != 8
+            or [item["group_slot"] for item in rows] != list(range(1, 9))):
+        raise ValueError("Expected the single complete debug group at the archived sampling settings")
+    policy = plan["policy"]
+    verify_weights(policy, Path(policy["base_path"]), model / "final_adapter")
+    report = prepare_group(rollout, rows, scores["source_sha256"], policy, output, *load_processor(rollout, policy))
+    decisions, tokens = report["decisions"], report["generated_tokens"]
+    if (decisions, tokens) != (70, 1155):
+        raise ValueError(f"Expected 70 decisions and 1,155 generated tokens, got {decisions}, {tokens}")
+    report.update(policy=policy, sampling=GENERATION, rollout_sha256=scores["source_sha256"],
+                  scores_sha256=sha(scores_file))
+    (output / "manifest.json").write_text(json.dumps(report, indent=2) + "\n")
     print(f"Verified {decisions} two-image requests and {tokens} generated tokens", flush=True)
+
+
+def serve_groups(rollout, scores_file):
+    import sys
+
+    fingerprints = json.loads(scores_file.read_text())["source_sha256"]
+    policy = json.loads((rollout / "run.json").read_text())["policy"]
+    processor = load_processor(rollout, policy)
+    for line in sys.stdin:
+        request = json.loads(line)
+        prepare_group(rollout, request["rows"], fingerprints, policy, Path(request["output"]), *processor)
+        print("ready", flush=True)
 
 
 def main():
@@ -155,9 +197,15 @@ def main():
     parser.add_argument("--rollout", type=Path, default=ROLLOUT)
     parser.add_argument("--scores", type=Path, default=SCORES)
     parser.add_argument("--model", type=Path, default=MODEL)
-    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--output", type=Path)
+    parser.add_argument("--group-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    prepare(args.rollout.resolve(), args.scores.resolve(), args.model.resolve(), args.output.resolve())
+    if args.group_worker:
+        serve_groups(args.rollout.resolve(), args.scores.resolve())
+    elif args.output is None:
+        parser.error("--output is required")
+    else:
+        prepare(args.rollout.resolve(), args.scores.resolve(), args.model.resolve(), args.output.resolve())
 
 
 if __name__ == "__main__":
