@@ -58,11 +58,10 @@ def load_tasks(root, limit):
     return {name: tasks[name] for name in names}
 
 
-def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False,
-              attempt_dir=None):
-    folder = attempt_dir or output / model / name
-    folder.mkdir(parents=True, exist_ok=True)
-    hfov, vfov, size = camera or CAMERAS[VIEWS[model]]
+def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=False, folder=None):
+    if folder is not None:
+        folder.mkdir(parents=True, exist_ok=True)
+    hfov, vfov, size = camera
     memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
     doc = {"task_id": name, "observations": [], "steps": []}
     yaw, pitch = task["initial_pose_deg"]
@@ -77,17 +76,18 @@ def run_track(output, model, name, task, panorama, max_steps, request, *, camera
             "yaw": yaw, "pitch": pitch, "coverage": memory.coverage,
             "view_pixels": int(footprint.sum()), "repeat_pixels": int((previous & footprint).sum()),
         }
-        for kind, pixels in (("rgb", rgb), ("egosphere", ego)):
-            path = folder / f"{index:02d}_{kind}.png"
-            Image.fromarray(pixels).save(path, compress_level=3)
-            observation[kind] = path.relative_to(output).as_posix()
+        if folder is not None:
+            for kind, pixels in (("rgb", rgb), ("egosphere", ego)):
+                path = folder / f"{index:02d}_{kind}.png"
+                Image.fromarray(pixels).save(path, compress_level=3)
+                observation[kind] = path.relative_to(output).as_posix()
         doc["observations"].append(observation)
         return rgb, ego
 
     rgb, ego = capture(yaw, pitch)
     reason = "step_limit"
     for index in range(max_steps):
-        reply = request(rgb, ego, task["instruction"], pan=yaw, tilt=pitch)
+        reply = yield rgb, ego, task["instruction"], yaw, pitch
         step = {
             "observation_index": index, "result_observation_index": index, "action": None,
             "raw_response": reply.diagnostics.get("content") or reply.raw_response,
@@ -113,8 +113,24 @@ def run_track(output, model, name, task, panorama, max_steps, request, *, camera
         step["result_observation_index"] = index + 1
 
     doc["end_reason"] = reason
-    write_json(folder / "trajectory.json", doc)
     return doc
+
+
+def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False,
+              attempt_dir=None):
+    folder = attempt_dir or output / model / name
+    track = track_loop(output, name, task, panorama, max_steps, camera=camera or CAMERAS[VIEWS[model]],
+                       numbered=numbered, folder=folder)
+    pending = next(track)
+    while True:
+        rgb, ego, instruction, yaw, pitch = pending
+        reply = request(rgb, ego, instruction, pan=yaw, tilt=pitch)
+        try:
+            pending = track.send(reply)
+        except StopIteration as finished:
+            doc = finished.value
+            write_json(folder / "trajectory.json", doc)
+            return doc
 
 
 def search_completed(doc):

@@ -116,7 +116,7 @@ def parse_action(content: str, *, pan: float, tilt: float) -> SFTAction:
     return SFTAction("move", theta, phi, (pan + theta) % 360, target_tilt)
 
 
-def _training_image(rgb: np.ndarray) -> dict:
+def training_image(rgb: np.ndarray) -> Image.Image:
     if rgb.dtype != np.uint8 or rgb.ndim != 3 or rgb.shape[2] != 3 or not rgb.size:
         raise ValueError("模型图像必须是非空的三通道 uint8 RGB")
     image = Image.fromarray(rgb)
@@ -132,7 +132,11 @@ def _training_image(rgb: np.ndarray) -> dict:
         image = image.resize((180 * image.height, image.height))
     if image.height > 200 * image.width:
         image = image.resize((image.width, 180 * image.width))
-    return _image_part(np.asarray(image))
+    return image
+
+
+def _training_image(rgb: np.ndarray) -> dict:
+    return _image_part(np.asarray(training_image(rgb)))
 
 
 def check_service(*, model: str = MODEL_NAME, api_key: str | None = None,
@@ -144,16 +148,17 @@ def check_service(*, model: str = MODEL_NAME, api_key: str | None = None,
 
 
 def build_messages(current_rgb: np.ndarray, egosphere_rgb: np.ndarray, target: str,
-                   *, model: str = MODEL_NAME, system_prompt: str | None = None) -> list[dict]:
+                   *, model: str = MODEL_NAME, system_prompt: str | None = None,
+                   image_part=_training_image) -> list[dict]:
     if not target.strip() or "<image>" in target or "<|" in target:
         raise ValueError("目标描述不能为空，也不能包含图像占位符或模板标记")
     return [
         {"role": "system", "content": load_system_prompt(model) if system_prompt is None else system_prompt},
         {"role": "user", "content": [
             {"type": "text", "text": "Current observation: "},
-            _training_image(current_rgb),
+            image_part(current_rgb),
             {"type": "text", "text": "\nEgoSphere: "},
-            _training_image(egosphere_rgb),
+            image_part(egosphere_rgb),
             {"type": "text", "text": f"\nReferring instruction: {target}"},
         ]},
     ]

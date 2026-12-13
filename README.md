@@ -1063,6 +1063,56 @@ Transformers 误用了打包序列掩码，因此该次更新只验证了工程�
 修正后的优化器更新尚待验证。修正版整组反向核验的初始 Ratio 为 1、KL 为 0，梯度范数为 0.20629。
 Current 前向耗时 41.09 秒、反向耗时 64.49 秒，前向与反向阶段的 PyTorch 已分配显存峰值为 11,326 MiB。
 
+### EXP009 第五阶段 · 在线 GRPO
+
+在线入口从原始 EXP008 启动一份冻结的 BF16 基座，Current、Old 和 Reference 三份 Rank 64 FP32 LoRA、
+以及一个 AdamW 优化器在同一训练进程内常驻。每轮把 Current 复制到 Old，在同一个任务上用
+Transformers 原生多项式采样取得 8 条独立环境轨迹，再复用第三阶段奖励、组内 Advantage 及第四阶段
+逐决策梯度累积。每组调用一次优化器，Reference 始终保持原始 EXP008。训练使用学习率 1e-6、
+clip 0.2、KL beta 0.01、weight decay 0、微批 1 及非重入梯度检查点。
+
+每条轨迹最多 20 次决策。推理和训练共用 52.76° × 31.18° 双图输入、15° 动作约束、EXP008
+预缩放和 chat template。采样使用显式 attention mask，按 temperature 0.8、top-p 1.0 生成，
+从 `generate().scores` 记录实际多项式分布的 logprob。采样在 eval 模式使用每次请求独立动态 KV Cache。
+Current/Reference 按归档 token 做教师强制，使用相同温度、关闭 KV Cache、关闭 LoRA dropout。
+更新前核对 Current 与行为分布的比率，允许 BF16 cached decode 与整序列计算的有限数值差异。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+dataset=/home/xiaofeng/datasets/APRS/APRS_RL_SmallFOV
+CUDA_VISIBLE_DEVICES=0 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 HF_HUB_OFFLINE=1 \
+  ~/miniconda3/envs/qwen_vl/bin/python -B -m training.aprs_grpo_online \
+  --dataset "$dataset" --task-list "$dataset/manifests/train300.json" \
+  --epochs 1 --max-optimizer-steps 300 --sampling-batch-size 2 \
+  --learning-rate 1e-6 --clip 0.2 --beta 0.01 --checkpoint-interval 25 --archive compact \
+  --output outputs/training/EXP009_online_train300
+```
+
+每组按清单顺序消费一个任务，`--epochs` 指定清单遍历次数，`--max-optimizer-steps` 是全局步数上限。
+同一输出目录用原命令加 `--resume`，从最新完整 checkpoint 的任务游标继续。Checkpoint 原子发布，
+包含 Current Adapter、AdamW 状态、Python、NumPy 和 PyTorch 的随机数状态及全局 step。
+恢复时可调整总训练上限和 checkpoint 间隔。若上次中断在两个 checkpoint 之间，按保存的游标补跑，
+新轮次重新写入对应 step 的指标。每次运行的最后一组也会保存 checkpoint。
+
+`metrics/step-*.json` 与终端同步记录奖励、成功和发现率、决策步数、重访率、Advantage、Loss、Ratio、
+Clip Fraction、梯度范数、耗时及峰值显存。`rollouts/*/group.json` 包含轨迹、生成 ID 和实际采样概率。
+`--archive compact` 只归档组 JSON 和提示摘要。`full` 另存逐决策双图和完整请求，`debug` 再记录
+每组采样前与更新后的 Adapter 指纹。训练组间复用基座和优化器。
+
+工程验证使用同一入口，把清单改为 `debug10.json`，指定 `--limit-tasks 2 --epochs 1
+--max-optimizer-steps 2 --sampling-batch-size 2 --checkpoint-interval 1 --archive debug`，
+输出到 `outputs/training/EXP009_online_debug2`。正式运行从原始 EXP008 开始，并使用独立输出目录。
+
+本机验证在同一进程完成 `train-001989` 和 `train-000440` 两组，共 16 条轨迹、161 次决策和
+2,619 个生成 token，执行了两次 AdamW 更新。首组 Old 的指纹等于原始 EXP008，第二组 Old 等于
+第一组更新后的 Current。两组成功率分别为 7/8 和 5/8，更新前 Ratio 均值分别为 0.99980 和 1.00068。
+RTX 5060 Ti 整卡峰值为 13,164 MiB，PyTorch 预留峰值为 12.33 GiB，两组总耗时 567.33 秒。
+
+同一首条任务的参考对比中，Transformers 原生 batch 2 的 Rollout 为 86 次决策 / 120.69 秒，约 0.71 次/秒。
+历史 vLLM 采样为 70 次 / 68.43 秒，约 1.02 次/秒。两次随机采样形成的轨迹不同。
+保存两个 checkpoint 后，以相同的全局步数上限恢复第二个 checkpoint，核对 Current、AdamW 计数与动量、
+随机数状态和任务游标。恢复核验未追加采样或更新。完整结果保存在调试目录的 `validation.json`。
+
 ## EXP010 · 全黑 EgoSphere 消融
 
 基线是 `outputs/evaluation/aprs-test/EXP008_smallfov_test200`。原闭环使用

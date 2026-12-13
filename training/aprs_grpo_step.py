@@ -103,19 +103,31 @@ def load_policies(base, adapter):
     model.requires_grad_(False)
     select_adapter(model, groups, "current")
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    model.train()
+    set_policy_mode(model, training=True)
+    return model, groups
+
+
+def set_policy_mode(model, *, training):
+    import torch
+
+    model.train(training)
     # Match the sampling policy's deterministic logits while leaving decoder
     # blocks in training mode so non-reentrant checkpointing runs.
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
             module.eval()
-    return model, groups
 
 
 def decision_batch(path, *, device="cuda"):
     import torch
 
-    data = torch.load(path, map_location="cpu", weights_only=True)
+    return prepare_decision(torch.load(path, map_location="cpu", weights_only=True), device=device)
+
+
+def prepare_decision(data, *, device="cuda"):
+    import torch
+
+    data = dict(data)
     labels, prompt = data.pop("generated").to(device), data.pop("prompt_length")
     inputs = {name: tensor.to(device) for name, tensor in data.items()}
     # Transformers 4.57 infers packed sequences from multimodal RoPE positions
@@ -197,7 +209,7 @@ def summarize(terms_records, beta, clip):
     return totals
 
 
-def evaluate_group(model, inputs_dir, jobs, old, args, *, backward):
+def evaluate_group(model, inputs_dir, jobs, old, args, *, backward, reference=None, batch_loader=None, group_size=8):
     import torch
 
     from training.aprs_grpo_loss import Terms, decision_loss, grpo_terms
@@ -206,13 +218,13 @@ def evaluate_group(model, inputs_dir, jobs, old, args, *, backward):
     sign_deltas = {name: [0.0, 0.0] for name in ("positive", "negative", "zero")}
     with torch.set_grad_enabled(backward):
         for index, (step, advantage, track_tokens) in enumerate(jobs):
-            inputs, labels = decision_batch(inputs_dir / step["file"])
+            inputs, labels = batch_loader(step) if batch_loader else decision_batch(inputs_dir / step["file"])
             started = monotonic()
             current = token_logprobs(model, inputs, labels)
             frozen = old[index].to("cuda")
-            # The frozen Old and Reference were checked bit-identical at initialization.
-            terms = grpo_terms(current, frozen, frozen, advantage, args.clip)
-            loss = decision_loss(terms, args.beta, track_tokens, 8)
+            ref = reference[index].to("cuda") if reference is not None else frozen
+            terms = grpo_terms(current, frozen, ref, advantage, args.clip)
+            loss = decision_loss(terms, args.beta, track_tokens, group_size)
             if not torch.isfinite(loss):
                 raise RuntimeError(f"Nonfinite loss at decision {index + 1}")
             torch.cuda.synchronize()
@@ -222,18 +234,32 @@ def evaluate_group(model, inputs_dir, jobs, old, args, *, backward):
                 loss.backward()
                 torch.cuda.synchronize()
                 timings["backward_seconds"] += monotonic() - started
-            weight = 1 / (8 * track_tokens)
+            weight = 1 / (group_size * track_tokens)
             current_cpu = current.detach().cpu()
             records.append((Terms(*(item.detach().cpu() for item in (terms.policy, terms.kl, terms.ratio))),
                             current_cpu, weight))
             sign = "positive" if advantage > 0 else "negative" if advantage < 0 else "zero"
             sign_deltas[sign][0] += (current_cpu - old[index]).sum().item() * weight
             sign_deltas[sign][1] += labels.numel() * weight
-            del inputs, labels, current, frozen, terms, loss
+            del inputs, labels, current, frozen, ref, terms, loss
             if (index + 1) % 10 == 0:
                 print(f"[EXP009] {'forward/backward' if backward else 'post-update'} {index + 1}/{len(jobs)}", flush=True)
     deltas = {name: total / weight for name, (total, weight) in sign_deltas.items() if weight}
     return summarize(records, args.beta, args.clip) | timings | {"logprob_delta_by_advantage_sign": deltas}
+
+
+def gradient_norm(groups):
+    import torch
+
+    gradients = [param.grad for param in groups["current"].values()]
+    if any(gradient is None for gradient in gradients) or any(
+        param.grad is not None for name, params in groups.items() if name != "current" for param in params.values()
+    ):
+        raise RuntimeError("Missing Current gradient or unexpected frozen gradient")
+    norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(gradients))).item()
+    if not math.isfinite(norm):
+        raise RuntimeError(f"Invalid Current gradient norm: {norm}")
+    return norm
 
 
 def update(args, inputs_dir, output, report):
@@ -285,17 +311,10 @@ def update(args, inputs_dir, output, report):
         before = report["before_update"]
         if max(abs(before["ratio_min"] - 1), abs(before["ratio_max"] - 1)) > 0.01 or before["kl_loss"] > 1e-4:
             raise RuntimeError("Initial ratio or KL disagrees with the identical frozen adapter")
-        gradients = [param.grad for param in groups["current"].values()]
-        if any(gradient is None for gradient in gradients) or any(
-            param.grad is not None for name, params in groups.items() if name != "current" for param in params.values()
-        ):
-            raise RuntimeError("Missing Current gradient or unexpected frozen gradient")
-        norms = torch._foreach_norm(gradients)
-        grad_norm = torch.linalg.vector_norm(torch.stack(norms)).item()
-        if not math.isfinite(grad_norm) or grad_norm == 0:
+        grad_norm = gradient_norm(groups)
+        if grad_norm == 0:
             raise RuntimeError(f"Invalid Current gradient norm: {grad_norm}")
         report["gradient_norm"] = grad_norm
-        del gradients, norms
     with phase(report, "optimizer_step"):
         optimizer.step()
         report["optimizer_steps"] = 1
