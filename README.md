@@ -727,6 +727,15 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 训练进程退出后，新进程从磁盘加载基座和 Adapter，逐张量核对并运行一次双图前向，结果写入
 `adapter_verification.json`。将 `train` 改为 `smoke` 可试训两步，随后执行同样的独立重载验证。
 
+### SmallFOV 人工标注增量数据
+
+在项目目录使用 `qwen_vl` 环境运行 `python -m data_builder.aprs_small_fov_sft`，可从 EXP008 冻结的
+`APRS_SFT_SmallFOV_Train_v1` 和人工标注目录构建 `APRS_SFT_SmallFOV_Train_v2`。
+脚本读取任务的已发布轨迹，保留旧训练清单及图像，并按任务去重。新增轨迹需通过原 STOP 条件，
+且全景图 ID 和文件 SHA-256 需避开 RL 验证集、两个 SmallFOV 测试清单和完整官方 Test。
+输出目录需尚未存在。结果沿用原 ShareGPT 注册名 `aprs_small_fov_v1`，统计及逐任务核查结果见
+`metadata/incremental_report.json`。请在标注服务退出后运行，以读取一致的发布快照。
+
 ## EXP008 · APRS 官方 Test 闭环搜索
 
 ### 官方协议核查
