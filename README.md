@@ -693,7 +693,7 @@ python -m tools.aprs_annotator.small_fov
 
 ### 本地产物
 
-默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_v1`。
+默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV`。
 
 ```text
 panoramas/                         同一场景共用一份原图
@@ -729,12 +729,17 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 
 ### SmallFOV 人工标注增量数据
 
-在项目目录使用 `qwen_vl` 环境运行 `python -m data_builder.aprs_small_fov_sft`，可从 EXP008 冻结的
-`APRS_SFT_SmallFOV_Train_v1` 和人工标注目录构建 `APRS_SFT_SmallFOV_Train_v2`。
+在项目目录使用 `qwen_vl` 环境运行 `python -m data_builder.aprs_small_fov_sft`，可从冻结的
+`APRS_SFT_SmallFOV_Train_v2` 和主标注目录 `APRS_SFT_SmallFOV` 构建 `APRS_SFT_SmallFOV_Train_v3`。
 脚本读取任务的已发布轨迹，保留旧训练清单及图像，并按任务去重。新增轨迹需通过原 STOP 条件，
 且全景图 ID 和文件 SHA-256 需避开 RL 验证集、两个 SmallFOV 测试清单和完整官方 Test。
 输出目录需尚未存在。结果沿用原 ShareGPT 注册名 `aprs_small_fov_v1`，统计及逐任务核查结果见
 `metadata/incremental_report.json`。请在标注服务退出后运行，以读取一致的发布快照。
+
+后续继续追加 V3 时，使用 `--baseline /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v3`
+和 `--output /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v3_next` 构建独立副本。
+核对报告后保留旧 V3 快照，再将新副本改名为 V3；切勿覆盖 V1/V2。
+内部标注协议版本仍保留原标识，目录改名不改变数据协议。
 
 ### EXP011 · APRS SmallFOV 增量 SFT
 

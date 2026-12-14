@@ -1,4 +1,4 @@
-"""Append published human SmallFOV annotations to an EXP008 training snapshot."""
+"""Append published human SmallFOV annotations to a frozen training snapshot."""
 
 import argparse
 import fcntl
@@ -24,8 +24,8 @@ from tools.aprs_annotator.small_fov_catalog import (
 )
 from tools.aprs_annotator.small_fov_session import SYSTEM, read_json
 
-BASELINE = DATASET.with_name("APRS_SFT_SmallFOV_Train_v1")
-OUTPUT = BASELINE.with_name("APRS_SFT_SmallFOV_Train_v2")
+BASELINE = DATASET.with_name("APRS_SFT_SmallFOV_Train_v2")
+OUTPUT = BASELINE.with_name("APRS_SFT_SmallFOV_Train_v3")
 HOLDOUTS = {
     "APRS_RL_SmallFOV": "val",
     "APRS_Test_SmallFOV": "test",
@@ -286,6 +286,8 @@ def build(dataset, annotations, baseline, output, holdout_roots):
 
 def publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_images, new_index,
             audit, holdouts, train_digest, annotation_name):
+    baseline_version = old_meta["version"]
+    output_version = "v3"
     with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as temp:
         stage = Path(temp) / output.name
         stage.mkdir()
@@ -318,7 +320,7 @@ def publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_image
         growth = {key: 100 * (after[key] / before[key] - 1) for key in ("panorama_scenes", "trajectories", "samples")}
         index = old_meta["trajectory_index"] + new_index
         write_json(stage / "metadata.json", {
-            "version": "v2", "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "version": output_version, "frozen_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "source_annotations": annotation_name, "baseline": baseline.name,
             "official_split": "train", "official_train_sha256": train_digest,
             "camera": CAMERA, "action_step_deg": STEP, "stop_visible_fraction": STOP_THRESHOLD,
@@ -334,9 +336,10 @@ def publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_image
         (stage / "metadata").mkdir()
         report_path = stage / "metadata/incremental_report.json"
         report = {
-            "datasets": {"v1": baseline.name, "v2": output.name, "annotations": annotation_name},
-            "statistics": {"v1": before, "v2": after, "added_tasks": added, "growth_percent": growth},
-            "holdouts": {name: {**entry, "v1_overlap": 0, "v2_overlap": 0} for name, entry in holdouts.items()},
+            "datasets": {"baseline": baseline.name, "output": output.name, "annotations": annotation_name,
+                         "baseline_version": baseline_version, "output_version": output_version},
+            "statistics": {"baseline": before, "output": after, "added_tasks": added, "growth_percent": growth},
+            "holdouts": {name: {**entry, "baseline_overlap": 0, "output_overlap": 0} for name, entry in holdouts.items()},
             "task_audit": audit,
             "protocol": {
                 "camera": CAMERA, "action_step_deg": STEP, "stop_visible_fraction": STOP_THRESHOLD,
@@ -346,10 +349,10 @@ def publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_image
                 "trajectory_length": "Number of action rows including STOP",
             },
             "integrity": {
-                "result": "passed", "v1_manifest_prefix_byte_identical": True, "image_copies_byte_identical": True,
+                "result": "passed", "baseline_manifest_prefix_byte_identical": True, "image_copies_byte_identical": True,
                 "verified_decodable_pngs": len(inventory), "missing_images": 0, "unreferenced_images": 0,
                 "absolute_asset_paths": 0, "symlinks": 0, "manifest_sha256": sha(manifest),
-                "v1_manifest_sha256": old_meta["train_jsonl_sha256"],
+                "baseline_manifest_sha256": old_meta["train_jsonl_sha256"],
                 "loader_key": next(iter(info)),
             },
             "layout": {

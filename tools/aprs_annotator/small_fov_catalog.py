@@ -17,7 +17,7 @@ from .geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility, move_to, p
 from .session import write_json
 
 DATASET = Path("/home/xiaofeng/datasets/APRS/APRS_dataset")
-OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV_v1")
+OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV")
 STEP = 15
 STOP_THRESHOLD = 0.8
 ACTION_SPACE = (tuple(range(-165, 181, STEP)), tuple(range(-180, 181, STEP)))
@@ -115,6 +115,7 @@ def reachable_pose(row):
 
 def catalog(dataset, output):
     source = dataset / "data/train.parquet"
+    # Protocol identifier: keep stable when renaming the accumulating annotation directory.
     signature = {"version": "APRS_SFT_SmallFOV_v1", "source": str(source),
                  "train_sha256": sha256(source.read_bytes()).hexdigest(), "camera": CAMERA,
                  "action_step_deg": STEP, "stop_visible_fraction": STOP_THRESHOLD,
