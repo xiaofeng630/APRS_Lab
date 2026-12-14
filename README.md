@@ -1243,6 +1243,42 @@ RTX 5060 Ti 整卡峰值为 13,164 MiB，PyTorch 预留峰值为 12.33 GiB，两
 保存两个 checkpoint 后，以相同的全局步数上限恢复第二个 checkpoint，核对 Current、AdamW 计数与动量、
 随机数状态和任务游标。恢复核验未追加采样或更新。完整结果保存在调试目录的 `validation.json`。
 
+### EXP009 第229步阶段性评测
+
+训练状态为 `stopped_backend_mismatch`，消费230组、229次更新、跳过1组，注册记录明确为
+`training_completed=false`。CPU已验证504个FP32 LoRA张量、132,120,576个参数、AdamW步数和
+Current权重指纹，完整BF16基座和Adapter加载通过。阶段性模型注册目录为
+`outputs/evaluation/aprs-test/EXP009_stage229_model`，以符号链接引用原Checkpoint。
+
+229次更新的行为KL均值0.000487、最大0.002795，Clip Fraction均值0.538%、最大3.027%，
+有效样本比例均值99.905%、最低99.528%，梯度范数均值0.22424，范围0.07538–0.94904。
+首25步至末25步，行为KL均值由0.000315升到0.000688，Clip Fraction由0.254%升到0.783%。
+第231组后端概率最大误差1.280677超过1.0，平均误差0.007833。详细统计存于注册目录的
+`registration.json` 和 `training_metrics.csv`。
+
+准备与CPU加载命令为 `python -B -m evaluation.aprs_exp009 prepare` 和
+`python -B -m evaluation.aprs_exp009 check-load`，均在qwen_vl环境中执行。
+
+使用EXP008原部署参数，将LoRA路径设为
+`$PWD/outputs/training/EXP009_fixed_rollout_train300/checkpoint-00000229-group-000230/adapter/current`，
+服务注册参数设为 `--lora-modules "aprs-exp009-stage229=$adapter"`，端口9016，BF16、2048上下文、
+显存比例0.82、max-num-seqs 2及原双图模板保持原配置。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.aprs_exp009 evaluate
+~/miniconda3/envs/qwen_vl/bin/python -m http.server 8785 --bind 127.0.0.1 \
+  --directory outputs/evaluation/aprs-test/EXP009_stage229_test200
+```
+
+评测使用EXP008固定200条任务及顺序、温度0、top-p 1、64个输出token、最多20次决策、并发2和原相机。
+回放地址为 [EXP009阶段性回放](http://127.0.0.1:8785/)。评测完成后执行
+`python -B -m evaluation.aprs_exp009 compare --exp011 outputs/evaluation/aprs-test/EXP011_cloud_test200_c8`。
+EXP011 c8已有完整200条，c4只有41条。c8与EXP008任务顺序及共同协议字段完全一致，EXP011采用云端后端。
+配对报告输出 `EXP009_stage229_test200/comparison/paired.json` 与 `paired.csv`，覆盖SR_search、TDR、
+SPL_search、重访率、往返振荡率和错误STOP率及两两成败。振荡沿用A→B→A定义，分母为
+各轨迹 `max(MOVE次数−1,0)` 之和。配对要求三组200条均完整且任务、协议一致。
+
 ### EXP009 正式安排 · 固定 Rollout GRPO
 
 正式实验使用已经生成的 `outputs/rollouts/EXP009_train300` 和第三阶段的

@@ -377,7 +377,7 @@ def check_adapter(endpoint, model, config):
     served = {item["id"]: item for item in response.json()["data"]}
     adapter = served[SERVED_MODEL]
     base = served[adapter["parent"]]
-    if (Path(adapter["root"]).resolve() != model / "final_adapter"
+    if (Path(adapter["root"]).resolve() != (model / "final_adapter").resolve()
             or Path(base["root"]).resolve() != Path(config["model_name_or_path"]).resolve()):
         raise ValueError("本地服务的基座或 Adapter 路径与 EXP008 不一致")
     if base.get("max_model_len") != config["cutoff_len"]:
