@@ -1432,3 +1432,18 @@ OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_e
 输出本次评测目录下 `comparison/paired.json` 和 `paired.csv`，比较 EXP008、EXP009 stage229、
 EXP011 cloud c8 和 EXP012；强制核对任务顺序、元数据及共同评测协议，要求四组轨迹完整。
 EXP009 是未完成训练的阶段模型，EXP011 为云端后端；比较结果不能当作纯数据量因果效应。
+
+### SFT V1 / V2 / V3 离线规模分析
+
+`tools.report_aprs_sft_scaling` 仅读取 EXP008、EXP011、EXP012 的冻结训练数据、训练产物和固定 Test200 轨迹，
+重新核验评分，生成分类指标、McNemar 检验、配对 Bootstrap、边际收益、失败诊断及组会图表。
+不调用模型或服务，绘图复用项目 `.deps` 中已有依赖。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
+  ~/miniconda3/envs/qwen_vl/bin/python -m tools.report_aprs_sft_scaling
+```
+
+产物保存在独立的 `outputs/analysis/APRS_SFT_scaling_v1_v2_v3/`，入口为 `REPORT.md` 和
+`MEETING_NOTES.md`；逐任务统计和源文件指纹只保存在本地。旧阶段报告不受影响。
