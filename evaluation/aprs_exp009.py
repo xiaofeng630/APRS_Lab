@@ -131,6 +131,16 @@ def evaluate():
     names = json.loads((SAMPLE / "sampling.json").read_text())["task_ids"]
     if names != baseline["tasks"] or len(names) != 200:
         raise ValueError("Test200 order does not match EXP008")
+    # Recover the metadata-only directory left by the previous wrapper version.
+    # The registration is still retained in REGISTRY and is written back after
+    # the evaluation engine creates its manifest.
+    with aprs_test.lock_directory(RESULT):
+        metadata = RESULT / "model_registration.json"
+        if (not (RESULT / "manifest.json").exists() and metadata.is_file()
+                and {item.name for item in RESULT.iterdir()} <= {".lock", metadata.name}
+                and json.loads(metadata.read_text()) == registration):
+            metadata.unlink()
+    original_served_model = aprs_test.SERVED_MODEL
     aprs_test.SERVED_MODEL = "aprs-exp009-stage229"
     original_page = aprs_test.write_page
 
@@ -139,14 +149,17 @@ def evaluate():
         original_page(output, view, title.replace("EXP008", "EXP009 stage229"))
         page = output / "index.html"
         page.write_text(page.read_text().replace("EXP008 · 小 FOV", "EXP009 stage229 · 小 FOV"))
+        write_json(output / "model_registration.json", registration)
     aprs_test.write_page = stage_page
-    RESULT.mkdir(parents=True, exist_ok=True)
-    write_json(RESULT / "model_registration.json", registration)
-    catalog = aprs_test.load_full_selection(aprs_test.SMALL_FOV_DATASET)
-    # Reuse the complete EXP008 local evaluation path and original protocol.
-    report = aprs_test.run(aprs_test.SMALL_FOV_DATASET, RESULT, REGISTRY, "http://127.0.0.1:9016/v1",
-                          aprs_test.BENCHMARK, catalog, {aprs_test.BENCHMARK: names}, 120, concurrency=2)
-    write_json(RESULT / "model_registration.json", registration)
+    try:
+        catalog = aprs_test.load_full_selection(aprs_test.SMALL_FOV_DATASET)
+        # Reuse the complete EXP008 local evaluation path and original protocol.
+        report = aprs_test.run(aprs_test.SMALL_FOV_DATASET, RESULT, REGISTRY, "http://127.0.0.1:9016/v1",
+                              aprs_test.BENCHMARK, catalog, {aprs_test.BENCHMARK: names}, 120, concurrency=2)
+        write_json(RESULT / "model_registration.json", registration)
+    finally:
+        aprs_test.write_page = original_page
+        aprs_test.SERVED_MODEL = original_served_model
     aprs_test.print_full_summary(report)
 
 
