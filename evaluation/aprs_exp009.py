@@ -163,8 +163,10 @@ def evaluate():
     aprs_test.print_full_summary(report)
 
 
-def compare(exp011):
+def compare(exp011, *, exp012=None, destination=None):
     directories = {"EXP008": BASELINE, "EXP009": RESULT, "EXP011": exp011}
+    if exp012 is not None:
+        directories["EXP012"] = exp012
     plans = {name: json.loads((path / "manifest.json").read_text()) for name, path in directories.items()}
     expected = plans["EXP008"]
     tracks = {}
@@ -204,7 +206,7 @@ def compare(exp011):
         paired[f"{b}_vs_{a}_success_counts"] = {
             f"{x}_{y}": sum(row[f"{a}_success"] == x and row[f"{b}_success"] == y for row in rows)
             for x in (False, True) for y in (False, True)}
-    destination = RESULT / "comparison"
+    destination = destination or RESULT / "comparison"
     destination.mkdir(exist_ok=True)
     write_json(destination / "paired.json", {"models": aggregate, "pairs": paired,
                "tasks": len(rows), "EXP009_training_completed": False,

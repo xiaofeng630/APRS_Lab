@@ -1370,3 +1370,65 @@ CSV 按基线顺序每条任务一行。可用同一命令的 `compare` 模式�
   条件错误率。分母为零的指标记为 `null`。
 - **配对成功结果**。按 SR_search 判定双方均成功、仅基线成功、仅消融成功和双方均失败。新增指标依赖已有观测
   姿态、像素覆盖记录和结束状态，两组都可离线计算。
+
+## EXP012 · SmallFOV Train_v3 BF16 LoRA
+
+EXP012 从同一 Qwen3-VL-4B 基座独立训练，使用 V3 的 253 条轨迹、251 张全景、1,392 个样本。
+`aprs_small_fov_v3_lora` 继承 EXP008 的协议，注册为 EXP012 / v3；支持原有模型与数据路径环境变量。
+本地解析后的配置与服务器存档除三个路径字段外完全一致。下载的原始配置和 Adapter 不改写。
+
+离线注册命令（不加载基座模型、不访问推理服务）：
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_exp012 prepare
+```
+
+该命令核对训练完成状态、独立重载验证、全部基座文件指纹、本地 V3 与服务器训练清单、
+504 个 LoRA 张量的完整性及有限值，以及固定 Test200 与 EXP008 的顺序。
+本地部署副本位于 `outputs/evaluation/aprs-test/EXP012_model`，仅在副本中映射绝对路径，权重引用原文件。
+
+终端一沿用 EXP008 的本地 vLLM 参数启动服务（9016 端口需空闲）：
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+base=/home/xiaofeng/models/Qwen3-VL-4B-Instruct
+adapter="$PWD/outputs/evaluation/aprs-test/EXP012_model/final_adapter"
+env -u PYTHONPATH HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=0 ~/miniconda3/envs/qwen_vl/bin/vllm serve "$base" \
+  --host 127.0.0.1 --port 9016 --served-model-name Qwen3-VL-4B-Instruct \
+  --dtype bfloat16 --seed 42 --max-model-len 2048 --enforce-eager \
+  --gpu-memory-utilization 0.82 --max-num-seqs 2 --generation-config vllm \
+  --no-enable-prefix-caching --mm-processor-cache-gb 0 \
+  --chat-template "$PWD/evaluation/aprs_qwen3_vl.jinja" --chat-template-content-format openai \
+  --limit-mm-per-prompt '{"image":2,"video":0}' --enable-lora --max-lora-rank 64 \
+  --lora-modules "aprs-exp012=$adapter"
+```
+
+终端二正式评测，原样重跑可从任务边界续测。程序复用 EXP008 的闭环入口，保持原 Prompt、
+RGB/编号 EgoSphere 双图顺序、图像预缩放和编码、温度 0、top-p 1、64 输出 token、
+52.76°×31.18° FOV、15° 动作格点、最多 20 次决策、STOP 与搜索评分规则，任务并发为 2。
+固定任务来自 `APRS_Test_SmallFOV_200/sampling.json`，全景及任务内容仍从原完整测试集校验加载。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_exp012 evaluate
+```
+
+独立输出目录为 `outputs/evaluation/aprs-test/EXP012_smallfov_test200`；内部轨迹目录沿用评测器的
+`exp008/` 命名，运行清单中的 Adapter 路径、SHA-256 和模型注册明确指向 EXP012。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+~/miniconda3/envs/qwen_vl/bin/python -m http.server 8786 --bind 127.0.0.1 \
+  --directory outputs/evaluation/aprs-test/EXP012_smallfov_test200
+```
+
+打开 [EXP012 网页回放](http://127.0.0.1:8786/)。评测完成后离线对比：
+
+```bash
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -m evaluation.aprs_exp012 compare
+```
+
+输出本次评测目录下 `comparison/paired.json` 和 `paired.csv`，比较 EXP008、EXP009 stage229、
+EXP011 cloud c8 和 EXP012；强制核对任务顺序、元数据及共同评测协议，要求四组轨迹完整。
+EXP009 是未完成训练的阶段模型，EXP011 为云端后端；比较结果不能当作纯数据量因果效应。
