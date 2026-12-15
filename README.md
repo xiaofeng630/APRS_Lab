@@ -758,6 +758,12 @@ python -m data_builder.aprs_small_fov_sft \
 `media_dir` 指向解压目录，数据注册名仍为 `aprs_small_fov_v1`。EXP008/EXP011/EXP012
 启动入口会检查各自冻结的数据版本；后续训练 v4 时需配置对应的新实验，不能直接替换旧实验的数据目录。
 
+v4 后续按人工确认的官方 Train/Test 划分整理：允许同全景不同任务，自建 RL 临时验证集
+不再作为 SFT 排除条件。构建时使用 `--holdout-level task`，并仅显式传入完整本地 Test、
+Test200 和 Test400 三个 `--holdout`（省略 RL）。完整官方 Test 仍自动检查。
+任务匹配同时使用全景 ID 或原图 SHA-256，以及描述、类别、初始姿态和目标框。
+相同任务仍去重；已有的 `--holdout-level panorama` 默认行为保持不变，供需要全景隔离的实验使用。
+
 ### EXP011 · APRS SmallFOV 增量 SFT
 
 EXP011 使用 Train_v2 的 168 张全景、170 条搜索轨迹和 922 条单步样本。以 EXP008 的 490 条样本为对照，

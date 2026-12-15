@@ -58,26 +58,57 @@ def asset(root, relative):
     return current
 
 
-def holdout_index(dataset, roots):
+def holdout_index(dataset, roots, task_level=False):
     groups = {}
     audit = {}
+    train_rows = None
     for root, split in roots:
         manifest = root / f"tasks/{split}.json"
         rows = read_json(manifest)
         names = {Path(row["panorama"]).name for row in rows}
+        digests = {name: sha(asset(root, f"panoramas/{name}")) for name in names}
         ids = {panorama_id(name) for name in names}
-        hashes = {sha(asset(root, f"panoramas/{name}")) for name in names}
+        hashes = set(digests.values())
+        panorama_count = len(ids)
+        if task_level:
+            official = []
+            for row in rows:
+                if "official" in row:
+                    official.append(row["official"])
+                else:
+                    require(row["id"].startswith("train-"), "Holdout has no official task identity")
+                    if train_rows is None:
+                        train_rows = pq.read_table(dataset / "data/train.parquet").to_pylist()
+                    source = train_rows[int(row["id"].removeprefix("train-"))]
+                    require(Path(row["panorama"]).name == source["Filename"], "Holdout panorama mismatch")
+                    official.append(source)
+            ids = {(panorama_id(row["Filename"]), task_signature(row)) for row in official}
+            hashes = {(digests[row["Filename"]], task_signature(row)) for row in official}
         groups[root.name] = (ids, hashes)
-        audit[root.name] = {"tasks": len(rows), "panoramas": len(ids), "manifest_sha256": sha(manifest)}
+        audit[root.name] = {"tasks": len(rows), "panoramas": panorama_count,
+                            "level": "task" if task_level else "panorama", "manifest_sha256": sha(manifest)}
 
     manifest = dataset / "data/test.parquet"
-    rows = pq.read_table(manifest, columns=["Filename", "image_path"]).to_pylist()
+    rows = pq.read_table(manifest).to_pylist()
     hashes = panorama_hashes(dataset, "test", rows)
     require(hashes.keys() == {row["Filename"] for row in rows}, "Incomplete official Test panoramas")
     ids = {panorama_id(name) for name in hashes}
-    groups["official_test"] = (ids, set(hashes.values()))
-    audit["official_test"] = {"tasks": len(rows), "panoramas": len(ids), "manifest_sha256": sha(manifest)}
+    audit["official_test"] = {"tasks": len(rows), "panoramas": len(ids),
+                              "level": "task" if task_level else "panorama", "manifest_sha256": sha(manifest)}
+    groups["official_test"] = (
+        ({(panorama_id(row["Filename"]), task_signature(row)) for row in rows},
+         {(hashes[row["Filename"]], task_signature(row)) for row in rows})
+        if task_level else (ids, set(hashes.values()))
+    )
     return groups, audit
+
+
+def holdout_matches(holdouts, scene, digest, official, task_level=False):
+    identity = panorama_id(scene)
+    if task_level:
+        signature = task_signature(official)
+        identity, digest = (identity, signature), (digest, signature)
+    return [name for name, (ids, hashes) in holdouts.items() if identity in ids or digest in hashes]
 
 
 def task_signature(row):
@@ -179,7 +210,7 @@ def statistics(rows):
     }
 
 
-def scan(annotations, dataset, official_rows, old_index, old_scenes, holdouts):
+def scan(annotations, dataset, official_rows, old_index, old_scenes, holdouts, task_level=False):
     catalog = read_json(annotations / "tasks/train.json")
     config = catalog["configuration"]
     require(config == read_json(annotations / "metadata/dataset.json")["configuration"],
@@ -230,7 +261,7 @@ def scan(annotations, dataset, official_rows, old_index, old_scenes, holdouts):
             require(record["panorama"] == relative, "Annotation panorama differs from official Train")
             digest = sha(asset(dataset, official["image_path"]))
             require(sha(asset(annotations, relative)) == digest, "Annotation panorama bytes differ from official Train")
-            matching = [name for name, (ids, hashes) in holdouts.items() if identity in ids or digest in hashes]
+            matching = holdout_matches(holdouts, scene, digest, official, task_level)
             if matching:
                 audit["holdout_excluded"].append({"task_id": task_id, "scene_id": scene, "splits": matching})
                 continue
@@ -256,7 +287,7 @@ def scan(annotations, dataset, official_rows, old_index, old_scenes, holdouts):
     return rows, images, index, audit
 
 
-def build(dataset, annotations, baseline, output, holdout_roots, output_version="v3"):
+def build(dataset, annotations, baseline, output, holdout_roots, output_version="v3", task_level=False):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     train = dataset / "data/train.parquet"
@@ -270,17 +301,17 @@ def build(dataset, annotations, baseline, output, holdout_roots, output_version=
     require(old_bytes.endswith(b"\n"), "Expected a newline-terminated EXP008 manifest")
     old_rows = [json.loads(line) for line in old_bytes.splitlines()]
     old_index = {item["task_id"]: item for item in old_meta["trajectory_index"]}
-    holdouts, holdout_audit = holdout_index(dataset, holdout_roots)
-    for name, (ids, hashes) in holdouts.items():
-        matches = [task for task, scene in old_scenes.items() if panorama_id(scene) in ids
-                   or sha(asset(dataset, f"train/{scene}")) in hashes]
-        require(not matches, f"Frozen EXP008 overlaps {name}: {matches}")
+    holdouts, holdout_audit = holdout_index(dataset, holdout_roots, task_level)
+    for task, scene in old_scenes.items():
+        official = official_rows[int(task.removeprefix("train-"))]
+        matches = holdout_matches(holdouts, scene, sha(asset(dataset, official["image_path"])), official, task_level)
+        require(not matches, f"Frozen baseline task {task} overlaps {matches}")
 
     # The annotation service owns this lock. Opening read-only leaves the source unchanged.
     with (annotations / ".lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
         new_rows, new_images, new_index, audit = scan(
-            annotations, dataset, official_rows, old_index, old_scenes, holdouts)
+            annotations, dataset, official_rows, old_index, old_scenes, holdouts, task_level)
         publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_images, new_index,
                 audit, holdout_audit, train_digest, annotations.name, output_version)
 
@@ -389,6 +420,8 @@ def main():
     parser.add_argument("--baseline", type=Path, default=BASELINE)
     parser.add_argument("--output", type=Path, default=OUTPUT)
     parser.add_argument("--output-version", default="v3", help="Snapshot version written to metadata (e.g. v4).")
+    parser.add_argument("--holdout-level", choices=("panorama", "task"), default="panorama",
+                        help="Task checks match panorama plus description, category, start pose and target box.")
     parser.add_argument("--holdout", nargs=2, action="append", metavar=("ROOT", "SPLIT"),
                         help="Holdout with tasks/<split>.json. Repeat to specify all protected local splits.")
     args = parser.parse_args()
@@ -400,7 +433,7 @@ def main():
     inputs = [dataset, annotations, baseline, *(root for root, _ in holdouts)]
     if any(source.is_relative_to(output) or output.is_relative_to(source) for source in inputs):
         parser.error("The output directory must be separate from all inputs")
-    build(dataset, annotations, baseline, output, holdouts, args.output_version)
+    build(dataset, annotations, baseline, output, holdouts, args.output_version, args.holdout_level == "task")
 
 
 if __name__ == "__main__":
