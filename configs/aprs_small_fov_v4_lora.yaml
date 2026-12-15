@@ -1,0 +1,3 @@
+# EXP013 inherits EXP012 unchanged; independent BF16 LoRA SFT from the base.
+dataset_dir: /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v4
+output_dir: outputs/training/EXP013_qwen3vl4b_aprs_small_fov_v4_lora_r64

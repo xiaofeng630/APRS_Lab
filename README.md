@@ -1582,3 +1582,9 @@ results.json/csv、REPORT.md、recommendation.json 保存汇总；逐档保留�
 即 `APRS_CONCURRENCY=10 bash tools/aprs_test400.sh serve EXP008`，
 另一个终端 `APRS_CONCURRENCY=8 bash tools/aprs_test400.sh evaluate EXP008`。
 三个模型依次运行，每次先停止上一模型服务。8并发的新正式目录与旧2并发结果严格分开。
+
+## EXP013 · SmallFOV Train_v4 BF16 LoRA
+
+`aprs_small_fov_v4_lora` 完整继承 EXP012，仅更新数据集和实验输出目录。
+V4 含 402 张全景、404 条轨迹、2,184 个单步样本；从原始 4B 基座独立训练，共 819 次优化器更新。
+本地/算家云启动、断点续训、最终 Adapter 验证及数据审计记录见 [EXP013 准备说明](training/EXP013.md)。

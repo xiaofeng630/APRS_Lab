@@ -14,6 +14,7 @@ from training.runtime import (
     APRS_SMALL_FOV_EXPERIMENTS,
     APRS_SMALL_FOV_V2_CONFIG,
     APRS_SMALL_FOV_V3_CONFIG,
+    APRS_SMALL_FOV_V4_CONFIG,
     EXP003_CONFIG,
     LORA_EXPERIMENTS,
     load_config,
@@ -27,6 +28,7 @@ class SmallFOVTrainingTests(unittest.TestCase):
             v1 = load_config(APRS_SMALL_FOV_CONFIG)
             v2 = load_config(APRS_SMALL_FOV_V2_CONFIG)
             v3 = load_config(APRS_SMALL_FOV_V3_CONFIG)
+            v4 = load_config(APRS_SMALL_FOV_V4_CONFIG)
             hos = load_config(EXP003_CONFIG)
         self.assertEqual(v2, {
             **v1,
@@ -36,12 +38,15 @@ class SmallFOVTrainingTests(unittest.TestCase):
         self.assertEqual(v3, {**v1,
             "dataset_dir": "/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v3",
             "output_dir": str(Path(v1["output_dir"]).with_name("EXP012_qwen3vl4b_aprs_small_fov_v3_lora_r64"))})
+        self.assertEqual(v4, {**v3,
+            "dataset_dir": "/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v4",
+            "output_dir": str(Path(v3["output_dir"]).with_name("EXP013_qwen3vl4b_aprs_small_fov_v4_lora_r64"))})
         self.assertEqual(v2["dataset"], "aprs_small_fov_v1")
         self.assertFalse(v2.get("adapter_name_or_path"))
         model = "/root/sj-fs/models/Qwen3-VL-4B-Instruct"
         data = "/root/sj-tmp/datasets/APRS_SFT_SmallFOV_Train_v2"
         with patch.dict(os.environ, {"APRS_SMALL_FOV_MODEL_PATH": model, "APRS_SMALL_FOV_DATASET_PATH": data}):
-            for name, default in ((APRS_SMALL_FOV_CONFIG, v1), (APRS_SMALL_FOV_V2_CONFIG, v2), (APRS_SMALL_FOV_V3_CONFIG, v3)):
+            for name, default in ((APRS_SMALL_FOV_CONFIG, v1), (APRS_SMALL_FOV_V2_CONFIG, v2), (APRS_SMALL_FOV_V3_CONFIG, v3), (APRS_SMALL_FOV_V4_CONFIG, v4)):
                 self.assertEqual(load_config(name), {**default, "model_name_or_path": model, "dataset_dir": data})
             self.assertEqual(load_config(EXP003_CONFIG), hos)
 
@@ -64,8 +69,9 @@ class SmallFOVTrainingTests(unittest.TestCase):
                 "v1": relative.encode() + b"\0" + image_hash.digest(),
                 "v2": json.dumps({relative: image_hash.hexdigest()}, sort_keys=True).encode(),
                 "v3": json.dumps({relative: image_hash.hexdigest()}, sort_keys=True).encode(),
+                "v4": json.dumps({relative: image_hash.hexdigest()}, sort_keys=True).encode(),
             }
-            for version, experiment, other in (("v1", "EXP008", "EXP011"), ("v2", "EXP011", "EXP008"), ("v3", "EXP012", "EXP011")):
+            for version, experiment, other in (("v1", "EXP008", "EXP011"), ("v2", "EXP011", "EXP008"), ("v3", "EXP012", "EXP011"), ("v4", "EXP013", "EXP012")):
                 with self.subTest(experiment=experiment):
                     path.write_bytes(b"frozen image")
                     digest = hashlib.sha256(inventories[version]).hexdigest()
@@ -117,7 +123,8 @@ class SmallFOVTrainingTests(unittest.TestCase):
             adapter = Path(temp) / "final_adapter"
             adapter.mkdir()
             for options, config in (([], APRS_SMALL_FOV_CONFIG),
-                                    (["--config", APRS_SMALL_FOV_V2_CONFIG], APRS_SMALL_FOV_V2_CONFIG)):
+                                    (["--config", APRS_SMALL_FOV_V2_CONFIG], APRS_SMALL_FOV_V2_CONFIG),
+                                    (["--config", APRS_SMALL_FOV_V4_CONFIG], APRS_SMALL_FOV_V4_CONFIG)):
                 with (self.subTest(config=config),
                       patch.object(sys, "argv", ["verify_aprs_small_fov", str(adapter), *options]),
                       patch("training.exp001.verify_saved_adapter", return_value={}) as verify,
