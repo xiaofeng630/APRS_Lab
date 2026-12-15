@@ -263,7 +263,9 @@ def strict_move(request, rgb, ego, description, *, pan, tilt):
     if action is None or action.action == "stop":
         return result
     if action.delta_theta not in ACTION_SPACE[0] or action.delta_phi not in ACTION_SPACE[1]:
-        return replace(result, action=None, validation_error="MOVE 的 yaw/pitch 必须在 15° 动作格点")
+        return replace(result, action=None, validation_error="MOVE 的 yaw/pitch 必须在 15° 动作格点",
+                       diagnostics={**result.diagnostics, "parsed_action": {
+                           "action": action.action, "delta_theta": action.delta_theta, "delta_phi": action.delta_phi}})
     return replace(result, action=replace(action, target_pan=pan_delta(action.target_pan, 0)))
 
 
@@ -382,13 +384,13 @@ def check_training_overlap(model, tasks):
         raise ValueError(f"Test 与 EXP008 训练全景文件名重叠：{leaked[:5]}")
 
 
-def check_adapter(endpoint, model, config):
+def check_adapter(endpoint, model, config, served_model=SERVED_MODEL):
     endpoint, key = _connection("local", endpoint, None)
     with _session(key) as session:
         response = session.get(f"{endpoint}/models", timeout=15)
         response.raise_for_status()
     served = {item["id"]: item for item in response.json()["data"]}
-    adapter = served[SERVED_MODEL]
+    adapter = served[served_model]
     base = served[adapter["parent"]]
     if (Path(adapter["root"]).resolve() != (model / "final_adapter").resolve()
             or Path(base["root"]).resolve() != Path(config["model_name_or_path"]).resolve()):
@@ -397,14 +399,18 @@ def check_adapter(endpoint, model, config):
         raise ValueError(f"本地服务的 max-model-len 应为 {config['cutoff_len']}")
 
 
-def load_panorama(output, dataset, row, fingerprint, *, retained=False):
+def load_panorama(output, dataset, row, fingerprint, *, retained=False, save_images=True):
     relative = Path("panoramas") / row["Filename"]
     destination = output / relative
-    destination.parent.mkdir(exist_ok=True)
-    if not destination.is_file() or file_hash(destination) != fingerprint:
-        source = relative if retained else row["image_path"]
-        atomic_write(destination, (dataset / source).read_bytes())
-    with Image.open(destination) as image:
+    source = dataset / (relative if retained else row["image_path"])
+    if file_hash(source) != fingerprint:
+        raise ValueError(f"原始全景指纹不匹配：{source}")
+    if save_images:
+        destination.parent.mkdir(exist_ok=True)
+        if not destination.is_file() or file_hash(destination) != fingerprint:
+            atomic_write(destination, source.read_bytes())
+        source = destination
+    with Image.open(source) as image:
         return np.asarray(image.convert("RGB"))
 
 
@@ -436,6 +442,9 @@ def publish(output, plan, tasks, tracks, catalog, *, failures=None, pause_reason
         "results": {name: doc["metrics"] for name, doc in tracks.items()},
     }
     title = "APRS Test · EXP008 闭环搜索回放"
+    if "model_identity" in plan:
+        report["model_identity"] = plan["model_identity"]
+        title = f"APRS Test · {plan['model_identity']} 闭环搜索回放"
     if "experiment_id" in plan:
         report.update(experiment_id=plan["experiment_id"], egosphere_input=plan["egosphere_input"])
         title = (f"APRS Test · {plan['experiment_id']} Mac BF16 闭环搜索回放" if track_name == "exp011" else
@@ -584,13 +593,19 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
         attempt_dir.mkdir(parents=True)
         failure = None
         try:
-            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True)
+            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]], retained=True,
+                                     save_images=plan.get("storage_mode", "full") == "full")
             policy_task = {key: task[key] for key in ("instruction", "initial_pose_deg")}
             doc = run_track(output, track_name, name, policy_task, panorama, MAX_STEPS, request_step,
-                            camera=CAMERA, numbered=True, attempt_dir=attempt_dir)
+                            camera=CAMERA, numbered=True, attempt_dir=attempt_dir,
+                            save_images=plan.get("storage_mode", "full") == "full")
             doc["task"] = task
+            doc["source"] = {"dataset": str(dataset), "panorama_id": row["Filename"],
+                             "panorama_path": str(dataset / "panoramas" / row["Filename"]),
+                             "panorama_sha256": plan["scene_sha256"][row["Filename"]], "official": row}
             doc["metrics"] = score_track(doc, row, True)
-            save_target_view(output, name, panorama, row)
+            if plan.get("storage_mode", "full") == "full":
+                save_target_view(output, name, panorama, row)
             doc["task_elapsed_seconds"] = monotonic() - task_started
             if doc["end_reason"] == "api_error":
                 trajectory = attempt_dir / "trajectory.json"
@@ -602,6 +617,15 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
         except Exception as error:
             # A task can fail independently. Checkpoint writes still propagate.
             failure = {"end_reason": "task_error", "error": f"{type(error).__name__}: {error}"}
+            partial_path = attempt_dir / "partial_trajectory.json"
+            if partial_path.is_file():
+                partial_doc = read_json(partial_path)
+                partial_doc["task"] = task
+                partial_doc["source"] = {"dataset": str(dataset), "panorama_id": row["Filename"],
+                                         "panorama_sha256": plan["scene_sha256"][row["Filename"]], "official": row}
+                partial_doc["metrics"] = score_track(partial_doc, row, True)
+                write_json(partial_path, partial_doc)
+                failure["trajectory_url"] = partial_path.relative_to(output).as_posix()
         if failure:
             write_json(attempt_dir / "failure.json", failure)
             return name, None, failure
@@ -629,7 +653,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
                     response = session.get(f"{endpoint}/health", timeout=15)
                     response.raise_for_status()
         else:
-            check_adapter(endpoint, model, config)
+            check_adapter(endpoint, model, config, plan.get("served_model", SERVED_MODEL))
         with closing(episode_results(pending, run_episode, concurrency, stop)) as results:
             for processed, (name, doc, failure) in enumerate(results, 1):
                 if failure:
@@ -668,7 +692,7 @@ def run_full(dataset, output, model, endpoint, config, plan, tasks, catalog, req
 
 
 def run(dataset, output, model, endpoint, selection, catalog, selected, timeout, *, concurrency=1,
-        black_egosphere_baseline=None, served_model=None, fail_fast=False, formal_mac=False, prepare_only=False):
+        black_egosphere_baseline=None, served_model=None, fail_fast=False, formal_mac=False, prepare_only=False, save_images=False):
     if fail_fast and (selection != MAC or concurrency != 1):
         raise ValueError("--fail-fast 仅适用于串行 Mac 评测")
     names = selected[selection]
@@ -694,6 +718,15 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
             catalog["tasks"][name]["official"]["Filename"]:
             file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
     }
+    # Legacy manifests retain their original full-image policy and exact resume identity.
+    existing = read_json(output / "manifest.json") if (output / "manifest.json").is_file() else None
+    if existing is None or "storage_mode" in existing:
+        from .aprs_replay import rendering_config
+        plan["storage_mode"] = "full" if save_images else "lightweight"
+        plan["rendering"] = existing["rendering"] if existing else rendering_config()
+        plan["dataset"] = str(dataset)
+    if served_model and not (mac or cloud):
+        plan["served_model"] = served_model
     template_sha256 = file_hash(Path(__file__).with_name("aprs_qwen3_vl.jinja"))
     if mac:
         plan.update(experiment_id="EXP011", egosphere_input="numbered_rgb", backend="lan", served_model=served_model,
@@ -707,6 +740,12 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
         adapter = model / "final_adapter"
         plan.update(adapter_path=str(adapter), adapter_sha256=file_hash(adapter / "adapter_model.safetensors"),
                     chat_template_sha256=template_sha256)
+    if "storage_mode" in plan and not (mac or cloud):
+        identity = read_json(model / "metadata.json") if (model / "metadata.json").exists() else {}
+        plan["model_identity"] = identity.get("experiment_id", "EXP008")
+        plan["base_model_fingerprints"] = identity.get("base_model", {}).get("sha256", {})
+        plan["adapter_config_sha256"] = file_hash(model / "final_adapter/adapter_config.json")
+        plan["training_config_sha256"] = file_hash(model / "config.yaml")
     if full:
         plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
                     action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
@@ -727,7 +766,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     if selection == BENCHMARK:
         plan["concurrency"] = concurrency
     backend = "lan" if mac else "cloud" if cloud else "local"
-    request = partial(strict_move, partial(infer_action, served_model=served_model if mac or cloud else SERVED_MODEL,
+    request = partial(strict_move, partial(infer_action, served_model=served_model or SERVED_MODEL,
                                             backend=backend, seed=SEED if mac else None,
                                             base_url=endpoint,
                                             timeout=timeout, strict_response=True, system_prompt=SYSTEM,
@@ -738,9 +777,11 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
             raise ValueError("全黑 EgoSphere 需要独立于基线的 benchmark 输出目录")
         source = black_egosphere_baseline / "manifest.json"
         baseline = read_json(source)
-        if names != baseline["tasks"][:len(names)] or {
-            **plan, "tasks": baseline["tasks"]
-        } != baseline:
+        storage_fields = {"storage_mode", "rendering", "model_identity", "base_model_fingerprints",
+                          "adapter_config_sha256", "training_config_sha256"}
+        protocol = {k:v for k,v in plan.items() if k not in storage_fields}
+        reference = {k:v for k,v in baseline.items() if k not in storage_fields}
+        if names != baseline["tasks"][:len(names)] or {**protocol, "tasks": baseline["tasks"]} != reference:
             raise ValueError("全黑 EgoSphere 的任务顺序或推理设置与基线清单不一致")
         plan.update(experiment_id="EXP010", egosphere_input="black_rgb",
                     baseline_manifest_sha256=file_hash(source), timeout_seconds=timeout)
@@ -775,8 +816,9 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
                 doc = read_json(result)
                 if doc["end_reason"] != "api_error":
                     doc["metrics"] = score_track(doc, row, catalog["tasks"][name]["small_fov_reachable"])
-                    if not (output / tasks[name]["target_view"]).is_file():
-                        panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]])
+                    if plan.get("storage_mode", "full") == "full" and not (output / tasks[name]["target_view"]).is_file():
+                        panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]],
+                                                 save_images=plan.get("storage_mode", "full") == "full")
                         save_target_view(output, name, panorama, row)
                     tracks[name] = doc
         if full:
@@ -803,15 +845,21 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
                 continue
             entry = catalog["tasks"][name]
             row = entry["official"]
-            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]])
+            panorama = load_panorama(output, dataset, row, plan["scene_sha256"][row["Filename"]],
+                                                 save_images=plan.get("storage_mode", "full") == "full")
             # Deliberately pass only policy-visible fields into the shared rollout.
             policy_task = {key: tasks[name][key] for key in ("instruction", "initial_pose_deg")}
             doc = run_track(output, "exp008", name, policy_task, panorama, MAX_STEPS, request,
-                            camera=CAMERA, numbered=True)
+                            camera=CAMERA, numbered=True,
+                            save_images=plan.get("storage_mode", "full") == "full")
+            doc["task"] = tasks[name]
+            doc["source"] = {"dataset": str(dataset), "panorama_id": row["Filename"],
+                             "panorama_sha256": plan["scene_sha256"][row["Filename"]], "official": row}
             if doc["end_reason"] == "api_error":
                 raise RuntimeError(f"{name}: {doc['steps'][-1]['error']}。修复推理服务后可原目录续跑")
             doc["metrics"] = score_track(doc, row, entry["small_fov_reachable"])
-            save_target_view(output, name, panorama, row)
+            if plan.get("storage_mode", "full") == "full":
+                save_target_view(output, name, panorama, row)
             write_json(output / "exp008" / name / "trajectory.json", doc)
             tracks[name] = doc
             publish(output, plan, tasks, tracks, catalog)
@@ -851,6 +899,7 @@ def main():
     parser.add_argument("--fail-fast", action="store_true", help="串行 Mac 评测遇到任务或 API 异常立即停止")
     parser.add_argument("--formal", action="store_true", help="Mac 正式 200 条评测，复用试测并自动生成配对报告")
     parser.add_argument("--prepare-only", action="store_true", help="校验并导入正式评测归档，随后离线退出")
+    parser.add_argument("--save-images", action="store_true", help="调试：保存过程图片和全景副本")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--concurrency", type=int, default=1,
                         help="同时运行的搜索任务数，cloud 支持 1 至 8，其余批量模式支持 1 至 2")
@@ -864,8 +913,10 @@ def main():
         parser.error("--formal 需要串行 exp011-mac，固定 200 条并使用连续错误暂停策略")
     if args.prepare_only and (not args.formal or args.check_only):
         parser.error("--prepare-only 需要 --formal")
-    if not (mac or cloud) and (args.served_model is not None or args.limit is not None):
-        parser.error("--served-model 和 --limit 仅适用于 exp011-mac 或 cloud")
+    if not (mac or cloud) and args.limit is not None:
+        parser.error("--limit 仅适用于 exp011-mac 或 cloud")
+    if not (mac or cloud) and args.served_model is not None and args.mode != BENCHMARK:
+        parser.error("本地 --served-model 需要 benchmark 模式")
     if cloud and (not args.output or not args.served_model or args.limit not in (None, 5, SAMPLE_SIZE)):
         parser.error("cloud 需要独立的 --output、--served-model，并支持 --limit 5 或 200")
     if mac and args.limit == 5:
@@ -918,7 +969,8 @@ def main():
                 config = verify_training(model)
                 verify_model(model, config)
                 check_training_overlap(model, catalog["tasks"])
-                print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 EXP008 本地模型")
+                model_name = read_json(model / "metadata.json").get("experiment_id", "本地")
+                print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 {model_name} 本地模型")
                 print(json.dumps(Counter(t["official"]["Category"] for t in catalog["tasks"].values()),
                                  ensure_ascii=False))
                 return
@@ -930,6 +982,7 @@ def main():
                     raise ValueError("benchmark 清单须为有效且各不相同的入选任务 ID")
             report = run(dataset, output, model, endpoint, args.mode, catalog, {args.mode: names}, args.timeout,
                          concurrency=args.concurrency, served_model=args.served_model or (MAC_MODEL if mac else None),
+                         save_images=args.save_images,
                          fail_fast=args.fail_fast, formal_mac=args.formal, prepare_only=args.prepare_only)
             print_full_summary(report)
             for filename in ("summary.json", "summary.csv", "index.html"):
@@ -944,7 +997,7 @@ def main():
             print(json.dumps(catalog["statistics"], ensure_ascii=False, indent=2))
             print(directory / "selection.json")
         else:
-            print(json.dumps(run(dataset, output, model, endpoint, args.mode, catalog, selection, args.timeout),
+            print(json.dumps(run(dataset, output, model, endpoint, args.mode, catalog, selection, args.timeout, save_images=args.save_images),
                              ensure_ascii=False, indent=2))
             print(output / "index.html")
     except KeyboardInterrupt:

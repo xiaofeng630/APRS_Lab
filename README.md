@@ -1460,3 +1460,61 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
 并指定独立 `--output` 以及各模型的 `--model`、服务地址等参数。
 `subsets/original_200.json` 和 `subsets/additional_200.json` 可用于分子集评测，
 `task_sources.json` 可用于合并评测后按来源统计。构建本身不启动模型或评测。
+
+### Test400 轻量闭环与按需 CPU 回放
+
+新 APRS 闭环默认只保存 JSON，RGB/EgoSphere 仍按原顺序在内存投影、更新并传给原推理编码器，
+不落盘过程 PNG、目标参考图或全景副本。`--save-images` 保留完整图片调试模式。
+旧 manifest 没有 `storage_mode` 时沿用原完整模式；同一新输出目录须保持存储参数一致。
+任务成功提交及失败重试规则不变：已提交任务跳过，未评分任务从原始姿态重试，attempt 记录保留。
+
+`trajectory.json` 保存源全景身份/哈希、官方目标标注、初始姿态、每步原始响应与诊断、
+解析动作、执行动作、前后绝对姿态、覆盖/目标状态、终止原因、耗时和像素哈希。
+`manifest.json` 记录投影和记忆规则、动作空间、版本/代码指纹、相机、图像预算、数据集及权重指纹。
+PNG 路径是回放服务的虚拟 URL。回放使用同一个 `Frames`、`projection.py`、`EgoSphere`，
+逐任务按历史观测次序重建，内存只保留一个任务的记忆和当前帧，后退时重放前缀。
+网页提供播放/暂停、前后一步及步骤选择；不会调用模型或写入实验目录。
+旧完整图片优先直接读取，旧 HTML 在服务端内存中更新，历史文件保持原样。
+完整回放依赖 manifest 指定数据集中的原始全景仍可访问且指纹相同；新轨迹像素哈希不一致时拒绝生成误导图像。
+
+本地部署视图已准备于 `outputs/deployment/Test400_models/`，只映射云端路径，权重使用原文件软链接。
+迁移主机后可用 `PYTHONPATH=.deps ~/miniconda3/envs/qwen_vl/bin/python -m tools.prepare_aprs_eval_model` 重建。
+训练目录、训练配置及权重均不修改。
+
+```bash
+cd /home/xiaofeng/workspace/APRS_Lab
+# 终端一：每次仅选一个；该模型评测完成后停止服务，再切换下一模型。
+bash tools/aprs_test400.sh serve EXP008
+bash tools/aprs_test400.sh serve EXP011
+bash tools/aprs_test400.sh serve EXP012
+
+# 终端二：运行与当前服务对应的一条。中断后原样重跑就是断点续测。
+bash tools/aprs_test400.sh evaluate EXP008
+bash tools/aprs_test400.sh evaluate EXP011
+bash tools/aprs_test400.sh evaluate EXP012
+
+# 只检查本地数据与模型文件、不连接服务：evaluate EXP008 --check-only（其他模型同理）。
+# 可选图片调试：evaluate EXP008 --save-images --output outputs/evaluation/aprs-test/EXP008_test400_debug
+
+# 新回放；不再使用普通 python -m http.server 访问轻量结果。
+bash tools/aprs_test400.sh replay EXP008  # http://127.0.0.1:8780
+bash tools/aprs_test400.sh replay EXP011  # http://127.0.0.1:8781
+bash tools/aprs_test400.sh replay EXP012  # http://127.0.0.1:8782
+
+# 每条命令同时输出 original_200、additional_200、all_400 指标，以及待评分数量。
+bash tools/aprs_test400.sh stats EXP008
+bash tools/aprs_test400.sh stats EXP011
+bash tools/aprs_test400.sh stats EXP012
+```
+
+包装脚本固定 SmallFOV 协议、Test400 任务顺序、温度0、top-p1、64生成token、20决策和并发2；
+三个 Adapter 使用各自服务别名，启动评测前核对服务基座/Adapter 路径与权重文件指纹。
+完整底层命令见 `tools/aprs_test400.sh`；结果分别写入
+`outputs/evaluation/aprs-test/EXP008_smallfov_test400_lightweight`（另两模型替换实验号）。
+回放原历史结果可用 `python -m evaluation.aprs_replay serve --directory <已有结果目录> --port 8780`。
+
+CPU 回归入口：`python -m evaluation.aprs_replay validate --directories <Test200目录...> --limit 6 --report <新报告路径>`；
+`--limit 0` 检查全部任务。默认选最长/最短、高纬度、跨接缝及不同终止原因任务。
+存储估算入口：`python -m tools.estimate_aprs_storage`；按现存600条JSON扩展新字段、保留attempt与最终两份记录，
+考虑4KiB文件/目录分配块，外推三个400任务运行；不含已有模型及Test400数据，不含无限失败重试。
+本次验证和估算产物位于 `outputs/analysis/lightweight_replay_validation/`。

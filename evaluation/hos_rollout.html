@@ -74,6 +74,7 @@
     <div id="panorama"><img id="pano-image" alt="原始全景图" draggable="false"></div>
   </details>
   <div class="controls">
+    <button id="play">播放</button>
     <button id="previous">上一步</button>
     <label>决策 / 画面 <select id="step"></select></label>
     <button id="next">下一步</button>
@@ -90,7 +91,7 @@ const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
 const rl = report.protocol === "aprs_rl_rollout";
 const aprs = rl || report.protocol === "aprs_search";
-const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:"EXP008 · 小 FOV", exp011:"EXP011 · 小 FOV",
+const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:`${report.model_identity || "EXP008"} · 小 FOV`, exp011:"EXP011 · 小 FOV",
                cloud:report.served_model};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
@@ -215,8 +216,22 @@ function paintBox() {
     $("panorama").append(center);
   }
 }
+let timer = null;
+function pause() { clearTimeout(timer); timer = null; $("play").textContent = "播放"; }
+async function tick() {
+  if ($("step").selectedIndex >= $("step").options.length - 1) { pause(); return; }
+  $("step").selectedIndex++; render();
+  await Promise.all(Array.from($("tracks").querySelectorAll("img")).map(img => img.decode().catch(() => {})));
+  if (timer !== null) timer = setTimeout(tick, 1000);
+}
+$("play").onclick = () => {
+  if (timer !== null) { pause(); return; }
+  $("play").textContent = "暂停";
+  timer = setTimeout(tick, 1000);
+};
 let selection = 0;
 async function selectTask(keepTrajectory = false) {
+  pause();
   const current = ++selection;
   const id = $("task").value;
   $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
@@ -355,9 +370,9 @@ populateTasks(Object.keys(tasks), id => rl ? `${id} · ${tasks[id].instruction}`
   `${id} · ${tasks[id].instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`);
 $("task").onchange = () => selectTask();
 $("rollout-trajectory").onchange = () => selectTask(true);
-$("step").onchange = render;
-$("previous").onclick = () => { $("step").selectedIndex--; render(); };
-$("next").onclick = () => { $("step").selectedIndex++; render(); };
+$("step").onchange = () => { pause(); render(); };
+$("previous").onclick = () => { pause(); $("step").selectedIndex--; render(); };
+$("next").onclick = () => { pause(); $("step").selectedIndex++; render(); };
 $("clear").onclick = () => { delete annotations[$("task").value]; paintBox(); };
 $("download").onclick = () => {
   const link = element("a");

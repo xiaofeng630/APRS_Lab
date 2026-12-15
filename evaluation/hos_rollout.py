@@ -10,19 +10,18 @@ from random import Random
 import re
 from shutil import copyfile
 from statistics import mean
+from time import monotonic
 
 import cv2
 import numpy as np
 from PIL import Image
 
-from camera.hikvision import Observation
 from configs.paths import LEGACY_RAW_ROOT
 from data_builder.aprs_visibility import EPS, box_angles, box_mask, fit_pose, frame_margin, frustum_planes, visible_fraction
 from data_builder.hos_fov_pilot import CAMERAS, ERP_SIZE, file_hash, read_jsonl
 from data_builder.teacher import lock_directory
 from evaluation.dog_rollout import read_json
-from memory.egosphere import EgoSphere
-from memory.projection import erp_to_perspective
+from evaluation.replay_frames import Frames, pixel_hash
 from models.inference import check_service, infer_action
 from models.prompts import SYSTEM
 from tools.aprs_annotator.session import atomic_write, write_json
@@ -58,24 +57,18 @@ def load_tasks(root, limit):
     return {name: tasks[name] for name in names}
 
 
-def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=False, folder=None):
+def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=False, folder=None, record=None):
     if folder is not None:
         folder.mkdir(parents=True, exist_ok=True)
-    hfov, vfov, size = camera
-    memory = EgoSphere(*ERP_SIZE, center_on_initial_pan=True)
-    doc = {"task_id": name, "observations": [], "steps": []}
+    frames = Frames(panorama, camera, ERP_SIZE, numbered)
+    doc = record if record is not None else {}
+    doc.update(task_id=name, observations=[], steps=[])
     yaw, pitch = task["initial_pose_deg"]
 
     def capture(yaw, pitch):
         index = len(doc["observations"])
-        rgb, _, _ = erp_to_perspective(panorama, yaw, pitch, *size, hfov, vfov)
-        previous = memory.mask
-        _, footprint = memory.update(Observation(rgb, yaw, pitch, 1.0, hfov, vfov, *size, "", index))
-        ego = memory.render_numbered() if numbered else memory.render()
-        observation = {
-            "yaw": yaw, "pitch": pitch, "coverage": memory.coverage,
-            "view_pixels": int(footprint.sum()), "repeat_pixels": int((previous & footprint).sum()),
-        }
+        rgb, ego, observation = frames.capture(yaw, pitch)
+        observation.update(rgb_sha256=pixel_hash(rgb), egosphere_sha256=pixel_hash(ego))
         if folder is not None:
             for kind, pixels in (("rgb", rgb), ("egosphere", ego)):
                 path = folder / f"{index:02d}_{kind}.png"
@@ -91,6 +84,10 @@ def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=Fals
         step = {
             "observation_index": index, "result_observation_index": index, "action": None,
             "raw_response": reply.diagnostics.get("content") or reply.raw_response,
+            "model_raw_response": reply.raw_response,
+            "diagnostics": reply.diagnostics,
+            "pose_before_deg": [yaw, pitch], "pose_after_deg": [yaw, pitch],
+            "parsed_action": reply.diagnostics.get("parsed_action"), "executed_action": None,
             "finish_reason": reply.diagnostics.get("finish_reason"),
             "inference_seconds": reply.elapsed_seconds, "usage": reply.usage,
         }
@@ -104,11 +101,16 @@ def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=Fals
             break
         action = reply.action
         step["action"] = {"action": action.action}
+        step["parsed_action"] = {"action": action.action, "delta_theta": action.delta_theta,
+                                 "delta_phi": action.delta_phi}
+        step["executed_action"] = {"action": action.action}
         if action.action == "stop":
             reason = "model_stop"
             break
         step["action"].update(delta_theta=action.delta_theta, delta_phi=action.delta_phi)
+        step["executed_action"] = dict(step["action"])
         yaw, pitch = action.target_pan, action.target_tilt
+        step["pose_after_deg"] = [yaw, pitch]
         rgb, ego = capture(yaw, pitch)
         step["result_observation_index"] = index + 1
 
@@ -117,18 +119,35 @@ def track_loop(output, name, task, panorama, max_steps, *, camera, numbered=Fals
 
 
 def run_track(output, model, name, task, panorama, max_steps, request, *, camera=None, numbered=False,
-              attempt_dir=None):
+              attempt_dir=None, save_images=True):
     folder = attempt_dir or output / model / name
+    folder.mkdir(parents=True, exist_ok=True)
+    record = {}
     track = track_loop(output, name, task, panorama, max_steps, camera=camera or CAMERAS[VIEWS[model]],
-                       numbered=numbered, folder=folder)
+                       numbered=numbered, folder=folder if save_images else None, record=record)
     pending = next(track)
     while True:
         rgb, ego, instruction, yaw, pitch = pending
-        reply = request(rgb, ego, instruction, pan=yaw, tilt=pitch)
+        request_started = monotonic()
+        try:
+            reply = request(rgb, ego, instruction, pan=yaw, tilt=pitch)
+        except Exception as error:
+            record.update(end_reason="task_error", exception=f"{type(error).__name__}: {error}",
+                          exception_inference_seconds=monotonic() - request_started)
+            if not save_images:
+                for i, obs in enumerate(record["observations"]):
+                    for kind in ("rgb", "egosphere"):
+                        obs[kind] = (folder / f"{i:02d}_{kind}.png").relative_to(output).as_posix()
+            write_json(folder / "partial_trajectory.json", record)
+            raise
         try:
             pending = track.send(reply)
         except StopIteration as finished:
             doc = finished.value
+            if not save_images:
+                for i, obs in enumerate(doc["observations"]):
+                    for kind in ("rgb", "egosphere"):
+                        obs[kind] = (folder / f"{i:02d}_{kind}.png").relative_to(output).as_posix()
             write_json(folder / "trajectory.json", doc)
             return doc
 
