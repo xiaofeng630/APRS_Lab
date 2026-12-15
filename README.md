@@ -1447,3 +1447,16 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES="" \
 
 产物保存在独立的 `outputs/analysis/APRS_SFT_scaling_v1_v2_v3/`，入口为 `REPORT.md` 和
 `MEETING_NOTES.md`；逐任务统计和源文件指纹只保存在本地。旧阶段报告不受影响。
+
+### SmallFOV 固定 Test400
+
+`python -m data_builder.aprs_small_fov_test_expand` 从既有 Test200 独立复制，
+从同一官方 Test 几何合格清单中排除原任务及等价重复，再以种子42简单无放回新增200条。
+输出默认位于 `/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400`，已有目录会拒绝覆盖。
+构建只做 CPU 数据检查；原200条完整记录及初始姿态不变，同时检查 Train_v1/v2/v3 泄漏。
+数据集内 `REPORT.md`、`construction/validation.json`、`SHA256SUMS.json` 保存构建和校验证据。
+
+后续闭环使用 `evaluation.aprs_test benchmark --dataset <Test400> --task-list <Test400>/subsets/all_400.json`
+并指定独立 `--output` 以及各模型的 `--model`、服务地址等参数。
+`subsets/original_200.json` 和 `subsets/additional_200.json` 可用于分子集评测，
+`task_sources.json` 可用于合并评测后按来源统计。构建本身不启动模型或评测。

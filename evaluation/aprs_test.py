@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 from collections import Counter
@@ -177,7 +178,8 @@ def load_full_selection(dataset):
     """Read the released SmallFOV split and verify its frozen task and panorama inventory."""
     path = dataset / "tasks/test.json"
     metadata = read_json(dataset / "metadata.json")
-    expected = {"dataset": "APRS_Test_SmallFOV", "schema_version": 1, "official_split": "test",
+    expected = {"dataset": ("APRS_Test_SmallFOV_400" if metadata.get("dataset") == "APRS_Test_SmallFOV_400"
+                            else "APRS_Test_SmallFOV"), "schema_version": 1, "official_split": "test",
                 "camera": CAMERA_METADATA, "step_deg": STEP, "minimum_visibility": STOP_THRESHOLD,
                 "samples_per_erp_box_axis": SAMPLES}
     if any(metadata[key] != value for key, value in expected.items()):
@@ -210,7 +212,18 @@ def load_full_selection(dataset):
             raise ValueError(f"SmallFOV 全景尺寸与官方记录不一致：{name}")
         tasks[name] = {"official": row, "small_fov_reachable": True}
     counts = Counter(task["official"]["Category"] for task in tasks.values())
-    if counts != FULL_COUNTS or len(sizes) != 1127:
+    if metadata["dataset"] == "APRS_Test_SmallFOV_400":
+        sampling = read_json(dataset / "sampling.json")
+        if (len(tasks) != 400 or sampling["task_ids"] != list(tasks)
+                or sampling["sample_size"] != 400 or sampling["seed"] != 42):
+            raise ValueError("Test400 任务数或冻结抽样清单不一致")
+        fingerprint = {name: file_hash(dataset / name)
+                       for name in ("tasks/test.json", "tasks/excluded.json", "sampling.json")}
+        fingerprint.update({f"panoramas/{name}": digest for name, digest in hashes.items()})
+        digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if digest != metadata["dataset_sha256"]:
+            raise ValueError("Test400 发布指纹不一致")
+    elif counts != FULL_COUNTS or len(sizes) != 1127:
         raise ValueError(f"预期 1,448 条入选任务和 1,127 张全景，实际 {dict(counts)}，{len(sizes)} 张全景")
     return {
         "signature": {"test_sha256": metadata["official_test_sha256"], "selection_sha256": file_hash(path)},
@@ -906,7 +919,8 @@ def main():
                 verify_model(model, config)
                 check_training_overlap(model, catalog["tasks"])
                 print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 EXP008 本地模型")
-                print(json.dumps(FULL_COUNTS, ensure_ascii=False))
+                print(json.dumps(Counter(t["official"]["Category"] for t in catalog["tasks"].values()),
+                                 ensure_ascii=False))
                 return
             if args.mode == BENCHMARK:
                 names = read_json(args.task_list)
