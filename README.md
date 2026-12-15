@@ -741,6 +741,23 @@ env -u PYTORCH_CUDA_ALLOC_CONF PYTORCH_ALLOC_CONF=expandable_segments:True CUDA_
 核对报告后保留旧 V3 快照，再将新副本改名为 V3；切勿覆盖 V1/V2。
 内部标注协议版本仍保留原标识，目录改名不改变数据协议。
 
+构建独立 v4 快照时，显式指定元数据版本，并同时保护 Test400 和原有验证/测试集：
+
+```bash
+python -m data_builder.aprs_small_fov_sft \
+  --baseline /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v3 \
+  --output /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v4 \
+  --output-version v4 \
+  --holdout /home/xiaofeng/datasets/APRS/APRS_RL_SmallFOV val \
+  --holdout /home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV test \
+  --holdout /home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_200 test \
+  --holdout /home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400 test
+```
+
+报告包含平均、最短、最长轨迹步数（含最终 STOP）。迁移后将训练的 `dataset_dir` 和
+`media_dir` 指向解压目录，数据注册名仍为 `aprs_small_fov_v1`。EXP008/EXP011/EXP012
+启动入口会检查各自冻结的数据版本；后续训练 v4 时需配置对应的新实验，不能直接替换旧实验的数据目录。
+
 ### EXP011 · APRS SmallFOV 增量 SFT
 
 EXP011 使用 Train_v2 的 168 张全景、170 条搜索轨迹和 922 条单步样本。以 EXP008 的 490 条样本为对照，

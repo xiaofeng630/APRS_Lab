@@ -174,6 +174,7 @@ def statistics(rows):
         "actions": {key: {"count": actions[key], "percent": 100 * actions[key] / len(rows) if rows else 0}
                     for key in ("move", "stop")},
         "mean_trajectory_steps": len(rows) / len(lengths) if lengths else 0,
+        "min_trajectory_steps": min(lengths.values(), default=0),
         "max_trajectory_steps": max(lengths.values(), default=0),
     }
 
@@ -255,7 +256,7 @@ def scan(annotations, dataset, official_rows, old_index, old_scenes, holdouts):
     return rows, images, index, audit
 
 
-def build(dataset, annotations, baseline, output, holdout_roots):
+def build(dataset, annotations, baseline, output, holdout_roots, output_version="v3"):
     if output.exists() or output.is_symlink():
         raise FileExistsError(output)
     train = dataset / "data/train.parquet"
@@ -281,13 +282,12 @@ def build(dataset, annotations, baseline, output, holdout_roots):
         new_rows, new_images, new_index, audit = scan(
             annotations, dataset, official_rows, old_index, old_scenes, holdouts)
         publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_images, new_index,
-                audit, holdout_audit, train_digest, annotations.name)
+                audit, holdout_audit, train_digest, annotations.name, output_version)
 
 
 def publish(baseline, output, old_meta, old_bytes, old_rows, new_rows, new_images, new_index,
-            audit, holdouts, train_digest, annotation_name):
+            audit, holdouts, train_digest, annotation_name, output_version="v3"):
     baseline_version = old_meta["version"]
-    output_version = "v3"
     with TemporaryDirectory(dir=output.parent, prefix=f".{output.name}-") as temp:
         stage = Path(temp) / output.name
         stage.mkdir()
@@ -388,6 +388,7 @@ def main():
     parser.add_argument("--annotations", type=Path, default=ANNOTATIONS)
     parser.add_argument("--baseline", type=Path, default=BASELINE)
     parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--output-version", default="v3", help="Snapshot version written to metadata (e.g. v4).")
     parser.add_argument("--holdout", nargs=2, action="append", metavar=("ROOT", "SPLIT"),
                         help="Holdout with tasks/<split>.json. Repeat to specify all protected local splits.")
     args = parser.parse_args()
@@ -399,7 +400,7 @@ def main():
     inputs = [dataset, annotations, baseline, *(root for root, _ in holdouts)]
     if any(source.is_relative_to(output) or output.is_relative_to(source) for source in inputs):
         parser.error("The output directory must be separate from all inputs")
-    build(dataset, annotations, baseline, output, holdouts)
+    build(dataset, annotations, baseline, output, holdouts, args.output_version)
 
 
 if __name__ == "__main__":
