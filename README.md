@@ -1518,3 +1518,10 @@ CPU 回归入口：`python -m evaluation.aprs_replay validate --directories <Tes
 存储估算入口：`python -m tools.estimate_aprs_storage`；按现存600条JSON扩展新字段、保留attempt与最终两份记录，
 考虑4KiB文件/目录分配块，外推三个400任务运行；不含已有模型及Test400数据，不含无限失败重试。
 本次验证和估算产物位于 `outputs/analysis/lightweight_replay_validation/`。
+
+Test400 可用 `APRS_CONCURRENCY=4 bash tools/aprs_test400.sh serve EXP008` 将服务序列上限设为4，
+并用 `APRS_CONCURRENCY=4 bash tools/aprs_test400.sh evaluate EXP008` 将客户端任务并发设为4；
+默认仍为2。服务端和客户端须分别配置，修改服务序列上限需要先停止原服务再启动。
+建议先用固定20条任务，在独立输出目录比较2和4并发的总耗时、推理耗时、错误/超时与显存峰值，
+再固定三个模型的正式并发。benchmark 将并发写入manifest，不允许在原正式目录中直接改并发续跑。
+服务显存预算保持0.82；nvidia-smi显示的是已分配显存，不能仅凭剩余显存判断批量预填充峰值是否安全。

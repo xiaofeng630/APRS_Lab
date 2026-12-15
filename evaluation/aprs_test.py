@@ -902,7 +902,7 @@ def main():
     parser.add_argument("--save-images", action="store_true", help="调试：保存过程图片和全景副本")
     parser.add_argument("--timeout", type=float, default=120)
     parser.add_argument("--concurrency", type=int, default=1,
-                        help="同时运行的搜索任务数，cloud 支持 1 至 8，其余批量模式支持 1 至 2")
+                        help="同时运行的搜索任务数，cloud 支持 1 至 8，其余批量模式支持 1 至 4")
     parser.add_argument("--task-list", type=Path, help="benchmark 的 JSON 任务 ID 清单")
     parser.add_argument("--check-only", action="store_true", help="离线校验数据和评测清单，EXP008 另校验本地模型文件")
     args = parser.parse_args()
@@ -921,7 +921,7 @@ def main():
         parser.error("cloud 需要独立的 --output、--served-model，并支持 --limit 5 或 200")
     if mac and args.limit == 5:
         parser.error("--limit 5 仅适用于 cloud")
-    if not 1 <= args.concurrency <= (8 if cloud else 2 if full else 1):
+    if not 1 <= args.concurrency <= (8 if cloud else 4 if full else 1):
         parser.error("并发数超出当前评测模式支持的范围")
     if args.mode == BENCHMARK:
         if not args.output or not args.task_list:
