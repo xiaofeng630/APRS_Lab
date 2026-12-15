@@ -7,7 +7,7 @@ experiment="${2:?experiment required}"
 case "$experiment" in EXP008|EXP011|EXP012) ;; *) echo 'unknown experiment' >&2; exit 2 ;; esac
 shift 2
 concurrency="${APRS_CONCURRENCY:-2}"
-case "$concurrency" in 1|2|3|4) ;; *) echo 'APRS_CONCURRENCY must be 1..4' >&2; exit 2 ;; esac
+case "$concurrency" in 1|2|3|4|5|6|7|8|9|10) ;; *) echo 'APRS_CONCURRENCY must be 1..10' >&2; exit 2 ;; esac
 case "$experiment" in EXP008) replay_port=8780 ;; EXP011) replay_port=8781 ;; EXP012) replay_port=8782 ;; esac
 python_bin=/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python
 dataset=/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400

@@ -1507,7 +1507,7 @@ bash tools/aprs_test400.sh stats EXP011
 bash tools/aprs_test400.sh stats EXP012
 ```
 
-包装脚本固定 SmallFOV 协议、Test400 任务顺序、温度0、top-p1、64生成token、20决策和并发2；
+包装脚本固定 SmallFOV 协议、Test400 任务顺序、温度0、top-p1、64生成token、20决策，默认并发2；
 三个 Adapter 使用各自服务别名，启动评测前核对服务基座/Adapter 路径与权重文件指纹。
 完整底层命令见 `tools/aprs_test400.sh`；结果分别写入
 `outputs/evaluation/aprs-test/EXP008_smallfov_test400_lightweight`（另两模型替换实验号）。
@@ -1525,3 +1525,25 @@ Test400 可用 `APRS_CONCURRENCY=4 bash tools/aprs_test400.sh serve EXP008` 将�
 建议先用固定20条任务，在独立输出目录比较2和4并发的总耗时、推理耗时、错误/超时与显存峰值，
 再固定三个模型的正式并发。benchmark 将并发写入manifest，不允许在原正式目录中直接改并发续跑。
 服务显存预算保持0.82；nvidia-smi显示的是已分配显存，不能仅凭剩余显存判断批量预填充峰值是否安全。
+
+### 固定服务上限10的并发梯度测速
+
+`APRS_CONCURRENCY` 支持1至10；默认仍为2。为比较客户端2/4/6/8/10并发，
+先停止原模型服务，再用 `APRS_CONCURRENCY=10 bash tools/aprs_test400.sh serve EXP008` 启动同一服务。
+保持服务、Adapter、BF16、图像预算及0.82显存预算固定，不在档位之间重启。
+
+```bash
+PYTHONPATH=.deps OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 CUDA_VISIBLE_DEVICES='' \
+  ~/miniconda3/envs/qwen_vl/bin/python -m tools.aprs_concurrency_sweep \
+  --output outputs/analysis/test400_concurrency/sweep_NEW_TIMESTAMP
+```
+
+工具校验冻结all_400前20条、服务Adapter身份和上限10，独立预热2条后顺序测试。
+各档使用新目录、精确进程墙钟计时与1秒GPU/CPU/服务请求采样，不能在既有档位目录续跑测速。
+results.json/csv、REPORT.md、recommendation.json 保存汇总；逐档保留模型原始动作、请求耗时、
+完成与提示token计数、API重试和GPU采样；服务启动日志应单独保存在同一测速根目录。
+
+重点比较端到端决策吞吐、输出token吞吐、总耗时和请求延迟。单请求延迟通常随并发升高，
+不能以“单步时间不再变化”作为唯一极限判据。闭环动作可能变化，实际决策数/token数需同时列出；
+20任务在高并发下有明显尾部效应，本测试只能确定当前配置和样本的最佳观察档位，不能证明硬件绝对上限。
+新测试根目录与之前EXP008_c2_probe20、EXP008_c4_probe20独立；没有改写历史结果。
