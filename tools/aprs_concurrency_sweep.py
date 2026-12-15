@@ -326,16 +326,18 @@ def main():
     parser.add_argument(
         "--task-list",
         type=Path,
-        default=ROOT / "outputs/analysis/test400_concurrency/tasks20.json",
+        default=None,
     )
     args = parser.parse_args()
-    root, source = args.output.resolve(), args.task_list.resolve()
+    frozen_tasks = Path("/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400/subsets/all_400.json")
+    root = args.output.resolve()
+    source = args.task_list.resolve() if args.task_list else frozen_tasks
     root.mkdir(parents=True, exist_ok=True)
     if (root / "sweep_plan.json").exists():
         raise FileExistsError(
             "Use a new sweep directory; timed results cannot be resumed"
         )
-    names = read(source)
+    names = read(source) if args.task_list else read(source)[:20]
     all_names = read(
         Path("/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400/subsets/all_400.json")
     )

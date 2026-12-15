@@ -6,13 +6,13 @@ operation="${1:?usage: aprs_test400.sh serve|evaluate|replay|stats EXP008|EXP011
 experiment="${2:?experiment required}"
 case "$experiment" in EXP008|EXP011|EXP012) ;; *) echo 'unknown experiment' >&2; exit 2 ;; esac
 shift 2
-concurrency="${APRS_CONCURRENCY:-2}"
+concurrency="${APRS_CONCURRENCY:-8}"
 case "$concurrency" in 1|2|3|4|5|6|7|8|9|10) ;; *) echo 'APRS_CONCURRENCY must be 1..10' >&2; exit 2 ;; esac
 case "$experiment" in EXP008) replay_port=8780 ;; EXP011) replay_port=8781 ;; EXP012) replay_port=8782 ;; esac
 python_bin=/home/xiaofeng/miniconda3/envs/qwen_vl/bin/python
 dataset=/home/xiaofeng/datasets/APRS/APRS_Test_SmallFOV_400
 model="$PWD/outputs/deployment/Test400_models/$experiment"
-output="$PWD/outputs/evaluation/aprs-test/${experiment}_smallfov_test400_lightweight"
+output="$PWD/outputs/evaluation/aprs-test/${experiment}_smallfov_test400_c${concurrency}_lightweight"
 alias="aprs-${experiment,,}"
 export PYTHONDONTWRITEBYTECODE=1
 case "$operation" in
