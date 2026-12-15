@@ -6,6 +6,7 @@ import os
 import runpy
 import sys
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -24,6 +25,46 @@ from training.runtime import (
 
 
 class SmallFOVTrainingTests(unittest.TestCase):
+    def test_exp013_fresh_run_archives_prior_outputs_without_loading_a_model(self):
+        from training.exp001 import run_formal
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "EXP013"
+            config = {"output_dir": str(root)}
+            for previous in ("failed", "completed"):
+                with self.subTest(previous=previous):
+                    root.mkdir(exist_ok=True)
+                    (root / "previous.txt").write_text(previous)
+                    (root / "final_adapter").mkdir()
+                    (root / "final_adapter" / "retained.txt").write_text(previous)
+                    with (patch("training.exp001.signal.signal"),
+                          patch("training.exp001.update_registry"),
+                          patch("training.exp001.version", return_value="test"),
+                          patch("training.exp001.capture_log", return_value=nullcontext()),
+                          patch("training.exp001.model_record", side_effect=RuntimeError("CPU probe")),
+                          patch("training.exp001.traceback.print_exc"), patch("builtins.print"),
+                          self.assertRaisesRegex(RuntimeError, "CPU probe")):
+                        run_formal(config, None, None, None, experiment_id="EXP013")
+                    archived = list((root.parent / "archive").glob("EXP013-*"))
+                    self.assertEqual(len(archived), 1 if previous == "failed" else 2)
+                    self.assertTrue(any((path / "final_adapter/retained.txt").read_text() == previous
+                                        for path in archived))
+                    self.assertFalse((root / "previous.txt").exists())
+                    self.assertFalse((root / "final_adapter").exists())
+                    self.assertEqual(json.loads((root / "metadata.json").read_text())["experiment_id"], "EXP013")
+
+    def test_exp013_resume_does_not_archive_or_replace_outputs(self):
+        from training.exp001 import run_formal
+
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary) / "EXP013"
+            (root / "final_adapter").mkdir(parents=True)
+            with (patch("training.exp001.signal.signal"),
+                  self.assertRaisesRegex(ValueError, "already has a final adapter")):
+                run_formal({"output_dir": str(root)}, Path("unused"), None, None, experiment_id="EXP013")
+            self.assertTrue((root / "final_adapter").exists())
+            self.assertFalse((root.parent / "archive").exists())
+
     def test_lora_entry_sets_allocator_before_launch_and_preserves_overrides(self):
         for env in ({}, {"PYTORCH_ALLOC_CONF": "backend:cudaMallocAsync"},
                     {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}):

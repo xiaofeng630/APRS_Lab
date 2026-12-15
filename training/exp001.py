@@ -8,7 +8,7 @@ import subprocess
 import sys
 import traceback
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from fcntl import LOCK_EX, LOCK_NB, flock
 from hashlib import file_digest
 from hashlib import sha256 as new_sha256
@@ -52,7 +52,7 @@ def write_json(path, value):
 
 
 def timestamp():
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def dataset_manifest(directory, *, experiment_id=EXPERIMENT_ID):
@@ -299,7 +299,14 @@ def run_formal(config, resume, checks, train, *, experiment_id=EXPERIMENT_ID):
                 raise ValueError(f"{experiment_id} needs an incomplete run of the same experiment to resume.")
         else:
             if root.exists():
-                raise FileExistsError(f"{experiment_id} already exists. Supply --resume with its complete checkpoint: {root}")
+                if experiment_id != "EXP013":
+                    raise FileExistsError(f"{experiment_id} already exists. Supply --resume with its complete checkpoint: {root}")
+                archives = root.parent / "archive"
+                archives.mkdir(exist_ok=True)
+                stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
+                archived = archives / f"{root.name}-{stamp}"
+                root.rename(archived)
+                print(f"{experiment_id}: previous output archived to {archived}; starting from the base.", flush=True)
             root.mkdir()
             for name in ("logs", "checkpoints", "metrics", "evaluation"):
                 (root / name).mkdir()
