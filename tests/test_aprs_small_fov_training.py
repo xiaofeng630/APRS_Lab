@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import runpy
 import sys
 import unittest
 from pathlib import Path
@@ -23,6 +24,19 @@ from training.runtime import (
 
 
 class SmallFOVTrainingTests(unittest.TestCase):
+    def test_lora_entry_sets_allocator_before_launch_and_preserves_overrides(self):
+        for env in ({}, {"PYTORCH_ALLOC_CONF": "backend:cudaMallocAsync"},
+                    {"PYTORCH_CUDA_ALLOC_CONF": "max_split_size_mb:128"}):
+            observed = []
+            with (self.subTest(env=env), patch.dict(os.environ, env, clear=True),
+                  patch("training.training_common.run_training",
+                        side_effect=lambda *args, captured=observed, **kwargs: captured.append(dict(os.environ)))):
+                runpy.run_module("training.train_lora", run_name="__main__")
+            self.assertEqual(len(observed), 1)
+            actual = {key: observed[0][key] for key in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF")
+                      if key in observed[0]}
+            self.assertEqual(actual, env or {"PYTORCH_ALLOC_CONF": "expandable_segments:True"})
+
     def test_v2_inherits_v1_and_overrides_are_scoped(self):
         with patch.dict(os.environ, {"APRS_SMALL_FOV_MODEL_PATH": "", "APRS_SMALL_FOV_DATASET_PATH": ""}):
             v1 = load_config(APRS_SMALL_FOV_CONFIG)
