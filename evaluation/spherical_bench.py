@@ -1,4 +1,4 @@
-"""Run the local Qwen3-VL-4B-Instruct base on APRS_Spherical_Bench_v1."""
+"""Evaluate local Qwen3-VL or remote Qwen4-Max on APRS_Spherical_Bench_v1."""
 import argparse
 import json
 import math
@@ -23,6 +23,8 @@ from models.inference import IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, training_image
 MODEL = Path('/home/xiaofeng/models/Qwen3-VL-4B-Instruct')
 BENCH = ROOT / 'datasets/APRS_Spherical_Bench_v1'
 MAX_TOKENS = 64
+JSON_MAX_TOKENS = 128
+JSON_RESPONSE = {"type": "json_object"}
 RELATIVE = TASKS[2]
 
 
@@ -121,12 +123,17 @@ def input_parts(sample, root):
     return parts
 
 
-def load_remote(client, key):
+def load_remote(client, key, *, json_mode=False):
     import numpy as np
     from openai import APIConnectionError, APIStatusError
 
     from data_builder.token_plan import MODEL, error_kind
     from models.client import _image_part, _redact
+
+    options = {'temperature': 0, 'max_tokens': JSON_MAX_TOKENS if json_mode else MAX_TOKENS,
+               'extra_body': {'enable_thinking': False}}
+    if json_mode:
+        options['response_format'] = JSON_RESPONSE
 
     def request(sample, root):
         content = [part if part['type'] == 'text' else _image_part(np.asarray(part['image']))
@@ -135,7 +142,7 @@ def load_remote(client, key):
             try:
                 reply = client.chat.completions.create(
                     model=MODEL, messages=[{'role': 'user', 'content': content}],
-                    temperature=0, max_tokens=MAX_TOKENS, extra_body={'enable_thinking': False})
+                    **options)
                 if reply.model != MODEL or len(reply.choices) != 1:
                     raise RuntimeError('Unexpected model or response choice count from Token Plan')
                 return _redact(reply.choices[0].message.content or '', key)
@@ -269,8 +276,35 @@ def save_result_table(output, results, model_name="Qwen3-VL-4B-Instruct Base"):
     temporary.replace(path)
 
 
+def json_smoke_samples(samples, previous_dir, rng):
+    """Draw two failures per task, preferring one per format where possible."""
+    previous = {p.stem: json.loads(p.read_text()) for p in (previous_dir / 'samples').glob('*.json')}
+    if set(previous) != {sample['id'] for sample in samples}:
+        raise ValueError('JSON smoke selection requires the completed previous Qwen4-Max run')
+    smoke = []
+    for task in TASKS:
+        failures = [s for s in samples if s['task'] == task and not previous[s['id']]['score']['valid_count']]
+        if len(failures) < 2:
+            raise ValueError(f'Fewer than two previously invalid outputs for {task}')
+        for variant in ('pt', '2d'):
+            pool = [s for s in failures if s['variant'] == variant] or failures
+            chosen = rng.choice(pool)
+            smoke.append(chosen)
+            failures.remove(chosen)
+    remaining = [s for s in samples if not previous[s['id']]['score']['valid_count'] and s not in smoke]
+    return smoke + rng.sample(remaining, 2)
+
+
+def complete_json_object(raw):
+    try:
+        return isinstance(json.loads(raw), dict)
+    except ValueError:
+        return False
+
+
 def run(args):
-    remote = args.backend == 'qwen4-max'
+    json_mode = args.backend == 'qwen4-max-json'
+    remote = args.backend != 'local'
     root, output = args.dataset.resolve(), args.output.resolve()
     if output.is_relative_to(root):
         raise ValueError('Results must be written outside the dataset')
@@ -278,12 +312,18 @@ def run(args):
     rng = random.Random(42)
     smoke = [s for task in TASKS for s in rng.sample(
         [x for x in samples if x['task'] == task and x['variant'] == 'pt'], 2)]
+    if json_mode:
+        if any('json' not in s['question'].lower() for s in samples):
+            raise ValueError('Every question must contain the JSON keyword')
+        smoke = json_smoke_samples(samples, args.previous, random.Random(42))
     smoke_ids = {s['id'] for s in smoke}
     if remote:
         from data_builder.token_plan import BASE_URL, MODEL as REMOTE_MODEL, prompt_key, token_plan_client
         config = dict(model=REMOTE_MODEL, endpoint=BASE_URL, dataset=str(root), files=hashes,
                       max_new_tokens=MAX_TOKENS, temperature=0, enable_thinking=False,
                       image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS], smoke_ids=sorted(smoke_ids))
+        if json_mode:
+            config.update(max_new_tokens=JSON_MAX_TOKENS, response_format=JSON_RESPONSE)
     else:
         import torch
         import transformers
@@ -316,7 +356,7 @@ def run(args):
                     print(f'{config["model"]}. Resume: {len(results)}/300', flush=True)
                     if remote:
                         key = os.environ.get('DASHSCOPE_API_KEY') or prompt_key()
-                        infer = load_remote(token_plan_client(key, 90), key)
+                        infer = load_remote(token_plan_client(key, 90), key, json_mode=json_mode)
                     else:
                         infer = load_model(device, args.threads)
                 print(f'Running {len(batch)} samples from {batch[0]["id"]}', flush=True)
@@ -334,19 +374,24 @@ def run(args):
             if phase_index == 0 and not (output / 'smoke.json').exists():
                 subset = {key: results[key] for key in sorted(smoke_ids)}
                 report = summarize(subset)
-                report['expected'] = 8
+                report['expected'] = len(smoke)
                 for sample in smoke:
-                    expected = evaluate(sample, json.dumps(sample['label']))
+                    expected = evaluate(sample, json.dumps(sample.get('xy_label', sample['label'])))
                     saved = subset[sample['id']]
                     replay = evaluate(sample, saved['raw_output'])
                     if (expected['score']['acc_at_5'] != 1 or not saved['raw_output'].strip()
                             or any(saved[k] != v for k, v in replay.items())):
                         raise RuntimeError(f"Smoke pipeline check failed for {sample['id']}")
                 report['scorable_count'] = sum(row['score']['valid_count'] for row in subset.values())
+                if json_mode:
+                    report['complete_json_count'] = sum(
+                        complete_json_object(row['raw_output']) for row in subset.values())
+                    if report['complete_json_count'] != len(smoke):
+                        raise RuntimeError('JSON smoke failed: an API response was not a complete JSON object')
                 if not report['scorable_count']:
                     raise RuntimeError('Smoke produced no scorable output')
                 write_json(output / 'smoke.json', report)
-                print(f"Smoke passed: pipeline verified, {report['scorable_count']}/8 scorable model outputs.",
+                print(f"Smoke passed: pipeline verified, {report['scorable_count']}/{len(smoke)} scorable model outputs.",
                       flush=True)
         save_result_table(output, results, "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base")
 
@@ -354,14 +399,15 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset', type=Path, default=BENCH)
-    parser.add_argument('--backend', choices=('local', 'qwen4-max'), default='local')
+    parser.add_argument('--backend', choices=('local', 'qwen4-max', 'qwen4-max-json'), default='local')
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--previous', type=Path, default=OUTPUT / 'spherical_bench_v1/qwen4-max')
     parser.add_argument('--threads', type=positive_int, default=8)
     parser.add_argument('--batch-size', type=positive_int, default=8)
     parser.add_argument('--smoke-only', action='store_true')
     args = parser.parse_args()
     if args.output is None:
-        name = 'base4b' if args.backend == 'local' else 'qwen4-max'
+        name = 'base4b' if args.backend == 'local' else args.backend
         args.output = OUTPUT / 'spherical_bench_v1' / name
     run(args)
 

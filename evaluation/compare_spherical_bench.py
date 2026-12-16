@@ -5,7 +5,7 @@ from collections import Counter
 from pathlib import Path
 
 from evaluation import OUTPUT, write_json
-from evaluation.spherical_bench import RELATIVE, TASKS, evaluate, summarize
+from evaluation.spherical_bench import JSON_MAX_TOKENS, JSON_RESPONSE, RELATIVE, TASKS, evaluate, summarize
 
 TASK_NAMES = dict(zip(TASKS, ('点定位', '物体定位（初步）', '相对推理', '视角匹配')))
 METRICS = (
@@ -50,6 +50,19 @@ def fixed_outputs(rows, task, variant):
                 most_common=[dict(pt=list(pt), count=n, scorable=valid[pt]) for pt, n in top])
 
 
+def json_shapes(rows):
+    """Count the raw response shapes before any fence handling or scoring."""
+    counts = Counter()
+    for row in rows.values():
+        try:
+            value = json.loads(row['raw_output'])
+        except ValueError:
+            counts['not_raw_json'] += 1
+        else:
+            counts['objects' if isinstance(value, dict) else 'other_json_values'] += 1
+    return dict(counts)
+
+
 def example(row):
     return {k: row[k] for k in ('label', 'raw_output', 'prediction', 'prediction_pt', 'score')}
 
@@ -57,18 +70,24 @@ def example(row):
 def compare(base, remote):
     a, base_rows, base_metrics = load_run(base)
     b, remote_rows, remote_metrics = load_run(remote)
-    if (a['files'] != b['files'] or a['smoke_ids'] != b['smoke_ids']
-            or a['image_budget'] != b['image_budget'] or a['max_new_tokens'] != b['max_new_tokens']
+    json_mode = b.get('response_format') == JSON_RESPONSE
+    if (a['files'] != b['files'] or a['image_budget'] != b['image_budget']
             or base_rows.keys() != remote_rows.keys()):
-        raise ValueError('Runs have differing benchmark inputs or budgets')
+        raise ValueError('Runs have differing benchmark inputs or image budgets')
+    if json_mode:
+        if b['max_new_tokens'] != JSON_MAX_TOKENS or b['enable_thinking'] is not False:
+            raise ValueError('Unexpected settings for JSON-mode Qwen4-Max')
+    elif a['smoke_ids'] != b['smoke_ids'] or a['max_new_tokens'] != b['max_new_tokens']:
+        raise ValueError('Runs have differing smoke samples or output budgets')
     for sid, row in base_rows.items():
         for key in ('task', 'variant', 'images', 'question', 'label', 'start', 'source_id', 'xy_label'):
             if row.get(key) != remote_rows[sid].get(key):
                 raise ValueError(f'{sid} differs on {key}')
-    models = {'Base 4B': (base_rows, base_metrics), 'Qwen4-Max': (remote_rows, remote_metrics)}
+    remote_name = 'Qwen4-Max JSON' if json_mode else 'Qwen4-Max'
+    models = {'Base 4B': (base_rows, base_metrics), remote_name: (remote_rows, remote_metrics)}
     reports = {}
     for model, (rows, metrics) in models.items():
-        reports[model] = dict(metrics, fixed_outputs={
+        reports[model] = dict(metrics, raw_json_shapes=json_shapes(rows), fixed_outputs={
             group: fixed_outputs(rows, *group.split('/')) for group in metrics['groups']})
     cases = {}
     for task in TASKS:
@@ -76,7 +95,11 @@ def compare(base, remote):
         worst = max(candidates, key=lambda row: (not row['score']['valid_count'],
                           row['score']['mean_spherical_angular_error'] or 0))['id']
         cases[task] = dict(id=worst, base=example(base_rows[worst]), remote=example(remote_rows[worst]))
-    return dict(models=reports, examples=cases, records_per_model=300)
+    return dict(models=reports, examples=cases, records_per_model=300,
+                decode={name: {key: config[key] for key in
+                              ('max_new_tokens', 'response_format', 'enable_thinking', 'temperature', 'do_sample')
+                              if key in config}
+                        for name, config in [('Base 4B', a), (remote_name, b)]})
 
 
 def table_data(report):
@@ -115,14 +138,23 @@ def table_data(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=OUTPUT / 'spherical_bench_v1')
+    parser.add_argument('--json-mode', action='store_true')
     args = parser.parse_args()
-    report = compare(args.root / 'base4b', args.root / 'qwen4-max')
-    output = args.root / 'base4b_vs_qwen4_max'
+    remote_name = 'qwen4-max-json' if args.json_mode else 'qwen4-max'
+    report = compare(args.root / 'base4b', args.root / remote_name)
+    output = args.root / ('base4b_vs_qwen4_max_json' if args.json_mode else 'base4b_vs_qwen4_max')
     output.mkdir(exist_ok=True)
     write_json(output / 'summary.json', report)
-    lines = ['# APRS Spherical Bench v1 · Base 4B / Qwen4-Max', '',
-             '同一组 300 条样本。两模型均使用 64 个输出 token 的上限。误差统计使用有效输出，准确率将无效输出计作失败。物体定位仍为初步结果。', '',
+    remote_label = 'Qwen4-Max JSON' if args.json_mode else 'Qwen4-Max'
+    budget = 'Base 4B 上限 64 tokens。Qwen4-Max 使用 JSON 对象模式，上限 128 tokens。' if args.json_mode else '两模型均使用 64 个输出 token 的上限。'
+    lines = [f'# APRS Spherical Bench v1 · Base 4B / {remote_label}', '',
+             f'同一组 300 条样本。{budget}误差统计使用有效输出，准确率将无效输出计作失败。物体定位仍为初步结果。', '',
              '重复统计按数值坐标精确计数。直接 PT 和相对动作包含能提取但超出合法范围的数值，二维统计使用转换成功的 PT。']
+    if args.json_mode:
+        shapes = report['models'][remote_label]['raw_json_shapes']
+        lines += ['', f'Qwen4-Max 原始回复包含 {shapes.get("objects", 0)} 个 JSON 对象、'
+                  f'{shapes.get("other_json_values", 0)} 个其他 JSON 值和 '
+                  f'{shapes.get("not_raw_json", 0)} 条非原生 JSON 文本。']
     for title, columns, rows in table_data(report):
         lines += ['', f'## {title}', '', '| ' + ' | '.join(columns) + ' |',
                   '| ' + ' | '.join(['---'] * len(columns)) + ' |']
