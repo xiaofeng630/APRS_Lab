@@ -1,12 +1,67 @@
-<!doctype html><html lang="zh"><meta charset="utf-8"><title>APRS Action Reasoning Smoke v1</title>
-<style>body{font:16px system-ui;background:#151920;color:#eee;max-width:1500px;margin:24px auto}button,input{font:inherit;margin:6px}img{width:100%;background:black}pre{white-space:pre-wrap}table{border-collapse:collapse}td,th{padding:8px;border:1px solid #667}figure{margin:16px 0}summary{cursor:pointer}</style>
-<h1>APRS_Action_Reasoning_Smoke_v1</h1><button id="prev">上一组</button><input id="index" type="number" min="1" max="50" value="1"><button id="next">下一组</button><span id="pos"></span>
+<!doctype html>
+<html lang="zh"><meta charset="utf-8"><title>APRS Action Reasoning Smoke</title>
+<style>
+body{font:16px system-ui;background:#151920;color:#eee;max-width:1500px;margin:24px auto}
+button,input,select{font:inherit;margin:6px}img{width:100%;background:black}pre{white-space:pre-wrap}
+table{border-collapse:collapse}td,th{padding:8px;border:1px solid #667}figure{margin:16px 0}
+summary{cursor:pointer}.pair{display:grid;grid-template-columns:1fr 1fr;gap:12px}[hidden]{display:none!important}
+</style>
+<h1 id="title">APRS Action Reasoning Smoke</h1>
+<label>任务 <select id="task"><option value="">全部</option><option value="direction_selection">方向选择</option><option value="history_control">历史状态对照</option></select></label>
+<button id="prev">上一组</button><input id="index" type="number" min="1" value="1"><button id="next">下一组</button><span id="pos"></span>
+<section id="paired" hidden>
+<h2>历史状态对照：同全景、同坐标系、同当前姿态、同候选、同问题</h2>
+<label><input id="pairFov" type="checkbox">对照图显示候选视野</label><button id="mate">切换到另一历史状态</button>
+<div class="pair"><figure><figcaption>当前历史</figcaption><img id="pairA"></figure><figure><figcaption>对照历史</figcaption><img id="pairB"></figure></div>
+</section>
 <figure><figcaption>输入1：历史全景图（当前姿态与动作见下方文字）</figcaption><img id="plain"></figure>
 <figure><figcaption>输入2：相同历史，额外绘制候选视野；橙1 / 蓝2 / 紫3 / 绿4</figcaption><img id="fov"></figure>
-<pre id="prompt"></pre><details id="offline"><summary>离线标签检查：得分、掩码及历史轨迹（不属于模型输入）</summary><div id="scores"></div><img id="history"><div id="masks"></div><pre id="meta"></pre></details>
+<pre id="prompt"></pre>
+<details id="offline"><summary>离线标签检查：得分、掩码及历史轨迹（不属于模型输入）</summary><div id="scores"></div><img id="history"><div id="masks"></div><pre id="meta"></pre></details>
 <script>
-const $=id=>document.getElementById(id);let n=0,items=[];
-async function show(){n=(n+items.length)%items.length;const m=await(await fetch('/api/sample?index='+n)).json();$('index').value=n+1;$('pos').textContent=`${n+1}/${items.length} ${m.id}`;$('plain').src='/file/'+m.egosphere;$('fov').src='/file/'+m.candidate_fov;$('prompt').textContent=`当前绝对PT：${JSON.stringify(m.current_pose)}°；初始pan：${m.initial_yaw}°\n候选相对PT：${m.candidates.map(c=>`${c.option}: ${JSON.stringify(c.action)}°`).join('; ')}\n选择下一视野中新观测球面面积比例最大的动作，仅输出编号。`;
-$('scores').replaceChildren();const t=document.createElement('table');for(const values of [['选项','相对PT','新观测比例','新观测面积 sr'],...m.candidates.map(c=>[c.option,JSON.stringify(c.action),(c.new_fraction*100).toFixed(2)+'%',c.new_area_sr.toFixed(5)])]){const r=t.insertRow();values.forEach(v=>r.insertCell().textContent=v)}$('scores').append(t);$('history').src='/file/'+m.history_mask;$('masks').replaceChildren();m.candidates.forEach(c=>{const f=document.createElement('figure'),im=document.createElement('img'),cap=document.createElement('figcaption');cap.textContent='候选 '+c.option+' 完整视野掩码';im.src='/file/'+c.mask;f.append(cap,im);$('masks').append(f)});$('meta').textContent=JSON.stringify({answer:m.answer,winner_gap:m.winner_gap,minimum_pairwise_gap:m.minimum_pairwise_gap,source:m.source,poses:m.poses},null,2);$('offline').open=false}
-$('prev').onclick=()=>{n--;show()};$('next').onclick=()=>{n++;show()};$('index').onchange=()=>{n=Math.max(0,Math.min(items.length-1,Number($('index').value)-1));show()};fetch('/api/index').then(r=>r.json()).then(x=>{items=x;show()});
+const $=id=>document.getElementById(id);
+let n=0,items=[],list=[],current=null,mate=null;
+const image=path=>'/file/'+path;
+function pairImages(){
+  if(!mate)return;
+  const key=$('pairFov').checked?'candidate_fov':'egosphere';
+  $('pairA').src=image(current[key]);$('pairB').src=image(mate[key]);
+}
+async function show(){
+  if(!list.length){$('pos').textContent='没有匹配状态';return;}
+  n=(n+list.length)%list.length;
+  const index=list[n];
+  const m=await(await fetch('/api/sample?index='+index)).json();current=m;mate=null;
+  const name='APRS_Action_Reasoning_Smoke_v'+(m.dataset_version||1);
+  document.title=name;$('title').textContent=name;
+  $('task').parentElement.hidden=!m.dataset_version;
+  $('index').max=list.length;$('index').value=n+1;
+  $('pos').textContent=`${n+1}/${list.length} ${m.task||''} ${m.id}`;
+  $('plain').src=image(m.egosphere);$('fov').src=image(m.candidate_fov);
+  $('prompt').textContent=m.questions?`无标注版实际问题：\n${m.questions.plain}\n\n有标注版实际问题：\n${m.questions.candidate_fov}`:
+    `当前绝对PT：${JSON.stringify(m.current_pose)}°；初始pan：${m.initial_yaw}°\n候选相对PT：${m.candidates.map(c=>`${c.option}: ${JSON.stringify(c.action)}°`).join('; ')}\n选择下一视野中新观测球面面积比例最大的动作，仅输出编号。`;
+  $('paired').hidden=!m.mate_id;
+  if(m.mate_id){
+    const index=items.findIndex(s=>s.id===m.mate_id);
+    mate=await(await fetch('/api/sample?index='+index)).json();pairImages();
+  }
+  $('scores').replaceChildren();const t=document.createElement('table');
+  const values=[['选项','相对PT','新观测比例','新观测面积 sr'],...m.candidates.map(c=>[c.option,JSON.stringify(c.action),(c.new_fraction*100).toFixed(2)+'%',c.new_area_sr.toFixed(5)])];
+  for(const cells of values){const r=t.insertRow();cells.forEach(v=>r.insertCell().textContent=v);}
+  $('scores').append(t);$('history').src=image(m.history_mask);$('masks').replaceChildren();
+  m.candidates.forEach(c=>{
+    const f=document.createElement('figure'),im=document.createElement('img'),cap=document.createElement('figcaption');
+    cap.textContent='候选 '+c.option+' 完整视野掩码';im.src=image(c.mask);f.append(cap,im);$('masks').append(f);
+  });
+  $('meta').textContent=JSON.stringify({answer:m.answer,mate_answer:mate?.answer,winner_gap:m.winner_gap,
+    high_resolution_winner_gap:m.high_resolution_winner_gap,minimum_pairwise_gap:m.minimum_pairwise_gap,
+    source:m.source,poses:m.poses,pair_id:m.pair_id,context_id:m.context_id},null,2);
+  $('offline').open=false;
+}
+$('prev').onclick=()=>{n--;show();};$('next').onclick=()=>{n++;show();};
+$('index').onchange=()=>{n=Math.max(0,Math.min(list.length-1,Number($('index').value)-1));show();};
+$('task').onchange=()=>{list=items.map((_,i)=>i).filter(i=>!$('task').value||items[i].task===$('task').value);n=0;show();};
+$('pairFov').onchange=pairImages;
+$('mate').onclick=()=>{const id=current.mate_id;$('task').value='';list=items.map((_,i)=>i);n=items.findIndex(s=>s.id===id);show();};
+fetch('/api/index').then(r=>r.json()).then(x=>{items=x;list=items.map((_,i)=>i);show();});
 </script></html>
