@@ -17,9 +17,11 @@ APRS_SMALL_FOV_CONFIG = "aprs_small_fov_v1_lora"
 APRS_SMALL_FOV_V2_CONFIG = "aprs_small_fov_v2_lora"
 APRS_SMALL_FOV_V3_CONFIG = "aprs_small_fov_v3_lora"
 APRS_SMALL_FOV_V4_CONFIG = "aprs_small_fov_v4_lora"
+EXP015_CONFIG = "aprs_small_fov_exp015_lora"
 APRS_SMALL_FOV_EXPERIMENTS = {APRS_SMALL_FOV_CONFIG: "EXP008", APRS_SMALL_FOV_V2_CONFIG: "EXP011",
-                              APRS_SMALL_FOV_V3_CONFIG: "EXP012", APRS_SMALL_FOV_V4_CONFIG: "EXP013"}
-APRS_SMALL_FOV_DATASET_VERSIONS = {"EXP008": "v1", "EXP011": "v2", "EXP012": "v3", "EXP013": "v4"}
+                              APRS_SMALL_FOV_V3_CONFIG: "EXP012", APRS_SMALL_FOV_V4_CONFIG: "EXP013",
+                              EXP015_CONFIG: "EXP015"}
+APRS_SMALL_FOV_DATASET_VERSIONS = {"EXP008": "v1", "EXP011": "v2", "EXP012": "v3", "EXP013": "v4", "EXP015": "v4"}
 HOS_LORA_EXPERIMENTS = {EXP001_CONFIG: "EXP001", EXP003_CONFIG: "EXP003"}
 DOG_LORA_EXPERIMENTS = {EXP004_CONFIG: "EXP004", EXP005_CONFIG: "EXP005"}
 LORA_EXPERIMENTS = {**HOS_LORA_EXPERIMENTS, **DOG_LORA_EXPERIMENTS, **HOS_FOV_LORA_EXPERIMENTS,
@@ -55,7 +57,8 @@ def load_config(name):
               APRS_SPATIAL_SFT_CONFIG: EXP003_CONFIG,
               APRS_SMALL_FOV_V2_CONFIG: APRS_SMALL_FOV_CONFIG,
               APRS_SMALL_FOV_V3_CONFIG: APRS_SMALL_FOV_CONFIG,
-              APRS_SMALL_FOV_V4_CONFIG: APRS_SMALL_FOV_V3_CONFIG}.get(name)
+              APRS_SMALL_FOV_V4_CONFIG: APRS_SMALL_FOV_V3_CONFIG,
+              EXP015_CONFIG: APRS_SMALL_FOV_V4_CONFIG}.get(name)
     if name in HOS_FOV_LORA_EXPERIMENTS or name == APRS_SMALL_FOV_CONFIG:
         parent = EXP003_CONFIG
     if parent:
@@ -71,6 +74,8 @@ def load_config(name):
         config["dataset_dir"] = os.getenv("APRS_SMALL_FOV_DATASET_PATH") or config["dataset_dir"]
     for field in ("dataset_dir", "output_dir"):
         config[field] = str(ROOT / config[field])
+    if name == EXP015_CONFIG:
+        config["adapter_name_or_path"] = str(ROOT / config["adapter_name_or_path"])
     return config
 
 

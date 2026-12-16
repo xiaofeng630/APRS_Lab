@@ -1,0 +1,4 @@
+# Inherit the complete EXP013 protocol and initialize its single LoRA from EXP014.
+output_dir: outputs/training/EXP015_qwen3vl4b_aprs_small_fov_v4_lora_r64
+adapter_name_or_path: outputs/training/EXP014_qwen3vl4b_aprs_spatial_sft_v1_lora_r64
+create_new_adapter: false

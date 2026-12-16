@@ -28,6 +28,7 @@ from .runtime import (
     EXP003_CONFIG,
     EXP003_SMOKE_ALPHA,
     EXP005_CONFIG,
+    EXP015_CONFIG,
     HOS_FOV_LORA_EXPERIMENTS,
     LORA_EXPERIMENTS,
     load_config,
@@ -337,6 +338,14 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     if (detailed or aprs or spatial_choices) and smoke and args.resume:
         parser.error(f"{experiment_id or name} smoke requires a fresh run to verify optimizer updates")
     config = load_config(name)
+    if name == EXP015_CONFIG:
+        from .exp015 import ContinuationChecks, audit_inputs
+
+        checks_type = ContinuationChecks
+        if "LOCAL_RANK" in os.environ or args.mode == "prepare":
+            audit_inputs(config)
+    else:
+        checks_type = TrainingChecks
     if dog and ((config["dataset"], config["eval_dataset"]) != ("dog_train", "dog_val")
                 or config.get("do_predict") or config.get("adapter_name_or_path") or config.get("quantization_bit")):
         parser.error(f"{experiment_id} requires Dog train/val and the unquantized base model without a preloaded adapter")
@@ -380,7 +389,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     if experiment_id and not smoke:
         from .exp001 import run_formal
 
-        checks = TrainingChecks(False, inspect_base, config, experiment_id=experiment_id)
+        checks = checks_type(False, inspect_base, config, experiment_id=experiment_id)
         run_formal(config, args.resume, checks, run_exp, experiment_id=experiment_id)
         return
     if not torch.cuda.is_available():
@@ -390,7 +399,12 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     spatial_formal_dir = Path(load_config(APRS_SPATIAL_SFT_CONFIG)["output_dir"]).resolve()
     if smoke or not spatial_choices:
         formal_dirs.append(spatial_formal_dir)
-    if smoke:
+    if smoke and name == EXP015_CONFIG:
+        root = Path(config["output_dir"])
+        # Preserve the full schedule and warmup. A callback stops after update five.
+        config.update(output_dir=str(root.with_name(f"{root.name}-smoke")),
+                      logging_steps=1, logging_nan_inf_filter=False)
+    elif smoke:
         output = Path(config["output_dir"])
         if exp003:
             rank = rank or config["lora_rank"]
@@ -425,12 +439,12 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         config["resume_from_checkpoint"] = str(checkpoint)
     elif Path(config["output_dir"]).exists() and any(Path(config["output_dir"]).iterdir()):
         parser.error("output already contains files; use --resume or choose an empty --output-dir")
-    checks = TrainingChecks(smoke, inspect_base, config, experiment_id=experiment_id)
+    checks = checks_type(smoke, inspect_base, config, experiment_id=experiment_id)
     if config["dataset"] == CONTROL_NAME:
         with TemporaryDirectory(prefix="aprs-action-200-") as directory:
             restore_control(Path(directory), Path(config["dataset_dir"]) / "hos_train.jsonl")
             run_exp({**config, "dataset_dir": directory, "media_dir": directory}, callbacks=[checks])
-    elif spatial_choices and smoke:
+    elif (spatial_choices or name == EXP015_CONFIG) and smoke:
         from .exp004 import GpuMemory
 
         output.mkdir(parents=True, exist_ok=True)

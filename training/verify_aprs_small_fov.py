@@ -8,6 +8,7 @@ from pathlib import Path
 from .runtime import (
     APRS_SMALL_FOV_CONFIG,
     APRS_SMALL_FOV_EXPERIMENTS,
+    EXP015_CONFIG,
     inference_args,
     load_config,
     register_template,
@@ -69,10 +70,12 @@ def main():
     if args.smoke:
         path = adapter / "smoke_report.json"
         report = json.loads(path.read_text())
+        continued = args.config == EXP015_CONFIG
+        expected_steps = 5 if continued else 2
         if (report["status"] != "training_passed" or report["training_pid"] == os.getpid()
-                or report["optimizer_steps"] != 2
-                or not all(complete_checkpoint(adapter / f"checkpoint-{step}") for step in (1, 2))):
-            raise RuntimeError("Expected a different training process and two complete smoke checkpoints.")
+                or report["optimizer_steps"] != expected_steps
+                or (not continued and not all(complete_checkpoint(adapter / f"checkpoint-{step}") for step in (1, 2)))):
+            raise RuntimeError("Expected a finished smoke run from a separate training process.")
     else:
         path = adapter.parent / "adapter_verification.json"
     config = load_config(args.config)
