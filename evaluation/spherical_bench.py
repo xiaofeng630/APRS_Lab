@@ -83,12 +83,38 @@ def json_text(raw):
     return raw.strip()
 
 
-def evaluate(sample, raw):
+def unique_object(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError('Duplicate JSON fields')
+    return result
+
+
+def single_object_point(parsed):
+    """Normalize one unambiguous point; labels play no role in selection."""
+    if isinstance(parsed, list) and len(parsed) == 1:
+        parsed = parsed[0]
+    if not isinstance(parsed, dict):
+        return None
+    fields = set(parsed) - {'label'}
+    if fields == {'x', 'y'}:
+        return {key: parsed[key] for key in ('x', 'y')}
+    if fields in ({'point'}, {'point_2d'}):
+        point = parsed[next(iter(fields))]
+        if isinstance(point, list) and len(point) == 2:
+            return dict(zip(('x', 'y'), point))
+    return None
+
+
+def evaluate(sample, raw, *, compatible_object_2d=False):
     cleaned = json_text(raw)
+    compatible = (compatible_object_2d and sample['variant'] == '2d' and sample['task'] == TASKS[1])
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(cleaned, object_pairs_hook=unique_object if compatible else None)
     except ValueError:
         parsed = None
+    if compatible:
+        parsed = single_object_point(parsed)
     xy = sample['variant'] == '2d'
     relative = sample['task'] == RELATIVE
     keys = ('x', 'y') if xy else ('delta_pan', 'delta_tilt') if relative else ('pan', 'tilt')

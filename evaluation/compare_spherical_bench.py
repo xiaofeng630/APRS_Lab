@@ -18,10 +18,12 @@ METRICS = (
 
 def load_run(root):
     config = json.loads((root / 'run.json').read_text())
+    compatible = config.get('scoring_policy') == 'single_object_2d_v1'
     rows = {}
     for path in sorted((root / 'samples').glob('*.json')):
         row = json.loads(path.read_text())
-        if row['id'] != path.stem or any(row[k] != v for k, v in evaluate(row, row['raw_output']).items()):
+        replay = evaluate(row, row['raw_output'], compatible_object_2d=compatible)
+        if row['id'] != path.stem or any(row[k] != v for k, v in replay.items()):
             raise ValueError(f'Record failed score replay: {path}')
         rows[path.stem] = row
     summary = summarize(rows)
@@ -83,7 +85,7 @@ def compare(base, remote):
         for key in ('task', 'variant', 'images', 'question', 'label', 'start', 'source_id', 'xy_label'):
             if row.get(key) != remote_rows[sid].get(key):
                 raise ValueError(f'{sid} differs on {key}')
-    remote_name = 'Qwen4-Max JSON' if json_mode else 'Qwen4-Max'
+    remote_name = model_label(b)
     models = {'Base 4B': (base_rows, base_metrics), remote_name: (remote_rows, remote_metrics)}
     reports = {}
     for model, (rows, metrics) in models.items():
@@ -96,6 +98,7 @@ def compare(base, remote):
                           row['score']['mean_spherical_angular_error'] or 0))['id']
         cases[task] = dict(id=worst, base=example(base_rows[worst]), remote=example(remote_rows[worst]))
     return dict(models=reports, examples=cases, records_per_model=300,
+                remote_scoring_policy=b.get('scoring_policy', 'strict_original'),
                 decode={name: {key: config[key] for key in
                               ('max_new_tokens', 'response_format', 'enable_thinking', 'temperature', 'do_sample')
                               if key in config}
@@ -135,22 +138,25 @@ def table_data(report):
     ]
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--root', type=Path, default=OUTPUT / 'spherical_bench_v1')
-    parser.add_argument('--json-mode', action='store_true')
-    args = parser.parse_args()
-    remote_name = 'qwen4-max-json' if args.json_mode else 'qwen4-max'
-    report = compare(args.root / 'base4b', args.root / remote_name)
-    output = args.root / ('base4b_vs_qwen4_max_json' if args.json_mode else 'base4b_vs_qwen4_max')
+def model_label(config):
+    if config.get('scoring_policy') == 'single_object_2d_v1':
+        return 'Qwen4-Max JSON（离线重评分）'
+    return 'Qwen4-Max JSON' if config.get('response_format') == JSON_RESPONSE else 'Qwen4-Max'
+
+
+def write_comparison(output, report):
     output.mkdir(exist_ok=True)
     write_json(output / 'summary.json', report)
-    remote_label = 'Qwen4-Max JSON' if args.json_mode else 'Qwen4-Max'
-    budget = 'Base 4B 上限 64 tokens。Qwen4-Max 使用 JSON 对象模式，上限 128 tokens。' if args.json_mode else '两模型均使用 64 个输出 token 的上限。'
+    remote_label = next(name for name in report['models'] if name != 'Base 4B')
+    json_mode = report['decode'][remote_label].get('response_format') == JSON_RESPONSE
+    budget = 'Base 4B 上限 64 tokens。Qwen4-Max 使用 JSON 对象模式，上限 128 tokens。' if json_mode else '两模型均使用 64 个输出 token 的上限。'
     lines = [f'# APRS Spherical Bench v1 · Base 4B / {remote_label}', '',
              f'同一组 300 条样本。{budget}误差统计使用有效输出，准确率将无效输出计作失败。物体定位仍为初步结果。', '',
              '重复统计按数值坐标精确计数。直接 PT 和相对动作包含能提取但超出合法范围的数值，二维统计使用转换成功的 PT。']
-    if args.json_mode:
+    if report['remote_scoring_policy'] == 'single_object_2d_v1':
+        lines += ['', 'Qwen4-Max 二维物体定位从既有原始回复离线重评分，支持单目标 x/y、point_2d 和 point 格式。'
+                  '多候选输出仍判无效，Base 4B 和其余任务沿用原评分。']
+    if json_mode:
         shapes = report['models'][remote_label]['raw_json_shapes']
         lines += ['', f'Qwen4-Max 原始回复包含 {shapes.get("objects", 0)} 个 JSON 对象、'
                   f'{shapes.get("other_json_values", 0)} 个其他 JSON 值和 '
@@ -169,6 +175,16 @@ def main():
             lines += [f'  - {name} · {outcome}', '', '        ' + json.dumps(item['raw_output'], ensure_ascii=False), '']
     (output / 'comparison.md').write_text('\n'.join(lines) + '\n', encoding='utf-8')
     print(output)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--root', type=Path, default=OUTPUT / 'spherical_bench_v1')
+    parser.add_argument('--json-mode', action='store_true')
+    args = parser.parse_args()
+    remote_name = 'qwen4-max-json' if args.json_mode else 'qwen4-max'
+    output = args.root / ('base4b_vs_qwen4_max_json' if args.json_mode else 'base4b_vs_qwen4_max')
+    write_comparison(output, compare(args.root / 'base4b', args.root / remote_name))
 
 
 if __name__ == '__main__':
