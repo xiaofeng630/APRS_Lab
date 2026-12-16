@@ -76,9 +76,10 @@ def make_context(rng):
     raise ValueError('Could not find four separated history-controlled winners')
 
 
-def render_history(pano, poses):
+def render_history(pano, poses, cache=None):
+    """Render with an optional perspective cache scoped to one panorama."""
     ego = EgoSphere(1920,960,center_on_initial_pan=True)
-    cache = {}
+    cache = {} if cache is None else cache
     for j,pose in enumerate(poses):
         key = tuple(pose)
         if key not in cache:

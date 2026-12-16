@@ -102,13 +102,20 @@ def question(task):
 
 def pair_options(root,pair,boxes):
     metas = [json.loads((root/'metadata'/f'{sid}.json').read_text()) for sid in pair['states']]
-    fractions,guards,visibility = [],[],[]
-    expanded = boxes+np.array([-GUARD,-GUARD,GUARD,GUARD])
+    histories, images = [], []
     for m in metas:
         with Image.open(root/m['history_mask']) as im:
-            hist = np.array(im)>0
+            histories.append(np.array(im)>0)
         with Image.open(root/m['egosphere']) as im:
-            small = np.array(im.convert('RGB').resize(SIZE,Image.Resampling.BOX))
+            images.append(np.array(im.convert('RGB').resize(SIZE,Image.Resampling.BOX)))
+    return dict(pair=pair,metas=metas,**region_options(histories,images,boxes))
+
+
+def region_options(histories, images, boxes):
+    """Find robust matched regions in two masks and their rendered histories."""
+    fractions,guards,visibility = [],[],[]
+    expanded = boxes+np.array([-GUARD,-GUARD,GUARD,GUARD])
+    for hist,small in zip(histories,images):
         frac,areas = pool_fractions(hist,boxes)
         fractions.append(frac)
         guards.append(pool_fractions(hist,expanded)[0])
@@ -134,7 +141,7 @@ def pair_options(root,pair,boxes):
         for i,j in zip(aa[ia],bb[ib]):
             doubles[(quads[i],quads[j])].append((int(i),int(j)))
             doubles[(quads[j],quads[i])].append((int(j),int(i)))
-    return dict(pair=pair,metas=metas,singles=singles,doubles=dict(doubles))
+    return dict(singles=singles,doubles=dict(doubles))
 
 
 def plan(pools,rng):

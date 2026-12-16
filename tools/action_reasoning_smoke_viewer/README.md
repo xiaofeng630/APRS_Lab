@@ -134,3 +134,31 @@
 问题和输入图原样使用基础集记录，唯一有效输出是去除首尾空白后的单个1或2（3/4及解释性文字均无效）。单区域1=已观测、2=未观测；双区域1=A、2=B。每任务准确率、有效输出率以50条为分母；答案分布同时保存1、2、无效的数量及占比。历史对照指标以该任务全部25对为分母：成对正确要求两端均正确；决策改变要求两端均为有效且不同答案。标准答案每对翻转，因此正确改变/全部对数与成对正确率相同；额外保存改变内正确率。
 
 输出在 `outputs/evaluation/spatial_foundations_smoke_v1/{base4b,qwen4-max}/`：`run.json`、`smoke.json`、`samples/*.json`（原始回复、输入和逐样本评分）、`sample_scores.csv`、`summary.json`、`history_pairs.json/csv`、`REPORT.md`、`integrity.json`。对比入口要求两模型各100条全部完成并且数据指纹/解析口径一致，写入同根目录的 `base4b_vs_qwen4_max/`，保存 `comparison.json`、`REPORT.md`、`metrics.csv`、`sample_comparison.csv`、`history_pair_comparison.csv`。后两份CSV保留两模型原文。所有结果仅在本地，不修改数据集、不训练。
+
+## 空间增强训练数据 APRS_Spatial_SFT_v1
+
+只构建与验证，不调用教师或基座模型。使用现有实机 FOV、初始 pan 居中的 EgoSphere 和锁定的 `qwen_vl` 环境：
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m data_builder.spatial_sft
+~/miniconda3/envs/qwen_vl/bin/python -m data_builder.validate_spatial_sft
+~/miniconda3/envs/qwen_vl/bin/python -m data_builder.validate_spatial_sft_format
+~/miniconda3/envs/qwen_vl/bin/python -m tools.action_reasoning_smoke_viewer \
+  --dataset datasets/APRS_Spatial_SFT_v1 --port 8771
+```
+
+默认输出 `datasets/APRS_Spatial_SFT_v1/`，构建要求空目录，不覆盖既有数据。完整构建会耗时数十分钟，结束前不应将中间输出用于训练。`--source` 可指定同结构的官方 APRS 数据根目录，其同级必须有既有搜索测试集和 RL 验证清单；HOS/DOG 原始全景采用保守全集排除。`--seed` 默认固定。全量几何验证由构建命令自动执行；SFT 格式验证单独执行，只读取本地 tokenizer/processor，不加载模型权重。
+
+训练 1000 条，四类依次为：单区域观测判断 100、双区域未观测比例比较 200、单动作五级探索收益预测 300、四候选探索决策 400。独立验证 200 条，配比 20/40/60/80。100 张训练全景和 20 张验证全景按原始全景 ID、内容 SHA-256 和历史对照组隔离。验证额外排除可追溯的既有 APRS SFT/GRPO 训练池。
+
+排除全部既有空间 Smoke/Bench 来源、官方 Test、SmallFOV Test/200/400、RL val；HOS/DOG 全部原始全景作为它们所有验证/测试来源的保守超集。范围、清单指纹与零重叠审计保存在 `exclusions.json`、`panorama_split.json`、`validation.json`。构建前后核对既有空间评测产物哈希。
+
+收益使用精确球面面积加权，定义为 `新观测射线面积 / 下一视野总面积`。五档为 `[0,.2)`、`[.2,.4)`、`[.4,.6)`、`[.6,.8)`、`[.8,1]`；低分辨率与全分辨率必须同档，距内部边界分别至少 .035/.025。单区域须在两种分辨率下至少 99% 已观测或未观测；双区域未观测比例差至少 .35；四候选前两名收益差在全分辨率至少 .13。
+
+每个对照组具有相同全景、初始坐标、当前姿态、问题和区域框/动作，仅改变历史。单/双区域两种答案、单动作五档、决策四个赢家在组内各出现一次。单动作每档具有相同的左右 50°、上下 30° 分布；决策候选为四向等幅 25°/30°，有无候选轮廓各一半。因此问题全文查表的标签知情上限分别为 50%、50%、20%、25%；这个审计不证明真实泛化，当前数据也未覆盖斜向动作和多步规划。
+
+查看器支持按划分和任务筛选、沿历史组跳转。主图及文字就是该条实际 SFT 输入；未来视野、真实收益、标签和观测掩码在折叠的离线检查区中。数据采用单图 ShareGPT，`dataset_info.json` 注册 train/validation；`sft_data_overrides.yaml` 仅提供现有流程的数据覆盖参数，保持 `aprs_qwen3_vl` 模板及 65536–737280 像素预算。不要将离线元数据加入模型输入。
+
+本地正式产物包括 `train.jsonl`、`validation.jsonl`、图像/掩码/元数据、`DATASET_REPORT.md`、`validation.json` 和 `sft_format_validation.json`。这些数据及清单均不进入 Git。
+
+收益任务额外要求未来视野中已观测内容至少80%可见（480×240检查图、精确球面权重、最大RGB通道值大于18）。过暗组整体调整pan后重绘，保持五个状态的当前姿态/初始坐标一致，并保持相对几何、动作和五档标签不变，详见 `visibility_audit.json`。旧HOS导出中缺原图的50个场景只能按场景ID排除（其中6个属于旧验证/测试），PanoWorld_sample的688个源场景按ID及可用的20张图像哈希排除；缺失原图无法核对内容哈希，这些附加来源的覆盖局限在报告中明确列出。APRS空间/搜索评测来源的原图清单完整。

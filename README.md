@@ -1602,3 +1602,7 @@ v1保留不变。v2含50个等幅四向动作状态及50对历史状态对照，
 ## APRS 基础空间诊断集
 
 `APRS_Spatial_Foundations_Smoke_v1` 复用动作v2的100个历史状态，含50条单区域已观测/未观测判断及50条双区域未观测内容比较，答案各25/25。标签来自球面观测掩码，使用纯度、分差及高分辨率复算排除模糊样本；相同框在不同历史中的答案匹配翻转，控制区域位置和大小捷径。复用现有查看器，命令见 [使用说明](tools/action_reasoning_smoke_viewer/README.md#基础空间诊断aprs-spatial-foundations-smoke-v1)。本轮仅构建与验证，不训练、不评测模型。
+
+### 空间增强 SFT 数据 APRS_Spatial_SFT_v1
+
+`APRS_Spatial_SFT_v1` 含1000条训练及200条独立验证，覆盖单区域观测判断、双区域未观测比例比较、单动作五档探索收益预测和四候选探索决策。沿用实机FOV、EgoSphere坐标及球面面积标签；按原始全景隔离已有评测/搜索测试与训练/验证，采用历史对照平衡答案并审计无图捷径。提供现有Qwen3-VL SFT格式、全量几何/预处理验证和可筛选查看器，详见[构建与验证说明](tools/action_reasoning_smoke_viewer/README.md#空间增强训练数据-aprs_spatial_sft_v1)。本轮未训练、未评测模型，正式数据仅保存在本地。
