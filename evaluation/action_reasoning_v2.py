@@ -102,7 +102,8 @@ def save_csv(path,rows):
         writer.writerows(rows)
 
 
-def report(output,samples,pairs,results,*,model_name='Qwen3-VL-4B-Instruct Base',inference_description=None):
+def report(output,samples,pairs,results,*,model_name='Qwen3-VL-4B-Instruct Base',inference_description=None,
+           smoke_description='8条烟测覆盖两类任务和两个标注条件，包含一对完整历史对照；全部有效才进入正式阶段，烟测计入300条、不重复推理。'):
     groups = {}
     for task in TASKS:
         for variant in VARIANTS:
@@ -158,7 +159,7 @@ def report(output,samples,pairs,results,*,model_name='Qwen3-VL-4B-Instruct Base'
     lines = [f'# APRS Action Reasoning Smoke v2 · {model_name}','',
              f'完成 {len(results)}/300 条；历史对照每个标注条件应包含50对。','',
              inference_description or '与v1相同：原始Base、无Adapter、CUDA BF16、贪心解码、64新token、batch=2、8线程，图像预算65536–737280像素；按run.json核对v1权重指纹与推理配置。',
-             '8条烟测覆盖两类任务和两个标注条件，包含一对完整历史对照；全部有效才进入正式阶段，烟测计入300条、不重复推理。','']
+             smoke_description,'']
     for name,m in groups.items():
         lines.append(f"- {name}（{m['count']}条）：准确率 {m['accuracy']:.2%}；有效输出率 {m['valid_output_rate']:.2%}；平均新观测比例 {m['mean_selected_gain']:.4f}；最优收益差距 {m['mean_regret']:.4f}。")
     lines += ['','新观测比例来自数据集球面面积加权标签；最优收益差距=最优新观测比例−所选比例，越低越好。',

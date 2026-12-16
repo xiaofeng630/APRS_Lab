@@ -189,7 +189,7 @@ def load_remote(client, key, *, json_mode=False):
     return infer
 
 
-def load_model(device, threads, *, max_new_tokens=MAX_TOKENS):
+def load_model(device, threads, *, max_new_tokens=MAX_TOKENS, adapter=None):
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig
 
@@ -200,6 +200,25 @@ def load_model(device, threads, *, max_new_tokens=MAX_TOKENS):
         MODEL, dtype=dtype, device_map={'': device}, local_files_only=True, output_loading_info=True)
     if any(loading.values()) or getattr(model, 'peft_config', None):
         raise RuntimeError(f'Expected a complete base model without adapters: {loading}')
+    if adapter is not None:
+        import sys
+
+        # Keep the historical inference Transformers ahead of the training bundle.
+        sys.path.append(str(ROOT / '.deps'))
+        from peft import PeftModel, get_peft_model_state_dict
+        from safetensors.torch import load_file
+
+        metadata = json.loads((adapter / 'adapter_config.json').read_text())
+        if metadata['base_model_name_or_path'] != str(MODEL) or metadata['peft_type'] != 'LORA':
+            raise ValueError('Adapter must target the same original base model')
+        expected = load_file(adapter / 'adapter_model.safetensors')
+        model = PeftModel.from_pretrained(model, adapter, is_trainable=False)
+        loaded = get_peft_model_state_dict(model)
+        if (not expected or expected.keys() != loaded.keys()
+                or any(not torch.isfinite(tensor).all() or not torch.equal(tensor, loaded[key].cpu())
+                       for key, tensor in expected.items())):
+            raise RuntimeError('Adapter tensor integrity or load verification failed')
+        print(f'Verified {len(expected)} finite adapter tensors against loaded values.', flush=True)
     model.eval()
     generation = GenerationConfig(do_sample=False, max_new_tokens=max_new_tokens, use_cache=True,
                                   eos_token_id=model.generation_config.eos_token_id,
@@ -251,8 +270,9 @@ def summarize(results):
                 object_localization_status='preliminary_pending_human_review')
 
 
-def save_result_table(output, results, model_name="Qwen3-VL-4B-Instruct Base"):
+def save_result_table(output, results, model_name="Qwen3-VL-4B-Instruct Base", *, expected=300):
     report = summarize(results)
+    report['expected'] = expected
     write_json(output / 'summary.json', report)
     columns = (
         ('Pan MAE (deg)', 'yaw_mae'), ('Tilt MAE (deg)', 'pitch_mae'),
@@ -260,7 +280,7 @@ def save_result_table(output, results, model_name="Qwen3-VL-4B-Instruct Base"):
         ('Acc@5°', 'acc_at_5'), ('Acc@10°', 'acc_at_10'), ('Acc@15°', 'acc_at_15'),
         ('Valid', 'valid_output_rate'),
     )
-    lines = [f"# {model_name} · {report['completed']}/300",
+    lines = [f"# {model_name} · {report['completed']}/{expected}",
              '', '| Task / format | n | ' + ' | '.join(label for label, _ in columns) + ' |',
              '| ' + ' | '.join(['---'] * (2 + len(columns))) + ' |']
     for name, metrics in report['groups'].items():
@@ -335,6 +355,9 @@ def run(args):
     if output.is_relative_to(root):
         raise ValueError('Results must be written outside the dataset')
     samples, hashes = read_samples(root)
+    if args.main_only:
+        samples = [s for s in samples if s['variant'] == 'pt']
+    total = len(samples)
     rng = random.Random(42)
     smoke = [s for task in TASKS for s in rng.sample(
         [x for x in samples if x['task'] == task and x['variant'] == 'pt'], 2)]
@@ -355,6 +378,8 @@ def run(args):
         import transformers
 
         device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        if args.adapter and (device != 'cuda' or not torch.cuda.is_bf16_supported(including_emulation=False)):
+            raise RuntimeError('Adapter evaluation requires the historical native CUDA BF16 configuration')
         config = dict(model=str(MODEL), adapter=None, dataset=str(root), files=hashes,
                       model_files={p.name: [p.stat().st_size, p.stat().st_mtime_ns]
                                    for p in sorted(MODEL.iterdir()) if p.suffix in ('.safetensors', '.json')},
@@ -362,6 +387,17 @@ def run(args):
                       threads=args.threads, batch_size=args.batch_size, torch=torch.__version__, transformers=transformers.__version__,
                       max_new_tokens=MAX_TOKENS, do_sample=False, image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
                       smoke_ids=sorted(smoke_ids))
+    if args.baseline:
+        baseline = json.loads((args.baseline / 'run.json').read_text())
+        if config != baseline:
+            diff = sorted(k for k in config.keys() | baseline.keys() if config.get(k) != baseline.get(k))
+            raise ValueError(f'Baseline settings or dataset differ: {diff}')
+    if args.adapter:
+        config.update(adapter=str(args.adapter.resolve()), adapter_files={
+            name: sha(args.adapter / name) for name in ('adapter_config.json', 'adapter_model.safetensors')})
+    if args.main_only:
+        config['main_only'] = True
+    model_name = args.adapter.name if args.adapter else "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base"
     with lock_directory(output):
         config_path = output / 'run.json'
         records = output / 'samples'
@@ -379,12 +415,12 @@ def run(args):
             for index in range(0, len(pending), args.batch_size):
                 batch = pending[index:index + args.batch_size]
                 if infer is None:
-                    print(f'{config["model"]}. Resume: {len(results)}/300', flush=True)
+                    print(f'{config["model"]}. Resume: {len(results)}/{total}', flush=True)
                     if remote:
                         key = os.environ.get('DASHSCOPE_API_KEY') or prompt_key()
                         infer = load_remote(token_plan_client(key, 90), key, json_mode=json_mode)
                     else:
-                        infer = load_model(device, args.threads)
+                        infer = load_model(device, args.threads, adapter=args.adapter)
                 print(f'Running {len(batch)} samples from {batch[0]["id"]}', flush=True)
                 start = time.monotonic()
                 outputs = infer(batch, root)
@@ -394,9 +430,9 @@ def run(args):
                     result = dict(sample, **evaluate(sample, raw), batch_elapsed_seconds=seconds)
                     write_json(records / f'{sid}.json', result)
                     results[sid] = result
-                    print(f"{len(results):3}/300 {sid} valid={bool(result['score']['valid_count'])} "
+                    print(f"{len(results):3}/{total} {sid} valid={bool(result['score']['valid_count'])} "
                           f"(batch {seconds:.1f}s)", flush=True)
-                save_result_table(output, results, "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base")
+                save_result_table(output, results, model_name, expected=total)
             if phase_index == 0 and not (output / 'smoke.json').exists():
                 subset = {key: results[key] for key in sorted(smoke_ids)}
                 report = summarize(subset)
@@ -419,7 +455,7 @@ def run(args):
                 write_json(output / 'smoke.json', report)
                 print(f"Smoke passed: pipeline verified, {report['scorable_count']}/{len(smoke)} scorable model outputs.",
                       flush=True)
-        save_result_table(output, results, "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base")
+        save_result_table(output, results, model_name, expected=total)
 
 
 def main():
@@ -430,8 +466,17 @@ def main():
     parser.add_argument('--previous', type=Path, default=OUTPUT / 'spherical_bench_v1/qwen4-max')
     parser.add_argument('--threads', type=positive_int, default=8)
     parser.add_argument('--batch-size', type=positive_int, default=8)
+    parser.add_argument('--adapter', type=Path)
+    parser.add_argument('--main-only', action='store_true', help='Run only the 200 main PT samples.')
+    parser.add_argument('--baseline', type=Path, help='Require settings and frozen input fingerprints to match this local base run.')
     parser.add_argument('--smoke-only', action='store_true')
     args = parser.parse_args()
+    if args.backend != 'local' and (args.adapter or args.baseline or args.main_only):
+        parser.error('--adapter, --baseline and --main-only require the local backend')
+    if (args.adapter or args.baseline or args.main_only) and args.output is None:
+        parser.error('Adapter, baseline matching and main-only runs require a separate --output')
+    if args.baseline and args.output and args.output.resolve() == args.baseline.resolve():
+        parser.error('Use a separate output directory from the baseline')
     if args.output is None:
         name = 'base4b' if args.backend == 'local' else args.backend
         args.output = OUTPUT / 'spherical_bench_v1' / name
