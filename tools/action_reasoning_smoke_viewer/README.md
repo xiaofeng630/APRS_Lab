@@ -94,3 +94,26 @@
 对比器仅在两个模型均完成300条且输入/评分一致时生成 `outputs/evaluation/action_reasoning_smoke_v2/base4b_vs_qwen4_max/`：`REPORT.md`、`comparison.json`、`metrics.csv`、`sample_comparison.csv`、`history_pair_comparison.csv`、`prediction_distribution.csv`。报告包含四个条件及整体的准确率、有效输出率、探索收益、最优收益差距、模型间差值、逐样本胜负、历史成对正确/决策改变/正确改变率，以及选项1–4和无效项的预测数量、比例及标准答案分布。
 
 远端内部模型修订、精度和图像处理并非完全可控；报告记录端点与请求配置，结果是同一小型诊断集上的描述性比较。原始回复留在两模型源目录；对比CSV也保留双方回复原文。原Base产物不覆盖，数据与逐条结果仅保存在本地。
+
+## 基础空间诊断：APRS Spatial Foundations Smoke v1
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m data_builder.spatial_foundations
+~/miniconda3/envs/qwen_vl/bin/python -m data_builder.validate_spatial_foundations
+~/miniconda3/envs/qwen_vl/bin/python -m unittest tests.test_spatial_foundations
+~/miniconda3/envs/qwen_vl/bin/python -m tools.action_reasoning_smoke_viewer \
+  --dataset datasets/APRS_Spatial_Foundations_Smoke_v1 --port 8770
+```
+
+输出到独立的 `datasets/APRS_Spatial_Foundations_Smoke_v1/`，共100条，均只有一张带区域标记的模型输入图，不含有/无标注双版本：
+
+- `region_observation_status.jsonl`：50条，R区域是否已观测。答案1=已观测，2=未观测，各25条。
+- `unobserved_region_comparison.jsonl`：50条，A/B谁包含更多未观测球面面积。答案1=A，2=B，各25条。
+
+`all.jsonl` 合并100条，`dataset_info.json` 使用既有ShareGPT格式；`manifest.json` 将每条记录连接到metadata。复用v2全部50个历史对照中的100个原状态和50张原全景；其中25对用于单区域、25对用于双区域。每个匹配上下文的两个例子框位置/大小、字母、颜色及问题完全相同，历史不同、标准答案相反；因此只看文字或框几何，即使按真实标签作最有利的查表选择，上限也仅为50%。两条匹配样本不能拆到训练/评测两侧，同源全景也须分组。
+
+单区域在480×240掩码上要求连同外扩2格（1.5°）边界缓冲均为纯已观测或纯未观测；在1920×960独立重算后仍要求纯度≥99%。双区域均为部分观测，低分辨率未观测比例分别在10%–30%和70%–90%，高分辨率比例差≥35个百分点。两区域球面面积相差≤3%，且面积和比例两种比较均须给出相同赢家；标签使用绝对未观测球面面积。所有标签来自观测掩码的球面面积积分，不用黑色像素代替掩码；观测部分额外筛掉过暗难辨的区域（已观测部分按球面面积加权，至少80%的低分辨率像素区域RGB最大通道>18）。
+
+框高9°，宽随纬度调整以控制球面面积；使用统一细线及R/A/B字母，不填色、不标赢家。单区域的正负样本在相同位置一一匹配；区域覆盖图像中心划分的四象限，位置配额在 `validation.json` 中明确报告。原始1920×960历史PNG及掩码原样复制，只有实际模型输入图增加标记，保留灰网格。干净历史、源姿态、标签和掩码均为离线检查材料，不作为额外输入。
+
+查看器 <http://127.0.0.1:8770/> 可切换任务，查看实际问题、标注图、同框不同历史的离线对照；展开检查区可看原历史、区域观测比例、区域掩码、历史掩码和高分辨率结果。继续兼容既有动作v1/v2数据集。构建器拒绝覆盖非空输出或把输出放入源v2目录；`manifest.json` 记录源v2全部文件SHA-256，构建及验证前后都检查保持不变。本轮不训练、不调用任何模型，数据仅保存在本地。
