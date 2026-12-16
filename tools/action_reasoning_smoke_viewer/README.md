@@ -59,3 +59,21 @@
 答案选项和方向在50个方向状态中各为12/13次，在100个对照状态中各25次。问题完全相同的上下文中轮换赢家，不将上下文或历史编号写入问题；最终打乱行序，状态ID随机生成。`shortcut_audit.json` 检查固定编号、固定方向、最大幅度、偏好pan/tilt、靠近初始pan等规则，并计算按完整问题分组的多数标签上限（允许使用标签选择最有利答案，仍不看图）。此上限比列出的规则更强，但不是未知场景泛化结论；路径、ID、标签、掩码和元数据均不作为模型文字输入。
 
 沿用原50张保留全景和训练排除清单。`manifest.json` 保存 v1 的全部文件SHA-256，构建及验证均检查其保持不变；v2本轮不训练、不运行模型评测。正式产物仅保存在本地，代码和文档按项目规则提交。后续划分数据时，同一历史对、同一文字上下文和同一原全景必须放在同一侧。
+
+## v2本地 Base 4B 评测
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.action_reasoning_v2 --smoke-only
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.action_reasoning_v2
+~/miniconda3/envs/qwen_vl/bin/python -m unittest tests.test_action_reasoning_v2_evaluation
+```
+
+默认输出 `outputs/evaluation/action_reasoning_smoke_v2/base4b/`。先跑8条烟测，覆盖两类任务、两种标注条件，包含一对完整历史状态对照，要求全部返回有效编号；恢复时复用这些记录并继续其余292条，也可直接运行第二条命令按两阶段执行。烟测仅验证管线，不以模型准确率作为通过条件。
+
+程序核对 v1 的 `outputs/evaluation/action_reasoning_smoke_v1/base4b/run.json`：原始Base权重SHA-256、无Adapter、GPU、CUDA BF16、贪心解码、64新token、batch=2、8线程、65536–737280图像预算、Torch/Transformers版本以及严格单编号解析口径均须相同。保持相同模型加载、聊天模板和图像预处理。不允许通过参数改变这次推理配置；可用 `--output` 写入独立新目录。
+
+`summary.json` 按 `direction_selection/plain`、`direction_selection/candidate_fov`（各50条）、`history_control/plain`、`history_control/candidate_fov`（各100条）分别报告准确率、有效输出率、平均所选新观测比例及平均最优收益差距。无效回复与v1一致，准确率记失败、所选收益记0，并另报仅有效输出的均值。
+
+历史指标在每种标注条件下以全部50对为分母：成对正确率要求两条均正确；决策改变率要求两条均有效且选项不同；正确决策改变率要求已改变且两条均正确。由于标准答案每对都不同，成对正确率与正确改变/全部对数必然相等。额外提供 `correct_among_changed_rate`（正确改变数/已改变对数），避免分母歧义；没有改变时该条件比例为null。
+
+保存 `run.json`（包括v1配置指纹与匹配结果）、`smoke.json`、`samples/*.json`（实际输入、原始回复和逐条评分）、`sample_scores.csv`、`summary.json`、`history_pairs.json/csv`（每种标注条件50对）、`annotation_pairs.json/csv`（150个状态的标注条件对比）、`REPORT.md` 和 `integrity.json`。评测前后核验整个v2数据目录SHA-256；不修改数据集、不训练。恢复时核对配置和已保存回复的重评分结果。
