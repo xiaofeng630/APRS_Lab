@@ -346,6 +346,19 @@ def summarize(tracks, planned):
 def verify_training(model):
     config = yaml.safe_load((model / "config.yaml").read_text())
     training = Path(config["dataset_dir"])
+    if config.get("dataset") == "spatial_sft_v1_train":
+        manifest = read_json(training / "manifest.json")
+        registry = read_json(training / "dataset_info.json")
+        sources = read_json(training / "panorama_split.json")["train"]
+        if (read_json(model / "metadata.json").get("experiment_id") != "EXP014"
+                or manifest["dataset"] != "APRS_Spatial_SFT_v1"
+                or registry[config["dataset"]]["file_name"] != "train.jsonl"
+                or len(sources) != 100
+                or config["template"] != "aprs_qwen3_vl"
+                or (config["image_min_pixels"], config["image_max_pixels"]) != (IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS)
+                or (manifest["hfov"], manifest["vfov"], manifest["image_size"]) != (HFOV, VFOV, list(ERP_SIZE))):
+            raise ValueError("EXP014 空间训练来源、模板或相机参数不匹配")
+        return config
     camera = read_json(training / "metadata.json")["camera"]
     if (config["template"] != "aprs_qwen3_vl"
             or (config["image_min_pixels"], config["image_max_pixels"]) != (IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS)
@@ -376,7 +389,20 @@ def verify_model(model, config):
         raise ValueError("EXP008 基座文件、Adapter 或训练精度配置不匹配")
 
 
-def check_training_overlap(model, tasks):
+def check_training_overlap(model, tasks, *, config=None, scene_sha256=None):
+    if config and config.get("dataset") == "spatial_sft_v1_train":
+        sources = read_json(Path(config["dataset_dir"]) / "panorama_split.json")["train"]
+        for source in sources:
+            if file_hash(Path(source["path"])) != source["sha256"]:
+                raise ValueError(f"EXP014 训练全景指纹不符：{source['path']}")
+        ids = {Path(s["path"]).stem.casefold() for s in sources}
+        hashes = {s["sha256"] for s in sources}
+        names = {task["official"]["Filename"] for task in tasks.values()}
+        if (names != set(scene_sha256 or {})
+                or any(Path(name).stem.casefold() in ids for name in names)
+                or hashes.intersection(scene_sha256.values())):
+            raise ValueError("Test400 全景来源不完整或与 EXP014 训练来源重叠")
+        return
     training_manifest = read_json(model / "dataset_manifest.json")
     trained_scenes = set(training_manifest["splits"]["train"]["scene_ids"])
     leaked = sorted({task["official"]["Filename"] for task in tasks.values()} & trained_scenes)
@@ -702,7 +728,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     config = None
     if not (mac or cloud):
         config = verify_training(model)
-        check_training_overlap(model, catalog["tasks"])
+        check_training_overlap(model, catalog["tasks"], config=config, scene_sha256=catalog.get("scene_sha256"))
     if full and not (mac or cloud):
         verify_model(model, config)
         for key in ("model_name_or_path", "dataset_dir"):
@@ -968,7 +994,7 @@ def main():
                     return
                 config = verify_training(model)
                 verify_model(model, config)
-                check_training_overlap(model, catalog["tasks"])
+                check_training_overlap(model, catalog["tasks"], config=config, scene_sha256=catalog["scene_sha256"])
                 model_name = read_json(model / "metadata.json").get("experiment_id", "本地")
                 print(f"已验证 {len(catalog['tasks'])} 条任务、{len(catalog['scene_sha256'])} 张全景和 {model_name} 本地模型")
                 print(json.dumps(Counter(t["official"]["Category"] for t in catalog["tasks"].values()),
