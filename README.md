@@ -1588,3 +1588,9 @@ results.json/csv、REPORT.md、recommendation.json 保存汇总；逐档保留�
 `aprs_small_fov_v4_lora` 完整继承 EXP012，仅更新数据集和实验输出目录。
 V4 含 402 张全景、404 条轨迹、2,184 个单步样本；从原始 4B 基座独立训练，共 819 次优化器更新。
 本地/算家云启动、断点续训、最终 Adapter 验证及数据审计记录见 [EXP013 准备说明](training/EXP013.md)。
+
+## APRS Action Reasoning Smoke v1
+
+50组现有保留 EgoSphere 历史状态，每组4个5°步进相对PT动作；提供原历史图与候选视野轮廓图两版输入，共100条编号答案记录。标签按球面新观测面积比例计算，约束候选分差，并用1920×960掩码重算验证；本轮仅构建和验证数据，不训练或评测模型。
+
+构建、验证及可视化检查入口见 [使用说明](tools/action_reasoning_smoke_viewer/README.md)。本地输出为 `datasets/APRS_Action_Reasoning_Smoke_v1/`；沿用 `APRS_Spherical_Bench_v1` 的50张保留全景及训练排除范围。
