@@ -77,3 +77,20 @@
 历史指标在每种标注条件下以全部50对为分母：成对正确率要求两条均正确；决策改变率要求两条均有效且选项不同；正确决策改变率要求已改变且两条均正确。由于标准答案每对都不同，成对正确率与正确改变/全部对数必然相等。额外提供 `correct_among_changed_rate`（正确改变数/已改变对数），避免分母歧义；没有改变时该条件比例为null。
 
 保存 `run.json`（包括v1配置指纹与匹配结果）、`smoke.json`、`samples/*.json`（实际输入、原始回复和逐条评分）、`sample_scores.csv`、`summary.json`、`history_pairs.json/csv`（每种标注条件50对）、`annotation_pairs.json/csv`（150个状态的标注条件对比）、`REPORT.md` 和 `integrity.json`。评测前后核验整个v2数据目录SHA-256；不修改数据集、不训练。恢复时核对配置和已保存回复的重评分结果。
+
+## v2 Qwen4-Max 非思考评测与完整模型对比
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.action_reasoning_v2_remote --smoke-only
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.action_reasoning_v2_remote
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.compare_action_reasoning_v2
+~/miniconda3/envs/qwen_vl/bin/python -m unittest tests.test_action_reasoning_v2_comparison
+```
+
+沿用已有 Token Plan Qwen4-Max 端点、`enable_thinking=false`、temperature=0、64输出token、非JSON模式和并发4。密钥从 `DASHSCOPE_API_KEY` 或本地忽略文件 `configs/token_plan.local.json` 的同名字段读取，不记录或输出密钥。请求仅发送预处理后的历史图像与问题，不发送标准答案、掩码或评分；图像编码及预处理复用既有Qwen4-Max入口，预算与Base相同。
+
+运行器先复核本轮Base的全部300条输入与评分、数据SHA-256以及此前Qwen4-Max非思考配置，使用Base的同8条烟测；全部有效后继续292条。恢复时复用已有原始回复，不重复请求已完成样本。评分、无效输出收益处理和成对指标直接复用Base函数，不修改数据或问题。Qwen4-Max回复与单模型评分保存到 `outputs/evaluation/action_reasoning_smoke_v2/qwen4-max/`。
+
+对比器仅在两个模型均完成300条且输入/评分一致时生成 `outputs/evaluation/action_reasoning_smoke_v2/base4b_vs_qwen4_max/`：`REPORT.md`、`comparison.json`、`metrics.csv`、`sample_comparison.csv`、`history_pair_comparison.csv`、`prediction_distribution.csv`。报告包含四个条件及整体的准确率、有效输出率、探索收益、最优收益差距、模型间差值、逐样本胜负、历史成对正确/决策改变/正确改变率，以及选项1–4和无效项的预测数量、比例及标准答案分布。
+
+远端内部模型修订、精度和图像处理并非完全可控；报告记录端点与请求配置，结果是同一小型诊断集上的描述性比较。原始回复留在两模型源目录；对比CSV也保留双方回复原文。原Base产物不覆盖，数据与逐条结果仅保存在本地。

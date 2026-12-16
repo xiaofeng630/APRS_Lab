@@ -102,7 +102,7 @@ def save_csv(path,rows):
         writer.writerows(rows)
 
 
-def report(output,samples,pairs,results):
+def report(output,samples,pairs,results,*,model_name='Qwen3-VL-4B-Instruct Base',inference_description=None):
     groups = {}
     for task in TASKS:
         for variant in VARIANTS:
@@ -155,10 +155,9 @@ def report(output,samples,pairs,results):
             r = results[s['id']]
             sample_rows.append({k:r[k] for k in ('id','state_id','task','pair_id','variant','label','prediction','valid','correct','selected_gain','optimal_gain','regret','raw_output')})
     save_csv(output/'sample_scores.csv',sample_rows)
-    lines = ['# APRS Action Reasoning Smoke v2 · Qwen3-VL-4B-Instruct Base','',
+    lines = [f'# APRS Action Reasoning Smoke v2 · {model_name}','',
              f'完成 {len(results)}/300 条；历史对照每个标注条件应包含50对。','',
-             '与v1相同：原始Base、无Adapter、CUDA BF16、贪心解码、64新token、batch=2、8线程，图像预算65536–737280像素。',
-             '按run.json核对v1全部推理参数、权重SHA-256和软件版本；沿用相同加载器、图像预处理与聊天模板。',
+             inference_description or '与v1相同：原始Base、无Adapter、CUDA BF16、贪心解码、64新token、batch=2、8线程，图像预算65536–737280像素；按run.json核对v1权重指纹与推理配置。',
              '8条烟测覆盖两类任务和两个标注条件，包含一对完整历史对照；全部有效才进入正式阶段，烟测计入300条、不重复推理。','']
     for name,m in groups.items():
         lines.append(f"- {name}（{m['count']}条）：准确率 {m['accuracy']:.2%}；有效输出率 {m['valid_output_rate']:.2%}；平均新观测比例 {m['mean_selected_gain']:.4f}；最优收益差距 {m['mean_regret']:.4f}。")
@@ -171,7 +170,7 @@ def report(output,samples,pairs,results):
               '本数据所有标准答案逐对翻转，所以成对正确率与“正确改变/全部对”相等，并非两个独立证据。',
               '结果来自50对、共享文字上下文及保留全景池的小型诊断集，不据此推断新场景泛化。','',
               '原始回复及逐条评分：samples/*.json、sample_scores.csv；历史配对明细：history_pairs.json/csv；标注条件逐状态对照：annotation_pairs.json/csv。',
-              'run.json保存模型、数据及v1配置指纹；integrity.json记录完整数据集前后内容核验。未修改数据集、未训练。']
+              'run.json保存模型、数据及参考运行配置指纹；integrity.json记录完整数据集前后内容核验。未修改数据集、未训练。']
     (output/'REPORT.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
     return summary
 
