@@ -3,7 +3,13 @@ import unittest
 
 import numpy as np
 
-from data_builder.spatial_smoke_geometry import gain, legal_moves, pixel_areas, relative_pose, view_mask
+from data_builder.spatial_smoke_geometry import (
+    gain,
+    legal_moves,
+    pixel_areas,
+    relative_pose,
+    view_mask,
+)
 
 
 class SpatialGeometryTest(unittest.TestCase):
@@ -24,6 +30,8 @@ class SpatialGeometryTest(unittest.TestCase):
                                        view_mask(-181, 0, 179, 360, 180)))
         self.assertEqual(relative_pose((179, 10), (-179, -5)),
                          {"delta_yaw": 2, "delta_pitch": -15})
+        self.assertTrue(any(m["delta_theta"] == 15 and m["delta_phi"] == 15
+                            for m in legal_moves(0, 0)))
         moves = legal_moves(179, 90)
         self.assertTrue(all(-90 <= m["pitch"] <= 90 for m in moves))
         self.assertTrue(all((m["delta_theta"], m["delta_phi"]) != (0, 0) for m in moves))
