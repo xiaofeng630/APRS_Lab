@@ -189,7 +189,7 @@ def load_remote(client, key, *, json_mode=False):
     return infer
 
 
-def load_model(device, threads):
+def load_model(device, threads, *, max_new_tokens=MAX_TOKENS):
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig
 
@@ -201,7 +201,7 @@ def load_model(device, threads):
     if any(loading.values()) or getattr(model, 'peft_config', None):
         raise RuntimeError(f'Expected a complete base model without adapters: {loading}')
     model.eval()
-    generation = GenerationConfig(do_sample=False, max_new_tokens=MAX_TOKENS, use_cache=True,
+    generation = GenerationConfig(do_sample=False, max_new_tokens=max_new_tokens, use_cache=True,
                                   eos_token_id=model.generation_config.eos_token_id,
                                   pad_token_id=processor.tokenizer.pad_token_id)
 
@@ -211,7 +211,7 @@ def load_model(device, threads):
         inputs = processor.apply_chat_template(
             conversations, tokenize=True, add_generation_prompt=True, return_dict=True,
             return_tensors='pt', processor_kwargs={'padding': True, 'padding_side': 'left'}).to(device)
-        if len(inputs['image_grid_thw']) != sum(len(s['images']) for s in samples):
+        if len(inputs.get('image_grid_thw', ())) != sum(len(s['images']) for s in samples):
             raise RuntimeError('Processor image count does not match input')
         output = model.generate(**inputs, generation_config=generation)
         tokens = output[:, inputs['input_ids'].shape[1]:]

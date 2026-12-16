@@ -1,4 +1,4 @@
-"""Compare Qwen4-Max PT localization with explicit ERP conversion formulas."""
+"""Compare PT localization with explicit ERP conversion formulas."""
 import argparse
 import json
 from pathlib import Path
@@ -9,7 +9,7 @@ from evaluation import OUTPUT, write_json
 from evaluation.compare_spherical_bench import load_run
 from evaluation.spherical_bench import (
     BENCH, IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, JSON_MAX_TOKENS, JSON_RESPONSE,
-    TASKS, evaluate, load_remote, read_samples,
+    MODEL, MAX_TOKENS, TASKS, evaluate, load_model, load_remote, read_samples,
 )
 from evaluation.spherical_metrics import score
 
@@ -73,7 +73,7 @@ def paired(before, after):
                 mean_after_minus_before_deg=mean(differences) if differences else None)
 
 
-def report(output, groups, records):
+def report(output, groups, records, model_name):
     groups = dict(groups, **{condition: {r['source_id']: r for r in records.values() if r['condition'] == condition}
                              for condition in ('image_formula', 'gold_formula')})
     metrics = {}
@@ -85,7 +85,7 @@ def report(output, groups, records):
     comparisons = {f'{a}/{b}': paired(groups[a], groups[b]) for a, b in (
         ('image_pt', 'image_formula'), ('image_2d', 'image_formula'), ('image_formula', 'gold_formula'))}
     write_json(output / 'summary.json', dict(completed_new=len(records), metrics=metrics, paired=comparisons))
-    lines = ['# Qwen4-Max 球面坐标转换对照', '',
+    lines = [f'# {model_name} 球面坐标转换对照', '',
              '同一组 50 个点。误差使用有效输出，准确率计入无效输出。标准二维条件不包含图像，使用数据集提供的二维标签。', '',
              '| 条件 | 有效/样本 | Pan MAE (°) | Tilt MAE (°) | 平均球面误差 (°) | Acc@0.1° | Acc@5° | Acc@10° | Acc@15° |',
              '| --- | --- | --- | --- | --- | --- | --- | --- | --- |']
@@ -114,12 +114,79 @@ def report(output, groups, records):
     tmp.replace(output / 'comparison.md')
 
 
-def run(dataset, baseline, output):
+def local_setup(dataset, baseline, remote_baseline, *, require_device=True):
+    import torch
+    import transformers
+
+    from data_builder.spatial_smoke import sha
+
+    expected, _, samples = setup(dataset, remote_baseline)
+    config, rows, _ = load_run(baseline)
+    if (config['files'] != expected['files'] or config['image_budget'] != expected['image_budget']
+            or config['adapter'] is not None or config['model'] != str(MODEL)
+            or config['max_new_tokens'] != MAX_TOKENS or config['do_sample'] is not False):
+        raise ValueError('Existing Base 4B baselines must match model, dataset and image preprocessing')
+    direct, xy = {}, {}
+    for sample in samples:
+        if sample['condition'] != 'gold_formula':
+            continue
+        sid = sample['source_id']
+        direct[sid], xy[sid] = rows[sid], rows[sid + '-2d']
+        if any(row['label'] != sample['label'] for row in (direct[sid], xy[sid])):
+            raise ValueError(f'Mismatched Base 4B point label: {sid}')
+    device = config['device']
+    if require_device and device != ('cuda' if torch.cuda.is_available() else 'cpu'):
+        raise ValueError('Use the same device as the prior Base 4B run')
+    config = dict(model=str(MODEL), device=device, dtype=config['dtype'], adapter=None,
+                  do_sample=False, max_new_tokens=JSON_MAX_TOKENS, image_budget=expected['image_budget'],
+                  dataset=str(dataset), files=expected['files'], baseline=str(baseline),
+                  remote_baseline=str(remote_baseline), threads=8, torch=torch.__version__,
+                  transformers=transformers.__version__,
+                  model_files={p.name: [p.stat().st_size, p.stat().st_mtime_ns]
+                               for p in sorted(MODEL.iterdir()) if p.suffix in ('.safetensors', '.json')})
+    baseline_config = json.loads((baseline / 'run.json').read_text())
+    if baseline_config['model_files'] != config['model_files']:
+        raise ValueError('Local model files changed since the Base 4B baseline')
+    config['remote_baseline_config_sha256'] = sha(remote_baseline / 'run.json')
+    return config, {'image_pt': direct, 'image_2d': xy}, samples
+
+
+def load_records(folder, samples):
+    records = {p.stem: json.loads(p.read_text()) for p in folder.glob('*.json')}
+    for sample in samples:
+        sid = sample['id']
+        if sid in records:
+            row = records[sid]
+            if (any(row[k] != v for k, v in sample.items())
+                    or any(row[k] != v for k, v in evaluate(sample, row['raw_output']).items())):
+                raise ValueError(f'Resume record mismatch: {sid}')
+    if not records.keys() <= {sample['id'] for sample in samples}:
+        raise ValueError('Unexpected record IDs')
+    return records
+
+
+def evaluate_batches(dataset, output, groups, records, pending, infer, model_name):
+    for condition in ('image_formula', 'gold_formula'):
+        selected = [s for s in pending if s['condition'] == condition]
+        for start in range(0, len(selected), 8):
+            batch = selected[start:start + 8]
+            for sample, raw in zip(batch, infer(batch, dataset), strict=True):
+                row = dict(sample, **evaluate(sample, raw))
+                records[sample['id']] = row
+                write_json(output / 'samples' / (sample['id'] + '.json'), row)
+                print(f'{len(records)}/100 {sample["id"]} valid={bool(row["score"]["valid_count"])}', flush=True)
+            report(output, groups, records, model_name)
+
+
+def run(dataset, baseline, output, remote_baseline=None):
     from data_builder.token_plan import prompt_key, token_plan_client
 
     if output.is_relative_to(dataset) or output.is_relative_to(baseline):
         raise ValueError('Write conversion results outside the dataset and baseline')
-    config, groups, samples = setup(dataset, baseline)
+    if remote_baseline:
+        config, groups, samples = local_setup(dataset, baseline, remote_baseline)
+    else:
+        config, groups, samples = setup(dataset, baseline)
     with lock_directory(output):
         path = output / 'run.json'
         if path.exists() and json.loads(path.read_text()) != config:
@@ -127,41 +194,35 @@ def run(dataset, baseline, output):
         write_json(path, config)
         folder = output / 'samples'
         folder.mkdir(exist_ok=True)
-        records = {p.stem: json.loads(p.read_text()) for p in folder.glob('*.json')}
-        for sample in samples:
-            sid = sample['id']
-            if sid in records:
-                row = records[sid]
-                if (any(row[k] != v for k, v in sample.items())
-                        or any(row[k] != v for k, v in evaluate(sample, row['raw_output']).items())):
-                    raise ValueError(f'Resume record mismatch: {sid}')
-        if not records.keys() <= {sample['id'] for sample in samples}:
-            raise ValueError('Unexpected record IDs')
+        records = load_records(folder, samples)
+        model_name = 'Qwen3-VL-4B-Instruct Base' if remote_baseline else 'Qwen4-Max'
         pending = [s for s in samples if s['id'] not in records]
         if pending:
-            print(f'Qwen4-Max conversion evaluation · resume {len(records)}/100', flush=True)
-            key = prompt_key()
-            with token_plan_client(key, 90) as client:
-                infer = load_remote(client, key, json_mode=True)
-                for start in range(0, len(pending), 8):
-                    batch = pending[start:start + 8]
-                    for sample, raw in zip(batch, infer(batch, dataset), strict=True):
-                        row = dict(sample, **evaluate(sample, raw))
-                        records[sample['id']] = row
-                        write_json(folder / (sample['id'] + '.json'), row)
-                        print(f'{len(records)}/100 {sample["id"]} valid={bool(row["score"]["valid_count"])}', flush=True)
-                    report(output, groups, records)
-        report(output, groups, records)
+            print(f'{config["model"]} conversion evaluation · resume {len(records)}/100', flush=True)
+            if remote_baseline:
+                infer = load_model(config['device'], config['threads'], max_new_tokens=JSON_MAX_TOKENS)
+                evaluate_batches(dataset, output, groups, records, pending, infer, model_name)
+            else:
+                key = prompt_key()
+                with token_plan_client(key, 90) as client:
+                    infer = load_remote(client, key, json_mode=True)
+                    evaluate_batches(dataset, output, groups, records, pending, infer, model_name)
+        report(output, groups, records, model_name)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     root = OUTPUT / 'spherical_bench_v1'
     parser.add_argument('--dataset', type=Path, default=BENCH)
-    parser.add_argument('--baseline', type=Path, default=root / 'qwen4-max-json')
-    parser.add_argument('--output', type=Path, default=root / 'qwen4-max-json-conversion')
+    parser.add_argument('--local', action='store_true')
+    parser.add_argument('--baseline', type=Path)
+    parser.add_argument('--output', type=Path)
     args = parser.parse_args()
-    run(args.dataset.resolve(), args.baseline.resolve(), args.output.resolve())
+    name = 'base4b' if args.local else 'qwen4-max-json'
+    baseline = args.baseline or root / name
+    output = args.output or root / (name + '-conversion')
+    run(args.dataset.resolve(), baseline.resolve(), output.resolve(),
+        remote_baseline=root / 'qwen4-max-json' if args.local else None)
 
 
 if __name__ == '__main__':
