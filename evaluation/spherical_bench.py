@@ -2,8 +2,10 @@
 import argparse
 import json
 import math
+import os
 import random
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 from statistics import mean
@@ -104,6 +106,56 @@ def evaluate(sample, raw):
                 score=metrics, scoring_input=scoring)
 
 
+def input_parts(sample, root):
+    import numpy as np
+    from PIL import Image
+
+    parts = []
+    for index, segment in enumerate(sample['question'].split('<image>')):
+        if segment.strip():
+            parts.append({'type': 'text', 'text': segment.strip()})
+        if index < len(sample['images']):
+            with Image.open(root / sample['images'][index]) as image:
+                rgb = training_image(np.asarray(image.convert('RGB')))
+            parts.append({'type': 'image', 'image': rgb})
+    return parts
+
+
+def load_remote(client, key):
+    import numpy as np
+    from openai import APIConnectionError, APIStatusError
+
+    from data_builder.token_plan import MODEL, error_kind
+    from models.client import _image_part, _redact
+
+    def request(sample, root):
+        content = [part if part['type'] == 'text' else _image_part(np.asarray(part['image']))
+                   for part in input_parts(sample, root)]
+        for attempt in range(3):
+            try:
+                reply = client.chat.completions.create(
+                    model=MODEL, messages=[{'role': 'user', 'content': content}],
+                    temperature=0, max_tokens=MAX_TOKENS, extra_body={'enable_thinking': False})
+                if reply.model != MODEL or len(reply.choices) != 1:
+                    raise RuntimeError('Unexpected model or response choice count from Token Plan')
+                return _redact(reply.choices[0].message.content or '', key)
+            except (APIConnectionError, APIStatusError) as error:
+                status = getattr(error, 'status_code', 0)
+                detail = _redact(str(error), key)
+                kind = error_kind(detail, status, error)
+                retryable = isinstance(error, APIConnectionError) or status in (408, 429) or status >= 500
+                if attempt == 2 or kind == 'quota' or not retryable:
+                    raise RuntimeError(f'{sample["id"]}: {kind} (HTTP {status}) {detail[:300]}') from None
+                time.sleep(2 ** attempt)
+
+    def infer(samples, root):
+        # Yield each result in order so earlier successes are durable even if a later request fails.
+        with ThreadPoolExecutor(max_workers=min(4, len(samples))) as executor:
+            yield from executor.map(lambda sample: request(sample, root), samples)
+
+    return infer
+
+
 def load_model(device, threads):
     import torch
     from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig
@@ -122,20 +174,7 @@ def load_model(device, threads):
 
     @torch.inference_mode()
     def infer(samples, root):
-        import numpy as np
-        from PIL import Image
-
-        conversations = []
-        for sample in samples:
-            parts = []
-            for index, segment in enumerate(sample['question'].split('<image>')):
-                if segment.strip():
-                    parts.append({'type': 'text', 'text': segment.strip()})
-                if index < len(sample['images']):
-                    with Image.open(root / sample['images'][index]) as image:
-                        rgb = training_image(np.asarray(image.convert('RGB')))
-                    parts.append({'type': 'image', 'image': rgb})
-            conversations.append([{'role': 'user', 'content': parts}])
+        conversations = [[{'role': 'user', 'content': input_parts(sample, root)}] for sample in samples]
         inputs = processor.apply_chat_template(
             conversations, tokenize=True, add_generation_prompt=True, return_dict=True,
             return_tensors='pt', processor_kwargs={'padding': True, 'padding_side': 'left'}).to(device)
@@ -179,7 +218,7 @@ def summarize(results):
                 object_localization_status='preliminary_pending_human_review')
 
 
-def save_result_table(output, results):
+def save_result_table(output, results, model_name="Qwen3-VL-4B-Instruct Base"):
     report = summarize(results)
     write_json(output / 'summary.json', report)
     columns = (
@@ -188,7 +227,7 @@ def save_result_table(output, results):
         ('Acc@5°', 'acc_at_5'), ('Acc@10°', 'acc_at_10'), ('Acc@15°', 'acc_at_15'),
         ('Valid', 'valid_output_rate'),
     )
-    lines = [f"# Qwen3-VL-4B-Instruct Base · {report['completed']}/300",
+    lines = [f"# {model_name} · {report['completed']}/300",
              '', '| Task / format | n | ' + ' | '.join(label for label, _ in columns) + ' |',
              '| ' + ' | '.join(['---'] * (2 + len(columns))) + ' |']
     for name, metrics in report['groups'].items():
@@ -231,9 +270,7 @@ def save_result_table(output, results):
 
 
 def run(args):
-    import torch
-    import transformers
-
+    remote = args.backend == 'qwen4-max'
     root, output = args.dataset.resolve(), args.output.resolve()
     if output.is_relative_to(root):
         raise ValueError('Results must be written outside the dataset')
@@ -242,14 +279,23 @@ def run(args):
     smoke = [s for task in TASKS for s in rng.sample(
         [x for x in samples if x['task'] == task and x['variant'] == 'pt'], 2)]
     smoke_ids = {s['id'] for s in smoke}
-    device = 'cuda' if torch.cuda.is_available() else 'cpu'
-    config = dict(model=str(MODEL), adapter=None, dataset=str(root), files=hashes,
-                  model_files={p.name: [p.stat().st_size, p.stat().st_mtime_ns]
-                               for p in sorted(MODEL.iterdir()) if p.suffix in ('.safetensors', '.json')},
-                  device=device, dtype='bfloat16' if device == 'cuda' else 'float32',
-                  threads=args.threads, batch_size=args.batch_size, torch=torch.__version__, transformers=transformers.__version__,
-                  max_new_tokens=MAX_TOKENS, do_sample=False, image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
-                  smoke_ids=sorted(smoke_ids))
+    if remote:
+        from data_builder.token_plan import BASE_URL, MODEL as REMOTE_MODEL, prompt_key, token_plan_client
+        config = dict(model=REMOTE_MODEL, endpoint=BASE_URL, dataset=str(root), files=hashes,
+                      max_new_tokens=MAX_TOKENS, temperature=0, enable_thinking=False,
+                      image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS], smoke_ids=sorted(smoke_ids))
+    else:
+        import torch
+        import transformers
+
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        config = dict(model=str(MODEL), adapter=None, dataset=str(root), files=hashes,
+                      model_files={p.name: [p.stat().st_size, p.stat().st_mtime_ns]
+                                   for p in sorted(MODEL.iterdir()) if p.suffix in ('.safetensors', '.json')},
+                      device=device, dtype='bfloat16' if device == 'cuda' else 'float32',
+                      threads=args.threads, batch_size=args.batch_size, torch=torch.__version__, transformers=transformers.__version__,
+                      max_new_tokens=MAX_TOKENS, do_sample=False, image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
+                      smoke_ids=sorted(smoke_ids))
     with lock_directory(output):
         config_path = output / 'run.json'
         records = output / 'samples'
@@ -267,40 +313,57 @@ def run(args):
             for index in range(0, len(pending), args.batch_size):
                 batch = pending[index:index + args.batch_size]
                 if infer is None:
-                    print(f'Loading local Base on {device}. Resume: {len(results)}/300', flush=True)
-                    infer = load_model(device, args.threads)
+                    print(f'{config["model"]}. Resume: {len(results)}/300', flush=True)
+                    if remote:
+                        key = os.environ.get('DASHSCOPE_API_KEY') or prompt_key()
+                        infer = load_remote(token_plan_client(key, 90), key)
+                    else:
+                        infer = load_model(device, args.threads)
                 print(f'Running {len(batch)} samples from {batch[0]["id"]}', flush=True)
                 start = time.monotonic()
                 outputs = infer(batch, root)
-                seconds = time.monotonic() - start
                 for sample, raw in zip(batch, outputs, strict=True):
+                    seconds = time.monotonic() - start
                     sid = sample['id']
                     result = dict(sample, **evaluate(sample, raw), batch_elapsed_seconds=seconds)
                     write_json(records / f'{sid}.json', result)
                     results[sid] = result
                     print(f"{len(results):3}/300 {sid} valid={bool(result['score']['valid_count'])} "
                           f"(batch {seconds:.1f}s)", flush=True)
-                save_result_table(output, results)
+                save_result_table(output, results, "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base")
             if phase_index == 0 and not (output / 'smoke.json').exists():
                 subset = {key: results[key] for key in sorted(smoke_ids)}
                 report = summarize(subset)
                 report['expected'] = 8
-                for task in TASKS:
-                    if not report['groups'][f'{task}/pt']['valid_count']:
-                        raise RuntimeError(f'Smoke produced no usable prediction for {task}')
+                for sample in smoke:
+                    expected = evaluate(sample, json.dumps(sample['label']))
+                    saved = subset[sample['id']]
+                    replay = evaluate(sample, saved['raw_output'])
+                    if (expected['score']['acc_at_5'] != 1 or not saved['raw_output'].strip()
+                            or any(saved[k] != v for k, v in replay.items())):
+                        raise RuntimeError(f"Smoke pipeline check failed for {sample['id']}")
+                report['scorable_count'] = sum(row['score']['valid_count'] for row in subset.values())
+                if not report['scorable_count']:
+                    raise RuntimeError('Smoke produced no scorable output')
                 write_json(output / 'smoke.json', report)
-                print('Smoke passed: every task returned a scorable prediction.', flush=True)
-        save_result_table(output, results)
+                print(f"Smoke passed: pipeline verified, {report['scorable_count']}/8 scorable model outputs.",
+                      flush=True)
+        save_result_table(output, results, "Qwen4-Max" if remote else "Qwen3-VL-4B-Instruct Base")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--dataset', type=Path, default=BENCH)
-    parser.add_argument('--output', type=Path, default=OUTPUT / 'spherical_bench_v1/base4b')
+    parser.add_argument('--backend', choices=('local', 'qwen4-max'), default='local')
+    parser.add_argument('--output', type=Path)
     parser.add_argument('--threads', type=positive_int, default=8)
     parser.add_argument('--batch-size', type=positive_int, default=8)
     parser.add_argument('--smoke-only', action='store_true')
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.output is None:
+        name = 'base4b' if args.backend == 'local' else 'qwen4-max'
+        args.output = OUTPUT / 'spherical_bench_v1' / name
+    run(args)
 
 
 if __name__ == '__main__':
