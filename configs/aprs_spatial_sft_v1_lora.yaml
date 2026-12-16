@@ -1,0 +1,9 @@
+# EXP014 inherits the original 4B BF16 base and Rank-64 language LoRA setup.
+dataset_dir: datasets/APRS_Spatial_SFT_v1
+dataset: spatial_sft_v1_train
+eval_dataset: spatial_sft_v1_validation
+
+output_dir: outputs/training/EXP014_qwen3vl4b_aprs_spatial_sft_v1_lora_r64
+optim: adamw_bnb_8bit
+eval_strategy: epoch
+save_total_limit: 2

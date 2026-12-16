@@ -23,6 +23,7 @@ from models.actions import parse_action
 
 from .runtime import (
     APRS_SMALL_FOV_EXPERIMENTS,
+    APRS_SPATIAL_SFT_CONFIG,
     DOG_LORA_EXPERIMENTS,
     EXP003_CONFIG,
     EXP003_SMOKE_ALPHA,
@@ -53,12 +54,15 @@ class TrainingChecks(TrainerCallback):
         self.cutoff_len = config["cutoff_len"]
         self.expect_eval = config["do_eval"]
         self.spatial = config["dataset"] == "spatial_reasoning_train"
+        self.spatial_choices = config["dataset"] == "spatial_sft_v1_train"
+        self.answers = Counter()
         self.actions = Counter()
         self.sequence_lengths = set()
         self.visual_tokens = set()
         self.losses = []
         self.experiment_id = experiment_id
         self.detailed = experiment_id == "EXP003" or experiment_id in DOG_LORA_EXPERIMENTS.values()
+        self.measure_steps = self.detailed or self.spatial_choices
         self.gpu_memory = None
         self.phase_memory = {}
         self.config = config
@@ -78,7 +82,7 @@ class TrainingChecks(TrainerCallback):
         parameters = inspect_parameters(model)
         self.base_report = self.inspect_base(model)
         self.trainable = sum(param.numel() for param in parameters.values())
-        if self.experiment_id:
+        if self.experiment_id or self.spatial_choices:
             lora = model.peft_config["default"]
             targets = Counter(name.split(".lora_")[0].rsplit(".", 1)[-1] for name in parameters)
             expected = {name: 2 * model.config.text_config.num_hidden_layers
@@ -86,7 +90,7 @@ class TrainingChecks(TrainerCallback):
             if (targets != expected or lora.r != self.config["lora_rank"]
                     or lora.lora_alpha != self.config["lora_alpha"]
                     or lora.lora_dropout != self.config["lora_dropout"] or not model.is_gradient_checkpointing):
-                raise RuntimeError(f"{self.experiment_id} does not match the expected LoRA or checkpointing settings.")
+                raise RuntimeError("Model does not match the expected LoRA or checkpointing settings.")
             self.base_report.update(total_parameters=sum(param.numel() for param in model.parameters()),
                                     trainable_tensors_by_target=targets, gradient_checkpointing=True)
         if self.detailed:
@@ -97,12 +101,20 @@ class TrainingChecks(TrainerCallback):
               flush=True)
         if not self.smoke:
             return
+        if self.spatial_choices:
+            optimizer = kwargs["optimizer"]
+            optimizer = getattr(optimizer, "optimizer", optimizer)
+            from bitsandbytes.optim import AdamW8bit, AdamW
+
+            if not isinstance(optimizer, (AdamW8bit, AdamW)) or optimizer.args.optim_bits != 8:
+                raise RuntimeError("Expected bitsandbytes 8-bit AdamW.")
+            self.base_report["optimizer"] = args.optim.value
         if self.gpu_memory:
             torch.cuda.reset_peak_memory_stats()
             self.gpu_memory.sample("train")
         self.start_step = state.global_step
         self.initial = {name: param.detach().cpu().clone() for name, param in parameters.items() if ".lora_B." in name}
-        if self.detailed:
+        if self.measure_steps:
             self.probe_name = next(iter(self.initial))
             self.probe_before_step = self.initial[self.probe_name]
         self.tokenizer = getattr(processing_class, "tokenizer", processing_class)
@@ -112,14 +124,15 @@ class TrainingChecks(TrainerCallback):
     def check_batch(self, model, positional, batch):
         grid = batch["image_grid_thw"]
         image_counts = (grid.prod(dim=-1) // model.config.vision_config.spatial_merge_size**2).tolist()
-        if len(image_counts) != 2 * len(batch["input_ids"]):
-            raise RuntimeError("Expected two image grids per sample.")
+        images_per_sample = 1 if self.spatial_choices else 2
+        if len(image_counts) != images_per_sample * len(batch["input_ids"]):
+            raise RuntimeError(f"Expected {images_per_sample} image grids per sample.")
         phase = "train" if model.training else "eval"
         if self.gpu_memory and phase == "eval" and not self.sequences["eval"]:
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             self.gpu_memory.sample("eval")
-        if self.detailed and model.training:
+        if self.measure_steps and model.training:
             self.step_microbatches += 1
         for index, (input_ids, labels, mask) in enumerate(zip(
             batch["input_ids"], batch["labels"], batch["attention_mask"], strict=True,
@@ -127,7 +140,8 @@ class TrainingChecks(TrainerCallback):
             active = mask.bool()
             if (labels[~active] != -100).any():
                 raise RuntimeError("Padding must not participate in the loss.")
-            counts = tuple(image_counts[2 * index:2 * index + 2])
+            start = images_per_sample * index
+            counts = tuple(image_counts[start:start + images_per_sample])
             if self.detailed:
                 self.sequences[phase][(int(active.sum()), *counts)] += 1
             self.check_sequence(input_ids[active], labels[active], counts)
@@ -136,7 +150,7 @@ class TrainingChecks(TrainerCallback):
         if len(input_ids) >= self.cutoff_len:
             raise RuntimeError("Sequence reached cutoff_len and may be truncated.")
         if sum(counts) != int((input_ids == self.image_token_id).sum()):
-            raise RuntimeError("Two image grids must match their expanded sequence tokens.")
+            raise RuntimeError("Image grids must match their expanded sequence tokens.")
         supervised = labels != -100
         if int(supervised.sum()) < 2 or not torch.equal(input_ids[supervised], labels[supervised]):
             raise RuntimeError("Assistant labels do not match input tokens.")
@@ -155,8 +169,13 @@ class TrainingChecks(TrainerCallback):
             if not match or not match["reasoning"].strip() or re.search(r"</?(?:reasoning|answer)\b", match["reasoning"]):
                 raise RuntimeError("Expected complete supervised reasoning and answer blocks.")
             target = match["action"]
-        action = parse_action(target)
-        self.actions[action["action"]] += 1
+        if self.spatial_choices:
+            if target not in ("1", "2", "3", "4", "5"):
+                raise RuntimeError("Expected a supervised answer consisting of one option number.")
+            self.answers[target] += 1
+        else:
+            action = parse_action(target)
+            self.actions[action["action"]] += 1
         self.visual_tokens.add(counts)
         self.sequence_lengths.add(len(input_ids))
 
@@ -165,13 +184,13 @@ class TrainingChecks(TrainerCallback):
             self.losses.append({"step": state.global_step, **logs})
 
     def on_step_begin(self, args, state, control, **kwargs):
-        if self.detailed and self.smoke:
+        if self.measure_steps and self.smoke:
             self.step_microbatches = 0
             torch.cuda.synchronize()
             self.step_started_at = perf_counter()
 
     def on_step_end(self, args, state, control, model, **kwargs):
-        if self.detailed and self.smoke:
+        if self.measure_steps and self.smoke:
             torch.cuda.synchronize()
             seconds = round(perf_counter() - self.step_started_at, 3)
             after = model.get_parameter(self.probe_name).detach().cpu()
@@ -252,7 +271,19 @@ class TrainingChecks(TrainerCallback):
         train_losses = [log["loss"] for log in self.losses if "loss" in log]
         eval_losses = [log["eval_loss"] for log in self.losses if "eval_loss" in log]
         grads = [log.get("grad_norm", 0) for log in self.losses if "loss" in log]
-        if (not self.changed or set(self.actions) != {"move", "stop"}
+        if self.spatial_choices:
+            report.pop("checked_actions_including_eval")
+            report.pop("visual_tokens_rgb_egosphere")
+            seconds = sum(step["seconds"] for step in self.steps)
+            report.update(experiment_id="EXP014", status="passed",
+                          answers_checked=self.answers, visual_tokens=sorted(self.visual_tokens),
+                          optimizer_step_timings=self.steps, mean_seconds_per_step=seconds / len(self.steps),
+                          microbatches_per_second=sum(self.answers.values()) / seconds)
+            targets_valid = (self.final_step - self.start_step == self.config["max_steps"]
+                             and len(self.steps) == self.config["max_steps"])
+        else:
+            targets_valid = set(self.actions) == {"move", "stop"}
+        if (not self.changed or not targets_valid
                 or len(train_losses) != self.final_step - self.start_step
                 or bool(eval_losses) != self.expect_eval
                 or not all(math.isfinite(value) and value > 0 for value in train_losses + eval_losses + grads)):
@@ -281,7 +312,7 @@ class TrainingChecks(TrainerCallback):
 
 
 def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
-    parser = argparse.ArgumentParser(description="Run SFT or a two-step smoke test.")
+    parser = argparse.ArgumentParser(description="Run SFT or the selected configuration’s smoke test.")
     modes = ("train", "smoke", "prepare") if LORA_EXPERIMENTS.keys() & set(extra_configs) else ("train", "smoke")
     parser.add_argument("mode", choices=modes, nargs="?", default="train")
     if extra_configs:
@@ -293,6 +324,7 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     args = parser.parse_args()
     name = getattr(args, "config", default_config)
     experiment_id = LORA_EXPERIMENTS.get(name)
+    spatial_choices = name == APRS_SPATIAL_SFT_CONFIG
     exp003 = name == EXP003_CONFIG
     dog = name in DOG_LORA_EXPERIMENTS
     detailed = exp003 or dog
@@ -302,8 +334,8 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     rank = getattr(args, "lora_rank", None)
     if rank is not None and not (exp003 and smoke):
         parser.error("--lora-rank requires EXP003 smoke mode")
-    if (detailed or aprs) and smoke and args.resume:
-        parser.error(f"{experiment_id} smoke requires a fresh run to verify optimizer updates")
+    if (detailed or aprs or spatial_choices) and smoke and args.resume:
+        parser.error(f"{experiment_id or name} smoke requires a fresh run to verify optimizer updates")
     config = load_config(name)
     if dog and ((config["dataset"], config["eval_dataset"]) != ("dog_train", "dog_val")
                 or config.get("do_predict") or config.get("adapter_name_or_path") or config.get("quantization_bit")):
@@ -317,9 +349,9 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         return
     if experiment_id and not smoke and args.output_dir:
         parser.error(f"{experiment_id} formal runs use the fixed experiment directory")
-    if (detailed or fov or aprs) and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
+    if (detailed or fov or aprs or spatial_choices) and any(os.getenv(f"ACCELERATE_USE_{backend}", "false").lower() == "true"
                                          for backend in ("DEEPSPEED", "FSDP")):
-        parser.error(f"{experiment_id} requires DeepSpeed and FSDP to be disabled")
+        parser.error(f"{experiment_id or name} requires DeepSpeed and FSDP to be disabled")
     if "LOCAL_RANK" not in os.environ:
         # LLaMA-Factory expects the distributed launcher even on a single GPU.
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
@@ -340,11 +372,11 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
     from llamafactory.train.tuner import run_exp
 
     register_template()
-    if experiment_id and (detailed or aprs or not smoke) and os.environ.get("WORLD_SIZE") != "1":
-        parser.error(f"{experiment_id} uses one GPU")
-    if ((detailed or fov or aprs)
+    if (spatial_choices or experiment_id and (detailed or aprs or not smoke)) and os.environ.get("WORLD_SIZE") != "1":
+        parser.error(f"{experiment_id or name} uses one GPU")
+    if ((detailed or fov or aprs or spatial_choices)
             and (not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False))):
-        parser.error(f"{experiment_id} requires a CUDA GPU with native BF16 support")
+        parser.error(f"{experiment_id or name} requires a CUDA GPU with native BF16 support")
     if experiment_id and not smoke:
         from .exp001 import run_formal
 
@@ -355,6 +387,9 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         raise SystemExit("CUDA GPU unavailable. Check NVIDIA device access with nvidia-smi.")
     torch.cuda.reset_peak_memory_stats()
     formal_dirs = [Path(load_config(item)["output_dir"]).resolve() for item in LORA_EXPERIMENTS]
+    spatial_formal_dir = Path(load_config(APRS_SPATIAL_SFT_CONFIG)["output_dir"]).resolve()
+    if smoke or not spatial_choices:
+        formal_dirs.append(spatial_formal_dir)
     if smoke:
         output = Path(config["output_dir"])
         if exp003:
@@ -365,7 +400,10 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
                       max_samples=16, max_steps=2, logging_steps=1, logging_nan_inf_filter=False,
                       save_strategy="steps", save_steps=1,
                       preprocessing_num_workers=1, plot_loss=False, warmup_ratio=0.0)
-        if detailed:
+        if spatial_choices:
+            config.update(max_steps=5, max_samples=None, do_eval=False, eval_dataset=None,
+                          eval_strategy="no", save_strategy="no", save_steps=500)
+        elif detailed:
             # LLaMA-Factory runs the final evaluation after saving the adapter.
             config["eval_strategy"] = "no"
         elif config["do_eval"]:
@@ -392,6 +430,15 @@ def run_training(default_config, *, entrypoint, inspect_base, extra_configs=()):
         with TemporaryDirectory(prefix="aprs-action-200-") as directory:
             restore_control(Path(directory), Path(config["dataset_dir"]) / "hos_train.jsonl")
             run_exp({**config, "dataset_dir": directory, "media_dir": directory}, callbacks=[checks])
+    elif spatial_choices and smoke:
+        from .exp004 import GpuMemory
+
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "smoke_config.json").write_text(json.dumps(config, indent=2) + "\n")
+        with GpuMemory() as checks.gpu_memory:
+            run_exp(config, callbacks=[checks])
+            checks.write_report(config["output_dir"], started_at)
+        return
     elif detailed:
         from .exp001 import capture_log, write_json
 

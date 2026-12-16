@@ -3,6 +3,7 @@
 import os
 
 from .runtime import (
+    APRS_SPATIAL_SFT_CONFIG,
     LORA_200_CONFIGS,
     LORA_EXPERIMENTS,
     check_bf16_base,
@@ -25,5 +26,5 @@ if __name__ == "__main__":
 
     run_training(
         "lora", entrypoint="training.train_lora", inspect_base=inspect_base,
-        extra_configs=(*LORA_200_CONFIGS, *LORA_EXPERIMENTS),
+        extra_configs=(*LORA_200_CONFIGS, *LORA_EXPERIMENTS, APRS_SPATIAL_SFT_CONFIG),
     )
