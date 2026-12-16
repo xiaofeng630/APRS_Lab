@@ -117,3 +117,20 @@
 框高9°，宽随纬度调整以控制球面面积；使用统一细线及R/A/B字母，不填色、不标赢家。单区域的正负样本在相同位置一一匹配；区域覆盖图像中心划分的四象限，位置配额在 `validation.json` 中明确报告。原始1920×960历史PNG及掩码原样复制，只有实际模型输入图增加标记，保留灰网格。干净历史、源姿态、标签和掩码均为离线检查材料，不作为额外输入。
 
 查看器 <http://127.0.0.1:8770/> 可切换任务，查看实际问题、标注图、同框不同历史的离线对照；展开检查区可看原历史、区域观测比例、区域掩码、历史掩码和高分辨率结果。继续兼容既有动作v1/v2数据集。构建器拒绝覆盖非空输出或把输出放入源v2目录；`manifest.json` 记录源v2全部文件SHA-256，构建及验证前后都检查保持不变。本轮不训练、不调用任何模型，数据仅保存在本地。
+
+## 基础空间诊断的两模型评测
+
+```bash
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.spatial_foundations --backend base4b --smoke-only
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.spatial_foundations --backend base4b
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.spatial_foundations --backend qwen4-max --smoke-only
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.spatial_foundations --backend qwen4-max
+~/miniconda3/envs/qwen_vl/bin/python -m evaluation.spatial_foundations --compare
+~/miniconda3/envs/qwen_vl/bin/python -m unittest tests.test_spatial_foundations_evaluation
+```
+
+两模型先跑相同8条（每任务两对完整历史），全部为有效二选一答案后继续92条；烟测计入100条，恢复时不重复请求已保存样本。也可省略 `--smoke-only` 命令，由正式入口自动按两阶段执行。程序核对 `outputs/evaluation/action_reasoning_smoke_v2/` 下对应模型的参考配置：Base权重SHA-256、BF16、贪心、batch=2、8线程及软件版本不变；Qwen4-Max继续使用同一Token Plan端点、`enable_thinking=false`、temperature=0、并发4。均为64输出token、65536–737280像素预算；复用同一模型加载、图像预处理和远端传输函数。凭据读取方式与此前相同。
+
+问题和输入图原样使用基础集记录，唯一有效输出是去除首尾空白后的单个1或2（3/4及解释性文字均无效）。单区域1=已观测、2=未观测；双区域1=A、2=B。每任务准确率、有效输出率以50条为分母；答案分布同时保存1、2、无效的数量及占比。历史对照指标以该任务全部25对为分母：成对正确要求两端均正确；决策改变要求两端均为有效且不同答案。标准答案每对翻转，因此正确改变/全部对数与成对正确率相同；额外保存改变内正确率。
+
+输出在 `outputs/evaluation/spatial_foundations_smoke_v1/{base4b,qwen4-max}/`：`run.json`、`smoke.json`、`samples/*.json`（原始回复、输入和逐样本评分）、`sample_scores.csv`、`summary.json`、`history_pairs.json/csv`、`REPORT.md`、`integrity.json`。对比入口要求两模型各100条全部完成并且数据指纹/解析口径一致，写入同根目录的 `base4b_vs_qwen4_max/`，保存 `comparison.json`、`REPORT.md`、`metrics.csv`、`sample_comparison.csv`、`history_pair_comparison.csv`。后两份CSV保留两模型原文。所有结果仅在本地，不修改数据集、不训练。
