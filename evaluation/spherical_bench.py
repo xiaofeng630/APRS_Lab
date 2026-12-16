@@ -1,0 +1,307 @@
+"""Run the local Qwen3-VL-4B-Instruct base on APRS_Spherical_Bench_v1."""
+import argparse
+import json
+import math
+import random
+from collections import Counter
+import time
+from pathlib import Path
+from statistics import mean
+
+from configs.paths import ROOT
+from data_builder.prepare import read_jsonl
+from data_builder.spatial_smoke import sha
+from data_builder.spherical_bench import TASKS
+from data_builder.teacher import lock_directory
+from evaluation import OUTPUT, positive_int, write_json
+from evaluation.spherical_metrics import score
+from memory.projection import erp_pixel_to_angles
+from models.inference import IMAGE_MAX_PIXELS, IMAGE_MIN_PIXELS, training_image
+
+MODEL = Path('/home/xiaofeng/models/Qwen3-VL-4B-Instruct')
+BENCH = ROOT / 'datasets/APRS_Spherical_Bench_v1'
+MAX_TOKENS = 64
+RELATIVE = TASKS[2]
+
+
+def read_samples(root):
+    manifest = json.loads((root / 'manifest.json').read_text())
+    tables = {task: read_jsonl(root / f'{task}.jsonl') for task in TASKS}
+    main = {}
+    files = {root / 'manifest.json', root / 'paired_2d.jsonl', *(root / f'{task}.jsonl' for task in TASKS)}
+    for item in manifest['samples']:
+        sid, task = item['id'], item['task']
+        if sid in main or sid != f"{task}-{item['row']:03d}":
+            raise ValueError(f'Unexpected sample ID: {sid}')
+        meta_path = root / item['metadata']
+        files.add(meta_path)
+        meta = json.loads(meta_path.read_text())
+        row = tables[task][item['row']]
+        question, answer = (m['value'] for m in row['conversations'])
+        if json.loads(answer) != meta['label']:
+            raise ValueError(f'Label mismatch: {sid}')
+        main[sid] = dict(id=sid, task=task, variant='pt', images=row['images'], question=question,
+                         label=meta['label'], start=meta.get('a'), review_status=meta.get('review_status'))
+    pairs = {}
+    for row in read_jsonl(root / 'paired_2d.jsonl'):
+        original = main[row['source_id']]
+        question, answer = (m['value'] for m in row['conversations'])
+        if (original['images'] != row['images'] or original['task'] not in TASKS[:2]
+                or row['id'] != original['id'] + '-2d' or row['id'] in pairs):
+            raise ValueError(f"Invalid pair: {row['id']}")
+        xy_label = json.loads(answer)
+        expected = [original['label'][k] for k in ('pan', 'tilt')]
+        actual = erp_pixel_to_angles(xy_label['x'], xy_label['y'], 1000, 1000)
+        if any(abs(a - b) > 2e-6 for a, b in zip(expected, actual, strict=True)):
+            raise ValueError(f"2D label disagrees with PT label: {row['id']}")
+        pairs[row['id']] = dict(original, id=row['id'], source_id=original['id'],
+                               variant='2d', question=question, xy_label=xy_label)
+    samples = list(main.values()) + list(pairs.values())
+    if (Counter(s['task'] for s in main.values()) != dict.fromkeys(TASKS, 50)
+            or Counter(s['task'] for s in pairs.values()) != dict.fromkeys(TASKS[:2], 50)):
+        raise ValueError('Expected 50 main samples per task and 100 matched controls')
+    for sample in samples:
+        if sample['question'].count('<image>') != len(sample['images']):
+            raise ValueError(f"Image placeholder mismatch: {sample['id']}")
+        for rel in sample['images']:
+            path = (root / rel).resolve()
+            if not path.is_relative_to(root) or not path.is_file():
+                raise ValueError(f'Invalid image: {rel}')
+            files.add(path)
+    return samples, {str(path.relative_to(root)): sha(path) for path in sorted(files)}
+
+
+def json_text(raw):
+    """Accept a whole JSON response, optionally wrapped in one Markdown fence."""
+    lines = raw.strip().splitlines()
+    if len(lines) >= 3 and lines[0].lower() in ('```json', '```') and lines[-1] == '```':
+        return '\n'.join(lines[1:-1]).strip()
+    return raw.strip()
+
+
+def evaluate(sample, raw):
+    cleaned = json_text(raw)
+    try:
+        parsed = json.loads(cleaned)
+    except ValueError:
+        parsed = None
+    xy = sample['variant'] == '2d'
+    relative = sample['task'] == RELATIVE
+    keys = ('x', 'y') if xy else ('delta_pan', 'delta_tilt') if relative else ('pan', 'tilt')
+    prediction = None
+    if isinstance(parsed, dict) and set(parsed) == set(keys):
+        values = [parsed[k] for k in keys]
+        if all(type(v) in (int, float) and -1000 <= v <= 1000 and math.isfinite(v) for v in values):
+            prediction = parsed
+    pt = prediction
+    if xy:
+        pt = None
+        if prediction and all(0 <= v <= 1000 for v in prediction.values()):
+            pt = dict(zip(('pan', 'tilt'), erp_pixel_to_angles(prediction['x'], prediction['y'], 1000, 1000)))
+    scoring = dict(prediction=json.dumps(pt), label=sample['label'], start=sample['start'])
+    metrics = score([scoring], relative=relative)
+    return dict(raw_output=raw, prediction=prediction, prediction_pt=pt if metrics['valid_count'] else None,
+                score=metrics, scoring_input=scoring)
+
+
+def load_model(device, threads):
+    import torch
+    from transformers import AutoModelForImageTextToText, AutoProcessor, GenerationConfig
+
+    torch.set_num_threads(threads)
+    processor = AutoProcessor.from_pretrained(MODEL, local_files_only=True)
+    dtype = torch.bfloat16 if device == 'cuda' else torch.float32
+    model, loading = AutoModelForImageTextToText.from_pretrained(
+        MODEL, dtype=dtype, device_map={'': device}, local_files_only=True, output_loading_info=True)
+    if any(loading.values()) or getattr(model, 'peft_config', None):
+        raise RuntimeError(f'Expected a complete base model without adapters: {loading}')
+    model.eval()
+    generation = GenerationConfig(do_sample=False, max_new_tokens=MAX_TOKENS, use_cache=True,
+                                  eos_token_id=model.generation_config.eos_token_id,
+                                  pad_token_id=processor.tokenizer.pad_token_id)
+
+    @torch.inference_mode()
+    def infer(samples, root):
+        import numpy as np
+        from PIL import Image
+
+        conversations = []
+        for sample in samples:
+            parts = []
+            for index, segment in enumerate(sample['question'].split('<image>')):
+                if segment.strip():
+                    parts.append({'type': 'text', 'text': segment.strip()})
+                if index < len(sample['images']):
+                    with Image.open(root / sample['images'][index]) as image:
+                        rgb = training_image(np.asarray(image.convert('RGB')))
+                    parts.append({'type': 'image', 'image': rgb})
+            conversations.append([{'role': 'user', 'content': parts}])
+        inputs = processor.apply_chat_template(
+            conversations, tokenize=True, add_generation_prompt=True, return_dict=True,
+            return_tensors='pt', processor_kwargs={'padding': True, 'padding_side': 'left'}).to(device)
+        if len(inputs['image_grid_thw']) != sum(len(s['images']) for s in samples):
+            raise RuntimeError('Processor image count does not match input')
+        output = model.generate(**inputs, generation_config=generation)
+        tokens = output[:, inputs['input_ids'].shape[1]:]
+        return processor.batch_decode(tokens, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+
+    return infer
+
+
+def summarize(results):
+    groups = {}
+    pairs = {}
+    for task in TASKS:
+        for variant in ('pt', '2d'):
+            rows = [r for r in results.values() if r['task'] == task and r['variant'] == variant]
+            if rows:
+                metrics = score([r['scoring_input'] for r in rows], relative=task == RELATIVE)
+                metrics.pop('json_valid_rate')  # PT conversion already passed through JSON serialization.
+                metrics['valid_output_rate'] = metrics['valid_count'] / len(rows)
+                groups[f'{task}/{variant}'] = metrics
+        if task not in TASKS[:2]:
+            continue
+        deltas, wins = [], dict(direct=0, control=0, tie=0, both_invalid=0, direct_only=0, control_only=0)
+        for row in results.values():
+            if row['task'] != task or row['variant'] != '2d' or row['source_id'] not in results:
+                continue
+            control = row['score']['mean_spherical_angular_error']
+            direct = results[row['source_id']]['score']['mean_spherical_angular_error']
+            if control is None or direct is None:
+                wins['both_invalid' if control is direct else 'direct_only' if control is None else 'control_only'] += 1
+            else:
+                deltas.append(control - direct)
+                wins['tie' if abs(control - direct) < 1e-9 else 'control' if control < direct else 'direct'] += 1
+        if sum(wins.values()):
+            pairs[task] = dict(count=sum(wins.values()), both_valid=len(deltas), **wins,
+                               mean_control_minus_direct_deg=mean(deltas) if deltas else None)
+    return dict(completed=len(results), expected=300, groups=groups, paired=pairs,
+                object_localization_status='preliminary_pending_human_review')
+
+
+def save_result_table(output, results):
+    report = summarize(results)
+    write_json(output / 'summary.json', report)
+    columns = (
+        ('Pan MAE (deg)', 'yaw_mae'), ('Tilt MAE (deg)', 'pitch_mae'),
+        ('Mean angular error (deg)', 'mean_spherical_angular_error'),
+        ('Acc@5°', 'acc_at_5'), ('Acc@10°', 'acc_at_10'), ('Acc@15°', 'acc_at_15'),
+        ('Valid', 'valid_output_rate'),
+    )
+    lines = [f"# Qwen3-VL-4B-Instruct Base · {report['completed']}/300",
+             '', '| Task / format | n | ' + ' | '.join(label for label, _ in columns) + ' |',
+             '| ' + ' | '.join(['---'] * (2 + len(columns))) + ' |']
+    for name, metrics in report['groups'].items():
+        values = []
+        for _, key in columns:
+            value = metrics[key]
+            values.append('—' if value is None else f'{value:.1%}' if key.startswith(('acc_', 'valid_'))
+                          else f'{value:.2f}')
+        lines.append('| ' + ' | '.join([name, str(metrics['count']), *values]) + ' |')
+    lines += ['', 'Object localization is preliminary pending human review.',
+              'Errors use scorable outputs. Accuracy counts invalid outputs as failures.']
+    if report['paired']:
+        lines += ['', '## Paired comparison (2D converted to PT)', '']
+        for task, data in report['paired'].items():
+            delta = data['mean_control_minus_direct_deg']
+            difference = f'{delta:+.2f}°' if delta is not None else '—'
+            lines.append(
+                f"- {task} · {data['count']} pairs, {data['both_valid']} both valid. "
+                f"2D lower error {data['control']}, direct PT lower error {data['direct']}, ties {data['tie']}. "
+                f"Valid only in 2D {data['control_only']}, valid only in PT {data['direct_only']}, "
+                f"both invalid {data['both_invalid']}. Mean 2D minus PT error {difference}.")
+    lines += ['', '## Failure examples', '']
+    for task in TASKS:
+        failures = []
+        for row in results.values():
+            if row['task'] != task or row['variant'] != 'pt' or row['score']['acc_at_15']:
+                continue
+            error = row['score']['mean_spherical_angular_error']
+            failures.append((error if error is not None else math.inf, row))
+        if failures:
+            error, row = max(failures, key=lambda pair: pair[0])
+            outcome = f'{error:.2f}°' if math.isfinite(error) else 'invalid'
+            raw = json.dumps(row['raw_output'], ensure_ascii=False)
+            lines += [f"- {row['id']} · {outcome}. Label {json.dumps(row['label'])}.",
+                      '', '      ' + raw, '']
+    path = output / 'comparison.md'
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+    temporary.replace(path)
+
+
+def run(args):
+    import torch
+    import transformers
+
+    root, output = args.dataset.resolve(), args.output.resolve()
+    if output.is_relative_to(root):
+        raise ValueError('Results must be written outside the dataset')
+    samples, hashes = read_samples(root)
+    rng = random.Random(42)
+    smoke = [s for task in TASKS for s in rng.sample(
+        [x for x in samples if x['task'] == task and x['variant'] == 'pt'], 2)]
+    smoke_ids = {s['id'] for s in smoke}
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    config = dict(model=str(MODEL), adapter=None, dataset=str(root), files=hashes,
+                  model_files={p.name: [p.stat().st_size, p.stat().st_mtime_ns]
+                               for p in sorted(MODEL.iterdir()) if p.suffix in ('.safetensors', '.json')},
+                  device=device, dtype='bfloat16' if device == 'cuda' else 'float32',
+                  threads=args.threads, batch_size=args.batch_size, torch=torch.__version__, transformers=transformers.__version__,
+                  max_new_tokens=MAX_TOKENS, do_sample=False, image_budget=[IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
+                  smoke_ids=sorted(smoke_ids))
+    with lock_directory(output):
+        config_path = output / 'run.json'
+        records = output / 'samples'
+        records.mkdir(exist_ok=True)
+        if config_path.exists() and json.loads(config_path.read_text()) != config:
+            raise ValueError('Run configuration changed. Use a new output directory.')
+        write_json(config_path, config)
+        results = {p.stem: json.loads(p.read_text()) for p in records.glob('*.json')}
+        infer = None
+        phases = [smoke]
+        if not args.smoke_only:
+            phases.append([s for s in samples if s['id'] not in smoke_ids])
+        for phase_index, phase in enumerate(phases):
+            pending = [sample for sample in phase if sample['id'] not in results]
+            for index in range(0, len(pending), args.batch_size):
+                batch = pending[index:index + args.batch_size]
+                if infer is None:
+                    print(f'Loading local Base on {device}. Resume: {len(results)}/300', flush=True)
+                    infer = load_model(device, args.threads)
+                print(f'Running {len(batch)} samples from {batch[0]["id"]}', flush=True)
+                start = time.monotonic()
+                outputs = infer(batch, root)
+                seconds = time.monotonic() - start
+                for sample, raw in zip(batch, outputs, strict=True):
+                    sid = sample['id']
+                    result = dict(sample, **evaluate(sample, raw), batch_elapsed_seconds=seconds)
+                    write_json(records / f'{sid}.json', result)
+                    results[sid] = result
+                    print(f"{len(results):3}/300 {sid} valid={bool(result['score']['valid_count'])} "
+                          f"(batch {seconds:.1f}s)", flush=True)
+                save_result_table(output, results)
+            if phase_index == 0 and not (output / 'smoke.json').exists():
+                subset = {key: results[key] for key in sorted(smoke_ids)}
+                report = summarize(subset)
+                report['expected'] = 8
+                for task in TASKS:
+                    if not report['groups'][f'{task}/pt']['valid_count']:
+                        raise RuntimeError(f'Smoke produced no usable prediction for {task}')
+                write_json(output / 'smoke.json', report)
+                print('Smoke passed: every task returned a scorable prediction.', flush=True)
+        save_result_table(output, results)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--dataset', type=Path, default=BENCH)
+    parser.add_argument('--output', type=Path, default=OUTPUT / 'spherical_bench_v1/base4b')
+    parser.add_argument('--threads', type=positive_int, default=8)
+    parser.add_argument('--batch-size', type=positive_int, default=8)
+    parser.add_argument('--smoke-only', action='store_true')
+    run(parser.parse_args())
+
+
+if __name__ == '__main__':
+    main()
