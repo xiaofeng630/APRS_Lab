@@ -1,0 +1,11 @@
+<!doctype html><html lang="zh"><meta charset="utf-8"><title>Action Spatial Smoke</title>
+<style>body{font:16px system-ui;margin:24px;background:#f1f4f8;color:#172235}button,select{font:inherit;padding:7px}img{max-width:100%;border:1px solid #aaa}section{background:white;padding:15px;margin:14px 0;border-radius:8px}.inputs{display:grid;grid-template-columns:1fr 2fr;gap:15px}pre{white-space:pre-wrap}label{margin-right:1em}</style>
+<h1>Action Spatial Smoke</h1><select id="filter"><option value="">全部任务</option><option>future_view_localization</option><option>observation_gain_prediction</option><option>candidate_action_comparison</option></select> <button id="prev">上一条</button> <button id="next">下一条</button> <span id="position"></span>
+<section><h2>模型实际输入</h2><div class="inputs"><div>当前视角<img id="current"></div><div>历史 EgoSphere<img id="ego"></div></div><h3>问题</h3><pre id="question"></pre></section>
+<section><h2>离线标签与可视化</h2><p>青色：当前视野轮廓；黄色：所选未来视野轮廓；红色：新增观测区域。</p><p>标准答案：<strong id="answer"></strong></p><div id="candidates"></div><img id="overlay"></section>
+<script>
+let all=[], list=[], n=0, meta; const $=id=>document.getElementById(id);
+function url(kind, candidate=0){return '/api/image?id='+encodeURIComponent(list[n].id)+'&kind='+kind+'&candidate='+candidate}
+async function show(){if(!list.length)return; n=(n+list.length)%list.length; let v=await (await fetch('/api/sample?id='+encodeURIComponent(list[n].id))).json();meta=v.metadata; $('position').textContent=`${n+1}/${list.length} ${list[n].id}`;$('current').src=url('current_rgb');$('ego').src=url('egosphere');$('question').textContent=v.row.conversations[0].value;$('answer').textContent=v.row.conversations[1].value;$('candidates').replaceChildren();meta.candidates.forEach((c,i)=>{let label=document.createElement('label'),radio=document.createElement('input');radio.type='radio';radio.name='candidate';radio.checked=i===0;radio.onchange=()=>{$('overlay').src=url('overlay',i)};label.append(radio,`${i+1}: [${c.action.join(', ')}] 收益 ${c.gain.toFixed(4)}`);$('candidates').append(label)});$('overlay').src=url('overlay')}
+$('prev').onclick=()=>{n--;show()};$('next').onclick=()=>{n++;show()};$('filter').onchange=()=>{list=all.filter(x=>!$('filter').value||x.task===$('filter').value);n=0;show()};fetch('/api/index').then(r=>r.json()).then(x=>{all=x;list=x;show()});
+</script></html>
