@@ -73,6 +73,7 @@ EXP008_TEST200 = OUTPUT / "EXP008_smallfov_test200"
 FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
 FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
 TEST265_CLEAN = "APRS_Test_SmallFOV_265_Clean"
+TEST400_CLEAN = "APRS_Test_SmallFOV_400_Clean"
 API_ATTEMPTS = 3
 SEARCH_METRICS = {
     "sr_search": "SR_search", "as_search": "AS_search", "spl_search": "SPL_search",
@@ -182,7 +183,7 @@ def load_full_selection(dataset):
     path = dataset / "tasks/test.json"
     metadata = read_json(dataset / "metadata.json")
     release = metadata.get("dataset")
-    fixed_counts = {"APRS_Test_SmallFOV_400": 400, TEST265_CLEAN: 265}
+    fixed_counts = {"APRS_Test_SmallFOV_400": 400, TEST265_CLEAN: 265, TEST400_CLEAN: 400}
     expected = {"dataset": release if release in fixed_counts else "APRS_Test_SmallFOV",
                 "schema_version": 1, "official_split": "test",
                 "camera": CAMERA_METADATA, "step_deg": STEP, "minimum_visibility": STOP_THRESHOLD,
@@ -224,12 +225,19 @@ def load_full_selection(dataset):
                 or sampling["sample_size"] != count or sampling["seed"] != SEED):
             raise ValueError(f"{release} 任务数或冻结抽样清单不一致")
         fingerprint_files = ["tasks/test.json", "tasks/excluded.json", "sampling.json"]
-        if release == TEST265_CLEAN:
-            subset = "subsets/all_265.json"
+        if release in (TEST265_CLEAN, TEST400_CLEAN):
+            subset = f"subsets/all_{count}.json"
             if (read_json(dataset / subset) != list(tasks)
                     or set(metadata["panoramas"]) != {f"panoramas/{name}" for name in hashes}):
-                raise ValueError("Test265-Clean 冻结任务清单或全景索引不一致")
+                raise ValueError(f"{release} 冻结任务清单或全景索引不一致")
             fingerprint_files.extend((subset, "task_sources.json"))
+        if release == TEST400_CLEAN:
+            base_subset = "subsets/from_test265.json"
+            added_subset = "subsets/additional_135.json"
+            if (read_json(dataset / base_subset) != list(tasks)[:265]
+                    or read_json(dataset / added_subset) != list(tasks)[265:]):
+                raise ValueError("Test400-Clean 冻结补齐子集与完整顺序不一致")
+            fingerprint_files.extend((base_subset, added_subset))
         fingerprint = {name: file_hash(dataset / name) for name in fingerprint_files}
         fingerprint.update({f"panoramas/{name}": digest for name, digest in hashes.items()})
         digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
