@@ -1,4 +1,4 @@
-"""Local visual inspection of the PanoSpace-Bench BFOV annotations."""
+"""Local visual inspection of PanoWorld annotations."""
 
 import argparse
 import json
@@ -7,12 +7,13 @@ import sqlite3
 from collections import Counter
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import cv2
 import numpy as np
 
 from memory.projection import erp_to_perspective
+from .archive import OutdoorSample
 from .prepare_train import HFOV, TRAIN_FILES, VFOV
 
 DEFAULT_DATASET = Path("/home/xiaofeng/datasets/PanoWorld_sample")
@@ -192,15 +193,27 @@ class TrainViewer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", port), Handler)
 
 
+class OutdoorViewer(ThreadingHTTPServer):
+    def __init__(self, port, sample, catalog):
+        self.sample = sample
+        self.catalog = catalog
+        super().__init__(("127.0.0.1", port), Handler)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def reply(self, status, mime, body):
+    def reply(self, status, mime, body, headers=()):
         self.send_response(status)
         self.send_header("Content-Type", mime)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in headers:
+            self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # The browser can cancel an outdated preview.
 
     def reply_json(self, value, status=200):
         self.reply(status, "application/json; charset=utf-8",
@@ -215,7 +228,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if not self.trusted():
             return self.reply_json({"error": "请使用启动时打印的本地地址。"}, 403)
-        route = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        route = url.path
+        if isinstance(self.server, OutdoorViewer):
+            return self.outdoor_get(route, url.query)
         if route in ASSETS:
             name, mime = ASSETS[route]
             return self.reply(200, f"{mime}; charset=utf-8", Path(__file__).with_name(name).read_bytes())
@@ -241,6 +257,45 @@ class Handler(BaseHTTPRequestHandler):
                     if mode in ("target", *FOVS):
                         jpeg = render(path, self.server.samples[index]["target_bfov"], mode)
                         return self.reply(200, "image/jpeg", jpeg)
+                except (OSError, ValueError, cv2.error) as error:
+                    return self.reply_json({"error": str(error)}, 422)
+        return self.reply_json({"error": "找不到资源。"}, 404)
+
+    def outdoor_get(self, route, query):
+        if route in ("/", "/outdoor.js", "/outdoor.css", "/style.css"):
+            name, mime = {"/": ("outdoor.html", "text/html"),
+                          "/outdoor.js": ("outdoor.js", "text/javascript"),
+                          "/outdoor.css": ("outdoor.css", "text/css"),
+                          "/style.css": ASSETS["/style.css"]}[route]
+            return self.reply(200, f"{mime}; charset=utf-8", Path(__file__).with_name(name).read_bytes())
+        if route == "/api/data":
+            return self.reply_json(self.server.catalog)
+        sample = self.server.sample
+        parts = route.strip("/").split("/")
+        if (len(parts) == 3 and parts[0] == "scene"
+                and parts[1].isascii() and parts[1].isdecimal() and len(parts[1]) <= 3):
+            index, action = int(parts[1]), parts[2]
+            if index < len(sample.scenes):
+                try:
+                    if action == "targets":
+                        return self.reply_json(sample.targets[index])
+                    if action == "annotations":
+                        return self.reply_json(sample.rows[index])
+                    if action == "erp":
+                        return self.reply(200, "image/jpeg", sample.jpeg(index))
+                    if action == "view":
+                        params = parse_qs(query)
+                        try:
+                            pan, tilt = (float(params[key][0]) for key in ("pan", "tilt"))
+                            target = int(params["target"][0]) if "target" in params else None
+                            if (not (-180 <= pan <= 180 and -90 <= tilt <= 90)
+                                    or target is not None and not 0 <= target < len(sample.targets[index])):
+                                raise ValueError
+                        except (KeyError, ValueError):
+                            return self.reply_json({"error": "无效的 Pan、Tilt 或目标编号。"}, 400)
+                        jpeg, fraction = sample.render(index, target, pan, tilt)
+                        headers = () if fraction is None else (("X-Visible-Fraction", str(fraction)),)
+                        return self.reply(200, "image/jpeg", jpeg, headers)
                 except (OSError, ValueError, cv2.error) as error:
                     return self.reply_json({"error": str(error)}, 422)
         return self.reply_json({"error": "找不到资源。"}, 404)
@@ -278,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.trusted(post=True):
             return self.reply_json({"error": "请使用启动时打印的本地地址。"}, 403)
-        if isinstance(self.server, TrainViewer) or self.path != "/api/review":
+        if not isinstance(self.server, Viewer) or self.path != "/api/review":
             return self.reply_json({"error": "找不到资源。"}, 404)
         try:
             length = int(self.headers.get("Content-Length", "0"))
@@ -306,13 +361,27 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dataset", type=Path, default=DEFAULT_DATASET)
+    parser.add_argument("--dataset", type=Path)
     parser.add_argument("--port", type=int, default=8776)
     parser.add_argument("--review-db", type=Path, default=DEFAULT_REVIEWS)
     parser.add_argument("--stats", action="store_true", help="Print stats and exit")
-    parser.add_argument("--train", action="store_true", help="Browse prepared training panoramas")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--train", action="store_true", help="Browse prepared training panoramas")
+    mode.add_argument("--outdoor-sample", action="store_true", help="Browse 100 matched outdoor release panoramas")
+    parser.add_argument("--seed", type=int, default=42, help="Random seed for --outdoor-sample")
     args = parser.parse_args()
-    dataset = args.dataset.resolve()
+    default = Path.home() / "datasets/PanoWorld" if args.outdoor_sample else DEFAULT_DATASET
+    dataset = (args.dataset or default).expanduser().resolve()
+    if args.outdoor_sample:
+        sample = OutdoorSample(dataset / "images/outdoor-000250.tar",
+                               dataset / "metadata/outdoor-000005.jsonl.gz", args.seed)
+        catalog = {"scenes": sample.scenes, "matched": sample.matched, "seed": args.seed, "fov": FOVS["camera"]}
+        if args.stats:
+            print(json.dumps(catalog, indent=2, ensure_ascii=False))
+            return
+        with OutdoorViewer(args.port, sample, catalog) as server:
+            serve(server, f"{len(sample.scenes)}/{sample.matched} matched panoramas · seed {args.seed}")
+        return
     if args.train:
         if args.stats:
             print((dataset / TRAIN_FILES / "stats.json").read_text(encoding="utf-8"), end="")

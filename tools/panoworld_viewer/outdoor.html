@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PanoWorld · 全景标注查看器</title>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/outdoor.css">
+  <script defer src="/outdoor.js"></script>
+</head>
+<body>
+  <main>
+    <h1>PanoWorld 全景标注查看器</h1>
+    <p id="startup" role="status">正在读取样本…</p>
+    <section id="viewer" hidden>
+      <div class="toolbar">
+        <div class="navigation">
+          <button id="prev">上一张</button>
+          <select id="scene" aria-label="选择全景图"></select>
+          <button id="next">下一张</button>
+        </div>
+        <span id="count"></span>
+      </div>
+      <div class="views">
+        <figure>
+          <figcaption><strong>原始全景图</strong><span id="resolution"></span></figcaption>
+          <div class="outdoor-stage erp-stage">
+            <img id="erp-image" alt="等距柱状全景图">
+            <div id="boxes"></div>
+            <span id="heading-marker" aria-hidden="true"></span>
+          </div>
+          <p id="scene-status" role="status"></p>
+          <p class="outdoor-caption"><span id="annotation-sizes"></span> <a id="annotations">完整原始标注 JSON</a></p>
+        </figure>
+        <figure>
+          <figcaption><strong>当前视角</strong><span id="fov"></span></figcaption>
+          <div class="outdoor-stage preview-stage">
+            <img id="view-image" alt="当前 Pan 和 Tilt 对应的透视图" hidden>
+          </div>
+          <form id="pose">
+            <label for="pan">Pan</label>
+            <input id="pan-slider" aria-label="Pan 滑块" type="range" min="-180" max="180" step="0.1">
+            <input id="pan" aria-label="Pan（度）" type="number" min="-180" max="180" step="any" required>
+            <label for="tilt">Tilt</label>
+            <input id="tilt-slider" aria-label="Tilt 滑块" type="range" min="-90" max="90" step="0.1">
+            <input id="tilt" aria-label="Tilt（度）" type="number" min="-90" max="90" step="any" required>
+          </form>
+          <p class="outdoor-caption">Pan 向右为正，Tilt 向上为正。十字标记当前相机朝向。</p>
+          <p id="view-status" role="status"></p>
+          <p id="visibility" aria-live="polite"></p>
+        </figure>
+      </div>
+      <section aria-labelledby="targets-heading">
+        <h2 id="targets-heading">目标标注</h2>
+        <div id="targets"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

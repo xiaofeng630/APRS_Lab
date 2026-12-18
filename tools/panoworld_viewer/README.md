@@ -1,5 +1,23 @@
 # PanoWorld 标注复核
 
+## Outdoor 发布分片抽样
+
+在 APRS_Lab 根目录用已有的 `qwen_vl` 环境运行。
+
+```bash
+python -m tools.panoworld_viewer --outdoor-sample --port 8780
+```
+
+访问 [http://127.0.0.1:8780](http://127.0.0.1:8780)。若服务运行在远程 Ubuntu，将远端的 8780 端口转发到本机的同一端口。
+
+默认从 `~/datasets/PanoWorld` 只读打开 `images/outdoor-000250.tar` 和 `metadata/outdoor-000005.jsonl.gz`。按 `released_image_path` 的文件名精确匹配，从匹配结果中无放回抽 100 张，默认种子为 42。可用 `--dataset` 改变数据根目录，`--seed` 改变抽样。每张图保留完整标注，网页可打开对应的原始 JSON。
+
+全景图上的目标框和下方列表都可点击。点击后，右侧按目标 BFoV 中心渲染 52.76° × 31.18° 透视图。滑块和数值框均可调整 Pan、Tilt，网页同时更新所选目标在视锥中的掩码可见比例。比例在原标注网格上检查掩码像素中心，再按纬度余弦加权。
+
+`bbox_erp` 的像素边界使用 `mask_rle.size` 中的高、宽归一化，再映射到图像。右边界小于左边界表示跨接缝，网页分别显示两侧。原图分辨率从 JPEG 读取，标注网格单独显示。方向沿用 APRS 源 ERP 约定，中央为 Pan 0°、Tilt 0°，向右和向上分别为正。
+
+## PanoSpace-Bench 测试标注
+
 从 APRS_Lab 仓库根目录运行。使用已安装 NumPy 和 OpenCV 的 APRS Python 环境。
 
 ```bash

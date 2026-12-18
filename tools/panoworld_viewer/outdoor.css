@@ -1,0 +1,43 @@
+.views { margin-top: 16px; }
+#scene { max-width: min(540px, 100%); }
+.outdoor-stage { position: relative; background: #080b0c; overflow: hidden; }
+.erp-stage { aspect-ratio: 2; }
+.preview-stage { aspect-ratio: 16 / 9; }
+.outdoor-stage img { display: block; width: 100%; image-orientation: none; }
+#boxes { position: absolute; inset: 0; pointer-events: none; }
+.box {
+  position: absolute; pointer-events: auto; min-height: 0; border: 2px solid var(--accent);
+  border-radius: 0; padding: 0; background: transparent; box-shadow: 0 0 2px #000;
+}
+.box.seam-start { border-right: 0; }
+.box.seam-end { border-left: 0; }
+.box[aria-pressed="true"], .box:hover { border-color: var(--target) !important; }
+.box span {
+  position: absolute; left: 0; top: 0; padding: 1px 4px;
+  background: #101415; color: white; font-size: 13px;
+}
+#heading-marker {
+  position: absolute; width: 17px; height: 17px; transform: translate(-50%, -50%);
+  pointer-events: none; background:
+    linear-gradient(white, white) center / 2px 100% no-repeat,
+    linear-gradient(white, white) center / 100% 2px no-repeat;
+  filter: drop-shadow(0 0 2px #000);
+}
+#pose {
+  display: grid; grid-template-columns: auto 1fr 6rem; gap: 6px 10px;
+  align-items: center; padding-top: 12px;
+}
+#pose input[type="range"] { width: 100%; accent-color: var(--accent); }
+#pose input[type="number"] { width: 100%; padding-inline: 6px; }
+.outdoor-caption { display: flex; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 14px; }
+#view-status:empty, #scene-status:empty { display: none; }
+#visibility { color: var(--accent); }
+#targets {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
+  gap: 10px;
+}
+.target-card { padding: 12px; background: var(--surface); border: 1px solid var(--outline); border-radius: 6px; }
+.target-card:has([aria-pressed="true"]) { border-color: var(--target); }
+.target-card button { white-space: normal; text-align: left; }
+.target-card p { margin: 8px 0; }
+.target-card .metrics { color: var(--muted); font-size: 14px; }
