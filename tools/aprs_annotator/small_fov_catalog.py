@@ -10,13 +10,14 @@ import numpy as np
 import pyarrow.parquet as pq
 
 from camera.hikvision import pan_delta
+from data_builder.aprs_rows import indexed_rows
 from data_builder.aprs_visibility import EPS, box_angles, frame_margin
 from memory.projection import perspective_angles
 
 from .geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility, move_to, pose
 from .session import write_json
 
-DATASET = Path("/home/xiaofeng/datasets/APRS/APRS_dataset")
+DATASET = Path("/home/xiaofeng/datasets/APRS/ARPS_datasets")
 OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV")
 STEP = 15
 STOP_THRESHOLD = 0.8
@@ -131,7 +132,7 @@ def catalog(dataset, output):
 
     rows = pq.read_table(source).to_pylist()
     tasks = []
-    for index, row in enumerate(rows):
+    for index, row in indexed_rows(rows):
         task = {"id": f"train-{index:06d}", "row_index": index, "official": row}
         tasks.append(task)
         try:

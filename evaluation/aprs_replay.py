@@ -15,6 +15,7 @@ import numpy as np
 from PIL import Image
 
 from configs.paths import ROOT
+from data_builder.aprs_rows import indexed_rows
 from data_builder.hos_fov_pilot import file_hash
 from evaluation.replay_frames import Frames, pixel_hash
 from memory.projection import erp_to_perspective
@@ -91,7 +92,7 @@ class Replay:
             )
         import pyarrow.parquet as pq
 
-        return pq.read_table(dataset / "data/test.parquet").to_pylist()[
+        return dict(indexed_rows(pq.read_table(dataset / "data/test.parquet").to_pylist()))[
             int(name.split("-")[1])
         ]
 

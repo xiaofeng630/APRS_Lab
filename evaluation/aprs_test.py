@@ -26,6 +26,7 @@ from PIL import Image
 
 from camera.hikvision import pan_delta
 from configs.paths import ROOT
+from data_builder.aprs_rows import ORIGINAL_ROW_INDEX, indexed_rows
 from data_builder.aprs_small_fov_geometry import SAMPLES
 from data_builder.aprs_small_fov_test import (
     OUTPUT as SMALL_FOV_DATASET, SAMPLE_OUTPUT, SAMPLE_SEED, SAMPLE_SIZE, finite_pose,
@@ -104,7 +105,7 @@ def source_tasks(dataset, output):
     table = pq.read_table(path)
     sizes = {}
     tasks = {}
-    for index, row in enumerate(table.to_pylist()):
+    for index, row in indexed_rows(table.to_pylist()):
         name = f"test-{index:06d}"
         error = None
         witness = None
@@ -139,7 +140,8 @@ def source_tasks(dataset, output):
         counts = Counter(item["small_fov_reachable"] for item in rows)
         statistics[category] = {"tasks": len(rows), "scenes": len({item["official"]["Filename"] for item in rows}),
                                 "reachable": counts[True], "unreachable": counts[False], "invalid": counts[None]}
-    catalog = {"signature": signature, "columns": table.column_names, "statistics": statistics, "tasks": tasks}
+    catalog = {"signature": signature, "columns": [name for name in table.column_names if name != ORIGINAL_ROW_INDEX],
+               "statistics": statistics, "tasks": tasks}
     write_json(cache, catalog)
     return catalog
 

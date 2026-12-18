@@ -13,6 +13,8 @@ from uuid import uuid4
 import cv2
 import pyarrow.parquet as pq
 
+from data_builder.aprs_rows import indexed_rows
+
 from .geometry import (
     ERP_SIZE,
     HFOV,
@@ -106,8 +108,8 @@ class Session:
                 raise SystemExit("输出目录已关联到另一份 APRS 数据集")
         else:
             write_json(source_path, source)
-        self.rows = {"train": pq.read_table(parquet).to_pylist()}
-        self.tasks = [("train", index, None) for index in range(len(self.rows["train"]))]
+        self.rows = {"train": dict(indexed_rows(pq.read_table(parquet).to_pylist()))}
+        self.tasks = [("train", index, None) for index in self.rows["train"]]
         self.index = 0
         self.advance()
 

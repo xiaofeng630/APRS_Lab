@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 from PIL import Image
 
 from configs.paths import ROOT
+from data_builder.aprs_rows import indexed_rows
 from data_builder.aprs_small_fov_geometry import (
     SAMPLES,
     BoxRays,
@@ -155,7 +156,7 @@ def statistics(tasks, rows_before, prior_used, files):
 
 def jobs_for(dataset, rows, prior, *, split="test"):
     sizes = {}
-    for index, row in enumerate(rows):
+    for index, row in indexed_rows(rows):
         filename = row["Filename"]
         error = None
         if not isinstance(filename, str) or row["image_path"] != f"{split}/{filename}" or Path(filename).name != filename:
