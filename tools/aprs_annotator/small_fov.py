@@ -9,7 +9,7 @@ from typing import ClassVar
 
 from .__main__ import Handler
 from .session import TRANSLATIONS, load_translations, output_lock, write_json
-from .small_fov_catalog import DATASET, OUTPUT, catalog
+from .small_fov_catalog import DATASET, FINE_OUTPUT, FINE_STEP, OUTPUT, STEP, catalog
 from .small_fov_session import SmallFOVSession
 
 
@@ -37,18 +37,21 @@ class SmallFOVHandler(Handler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", type=Path, default=DATASET)
-    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--output", type=Path, help="标注数据目录，默认按步长选择独立目录")
+    parser.add_argument("--step-deg", type=int, choices=(FINE_STEP, STEP), default=FINE_STEP,
+                        help="旋转步长，默认 5°")
     parser.add_argument("--translations", type=Path, help="覆盖数据集 metadata 中的中文译文 JSON")
     parser.add_argument("--port", type=int, default=8877)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--prepare", action="store_true", help="建立候选任务清单并打印统计")
     mode.add_argument("--export", action="store_true", help="导出已保存的 ShareGPT 轨迹")
     args = parser.parse_args()
-    dataset, output = args.dataset.resolve(), args.output.resolve()
+    default_output = FINE_OUTPUT if args.step_deg == FINE_STEP else OUTPUT
+    dataset, output = args.dataset.resolve(), (args.output or default_output).resolve()
     if dataset.is_relative_to(output) or output.is_relative_to(dataset):
         parser.error("标注目录必须与原始数据集目录独立")
     with output_lock(output):
-        manifest = catalog(dataset, output)
+        manifest = catalog(dataset, output, step=args.step_deg)
         write_json(output / "metadata/dataset.json",
                    {key: manifest[key] for key in ("configuration", "statistics")})
         if args.prepare:

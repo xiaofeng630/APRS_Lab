@@ -14,7 +14,9 @@ from PIL import Image
 from tools.aprs_annotator.geometry import box_visibility, pose
 from tools.aprs_annotator.session import write_json
 from tools.aprs_annotator.small_fov_catalog import (
+    FINE_STEP,
     camera_move,
+    catalog,
     click_move,
     fov_outline,
     reachable_pose,
@@ -51,6 +53,52 @@ class SmallFOVTests(unittest.TestCase):
         self.assertFalse(np.any(np.abs(outline[:, 0] - 0.5) < 0.4))
         pole = np.array(fov_outline(pose(175, 90), 175))
         self.assertTrue(np.all((pole[:, 1] >= 0) & (pole[:, 1] < 0.2)))
+
+    def test_five_degree_preview_persistence_and_export(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, output = root / "official", root / "annotations"
+            (source / "data").mkdir(parents=True)
+            (source / "train").mkdir()
+            output.mkdir()
+            Image.new("RGB", (128, 64)).save(source / "train/scene.jpg")
+            row = {"Filename": "scene.jpg", "Category": "EGO", "Img_W": 128, "Img_H": 64,
+                   "Pt_Theta": 179.4, "Pt_Phi": -4.7, "Box_Theta": -175.0, "Box_Phi": 0.0,
+                   "Box_X": 126.0, "Box_Y": 30.0, "Box_W": 4.0, "Box_H": 4.0,
+                   "Description": "Find the object", "image_path": "train/scene.jpg"}
+            pq.write_table(pa.Table.from_pylist([{**row, "original_row_index": 42}]),
+                           source / "data/train.parquet")
+            manifest = catalog(source, output, step=FINE_STEP)
+            with self.assertRaisesRegex(ValueError, "标注协议"):
+                catalog(source, output)
+            session = SmallFOVSession(source, output, manifest=manifest)
+            self.assertEqual(session.task_id, "train-000042")
+            self.assertEqual(session.state()["action_step_deg"], 5)
+
+            def apply(operation, **params):
+                return session.apply({"revision": session.revision, "operation": operation, **params})
+
+            point = {"u": 0.5 + 5 / 360, "v": (90 - 0.3) / 180}
+            preview = apply("preview", **point)
+            self.assertEqual(preview["action"], {"action": "move", "delta_theta": 5, "delta_phi": 5})
+            moved = apply("move", **point)["active"]
+            self.assertEqual(moved["pose"], preview["pose"])
+            self.assertAlmostEqual(moved["pose"]["yaw_deg"], -175.6)
+            nudge = apply("preview", nudge="up")
+            self.assertEqual(nudge["action"], {"action": "move", "delta_theta": 0, "delta_phi": 5})
+            with self.assertRaisesRegex(ValueError, "俯仰边界"):
+                camera_move(pose(0, 87), {"nudge": "up"}, 0, step=5)
+            self.assertEqual(session.record["action_step_deg"], 5)
+            self.assertTrue(apply("stop")["active"]["stop"]["passed"])
+            apply("save")
+            self.assertEqual(session.export(), {"blind": 2, "assisted": 0})
+            exported = [json.loads(line) for line in (output / "sft/blind.jsonl").read_text().splitlines()]
+            self.assertIn("both multiples of 5,", exported[0]["system"])
+            self.assertEqual(json.loads(exported[0]["conversations"][1]["value"]), preview["action"])
+            self.assertIn("aprs_small_fov_5deg_blind", read_json(output / "sft/dataset_info.json"))
+            self.assertEqual(read_json(output / "metadata/export.json")["action_step_deg"], 5)
+            resumed = SmallFOVSession(source, output, manifest=manifest)
+            self.assertEqual(resumed.track["status"], "completed")
 
     def test_stop_persistence_and_export(self):
         with tempfile.TemporaryDirectory() as temp:

@@ -14,6 +14,7 @@ from .session import StaleView, atomic_write, png, write_json
 from .small_fov_catalog import (
     CAMERA,
     DIRECTORIES,
+    STEP,
     STOP_THRESHOLD,
     camera_move,
     catalog,
@@ -24,13 +25,20 @@ from .small_fov_catalog import (
 from .small_fov_layout import frame_path, migrate_layout, record_path, record_tracks
 
 SEARCH_INTENTS = ("spatial", "semantic", "explore", "refine", "stop")
-SYSTEM = (
-    "You are a panoramic visual search agent using a small-FOV camera. "
-    "Given the current RGB and numbered EgoSphere, return one JSON action. "
-    'Use {"action":"move","delta_theta":<yaw>,"delta_phi":<pitch>} for relative '
-    'angles in degrees, both multiples of 15, or {"action":"stop"} when the target is in view. '
-    "Positive yaw turns right; positive pitch turns up."
-)
+
+
+def system_prompt(step):
+    return (
+        "You are a panoramic visual search agent using a small-FOV camera. "
+        "Given the current RGB and numbered EgoSphere, return one JSON action. "
+        'Use {"action":"move","delta_theta":<yaw>,"delta_phi":<pitch>} for relative '
+        f'angles in degrees, both multiples of {step}, or '
+        '{"action":"stop"} when the target is in view. '
+        "Positive yaw turns right; positive pitch turns up."
+    )
+
+
+SYSTEM = system_prompt(STEP)
 
 
 def read_json(path):
@@ -51,14 +59,18 @@ class SmallFOVSession:
         self.translations = translations or {}
         if manifest is None:
             manifest = catalog(dataset, output)
-        migrate_layout(output)
         self.configuration = manifest["configuration"]
+        self.step = self.configuration["action_step_deg"]
+        if self.step == STEP:
+            migrate_layout(output)
         self.statistics = manifest["statistics"]
         self.tasks = {t["id"]: t["official"] for t in manifest["tasks"] if t["eligibility"] == "candidate"}
         self.order = list(self.tasks)
         random.Random(self.configuration["scheduling_seed"]).shuffle(self.order)
         self.records = {p.parent.name: read_json(p) for p in (output / "tasks").glob("train-*/trajectory.json")
                         if p.parent.name in self.tasks}
+        if any(record.get("action_step_deg", STEP) != self.step for record in self.records.values()):
+            raise ValueError("已有轨迹的步长与当前标注协议不一致")
         referenced = set().union(*(frame_paths(record) for record in self.records.values()))
         task_dirs = [output / "tasks" / task_id for task_id in self.tasks
                      if (output / "tasks" / task_id).is_dir()]
@@ -142,9 +154,11 @@ class SmallFOVSession:
         scene = Scene(self.output, {**row, "image_path": relative})
         if task_id not in self.records:
             frame = self.save_frame(task_id, scene, initial_pose(row), 1)
-            self.commit(task_id, {"task_id": task_id, "panorama": relative, "assisted": False,
-                                 "track": {"status": "draft", "frames": [frame]},
-                                 "history": [], "published": None})
+            record = {"task_id": task_id, "panorama": relative, "assisted": False,
+                      "track": {"status": "draft", "frames": [frame]}, "history": [], "published": None}
+            if self.step != STEP:
+                record["action_step_deg"] = self.step
+            self.commit(task_id, record)
         else:
             record = self.records[task_id]
             self.replay(scene, record["track"]["frames"])
@@ -174,6 +188,7 @@ class SmallFOVSession:
         counts = dict(Counter(status(record) for record in self.records.values()))
         counts["pending"] = len(self.tasks) - len(self.records)
         state = {"revision": self.revision, "notice": self.notice, "progress": counts, "camera": CAMERA,
+                 "action_step_deg": self.step,
                  "total": len(self.tasks), "filters": self.filters, "match_count": len(filtered),
                  "categories": sorted(self.statistics["candidates"]["categories"]),
                  "tasks": [{"id": key, "scene": self.tasks[key]["Filename"],
@@ -198,7 +213,7 @@ class SmallFOVSession:
             raise ValueError("当前轨迹状态不支持旋转预览")
         first, current = self.track["frames"][0], self.track["frames"][-1]
         initial_yaw = first["pose"]["yaw_deg"]
-        action, after = camera_move(current["pose"], body, initial_yaw)
+        action, after = camera_move(current["pose"], body, initial_yaw, step=self.step)
         return {"action": action, "pose": after, "outline": fov_outline(after, initial_yaw)}
 
     def image(self, kind, revision, step=None):
@@ -260,7 +275,7 @@ class SmallFOVSession:
         elif current in ("completed", "skipped"):
             raise ValueError("请先打开编辑")
         elif operation == "move" and current == "draft":
-            action, after = camera_move(orientation, body, frames[0]["pose"]["yaw_deg"])
+            action, after = camera_move(orientation, body, frames[0]["pose"]["yaw_deg"], step=self.step)
             if action["delta_theta"] == action["delta_phi"] == 0:
                 self.notice = "点击吸附到当前朝向，步数保持原值。"
                 return
@@ -349,6 +364,7 @@ class SmallFOVSession:
 
     def export(self):
         rows = {"blind": [], "assisted": []}
+        prompt = system_prompt(self.step)
         for key, record in sorted(self.records.items()):
             track = record["published"]
             if track is None:
@@ -360,22 +376,24 @@ class SmallFOVSession:
                     "sample_id": f"{key}-{index:04d}", "scene_id": row["Filename"], "trajectory_id": key,
                     "step": index, "orientation_deg": list(frame["pose"].values()), "assisted": track["assisted"],
                     "images": [(Path("..") / frame["images"][kind]).as_posix() for kind in ("rgb", "egosphere")],
-                    "system": SYSTEM, "conversations": [
+                    "system": prompt, "conversations": [
                         {"from": "human", "value": "Current observation: <image>\nEgoSphere: <image>\n"
                                                    f"Referring instruction: {row['Description']}"},
                         {"from": "gpt", "value": json.dumps(frame["action"], separators=(",", ":"))},
                     ],
                 })
         info = {}
+        registry = "aprs_small_fov" if self.step == STEP else f"aprs_small_fov_{self.step}deg"
         for bucket, examples in rows.items():
             filename = f"{bucket}.jsonl"
             payload = "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in examples)
             atomic_write(self.output / "sft" / filename, payload.encode())
-            info[f"aprs_small_fov_{bucket}"] = {
+            info[f"{registry}_{bucket}"] = {
                 "file_name": filename, "formatting": "sharegpt",
                 "columns": {"messages": "conversations", "system": "system", "images": "images"}}
         write_json(self.output / "sft/dataset_info.json", info)
         counts = {key: len(examples) for key, examples in rows.items()}
         write_json(self.output / "metadata/export.json",
-                   {"samples": counts, "camera": CAMERA, "image_paths_relative_to": "sft"})
+                   {"samples": counts, "camera": CAMERA, "image_paths_relative_to": "sft",
+                    "action_step_deg": self.step})
         return counts

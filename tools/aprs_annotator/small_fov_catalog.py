@@ -20,30 +20,49 @@ from .session import write_json
 DATASET = Path("/home/xiaofeng/datasets/APRS/ARPS_datasets")
 OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV")
 STEP = 15
+FINE_STEP = 5
+FINE_OUTPUT = DATASET.with_name("APRS_SFT_SmallFOV_5deg")
 STOP_THRESHOLD = 0.8
 ACTION_SPACE = (tuple(range(-165, 181, STEP)), tuple(range(-180, 181, STEP)))
 CAMERA = {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
           "egosphere_size": list(ERP_SIZE)}
 DIRECTORIES = ("panoramas", "tasks", "sft", "metadata")
 QUICK_TURNS = (-90, 90, 180)
+NUDGES = {"left": (-1, 0), "right": (1, 0), "up": (0, 1), "down": (0, -1)}
 
 
-def click_move(current, u, v, initial_yaw):
+def action_space(step):
+    if step not in (STEP, FINE_STEP):
+        raise ValueError("标注步长仅支持 5° 或 15°")
+    return ACTION_SPACE if step == STEP else (range(-180 + step, 181, step), range(-180, 181, step))
+
+
+def click_move(current, u, v, initial_yaw, *, step=STEP):
     # The shared EgoSphere puts the initial yaw at the horizontal center.
     if type(u) not in (int, float) or not 0 <= u <= 1:
         raise ValueError("点击坐标必须在 EgoSphere 内")
     world_u = (u + initial_yaw / 360) % 1
-    return move_to(current, world_u, v, ACTION_SPACE)[1:]
+    return move_to(current, world_u, v, action_space(step))[1:]
 
 
-def camera_move(current, body, initial_yaw):
-    if "turn" not in body:
-        return click_move(current, body.get("u"), body.get("v"), initial_yaw)
-    turn = body["turn"]
-    if type(turn) is not int or turn not in QUICK_TURNS:
-        raise ValueError("快捷旋转仅支持 −90°、+90° 和 180°")
-    return ({"action": "move", "delta_theta": turn, "delta_phi": 0},
-            pose(pan_delta(current["yaw_deg"] + turn, 0), current["pitch_deg"]))
+def camera_move(current, body, initial_yaw, *, step=STEP):
+    if "nudge" in body:
+        direction = body["nudge"]
+        if not isinstance(direction, str) or direction not in NUDGES:
+            raise ValueError("微调方向无效")
+        yaw_step, pitch_step = NUDGES[direction]
+        turn, tilt = step * yaw_step, step * pitch_step
+    elif "turn" in body:
+        turn, tilt = body["turn"], 0
+        if type(turn) is not int or turn not in QUICK_TURNS:
+            raise ValueError("快捷旋转仅支持 −90°、+90° 和 180°")
+    else:
+        return click_move(current, body.get("u"), body.get("v"), initial_yaw, step=step)
+    pitch = current["pitch_deg"] + tilt
+    if not -90 <= pitch <= 90:
+        raise ValueError("已到可达俯仰边界")
+    return ({"action": "move", "delta_theta": turn, "delta_phi": tilt},
+            pose(pan_delta(current["yaw_deg"] + turn, 0), pitch))
 
 
 def fov_outline(orientation, initial_yaw):
@@ -72,13 +91,14 @@ def unit_rays(yaw, pitch):
                                         np.cos(pitch) * np.cos(yaw)), axis=-1)
 
 
-def reachable_pose(row):
+def reachable_pose(row, *, step=STEP):
     """Find any feasible lattice pose using bounds on the same 256² ERP samples as STOP."""
     box = box_angles(row)
     left, right, bottom, top = box
     start = initial_pose(row)
-    yaws = [pan_delta(start["yaw_deg"] + d, 0) for d in ACTION_SPACE[0]]
-    pitches = [start["pitch_deg"] + d for d in ACTION_SPACE[1]
+    yaw_offsets, pitch_offsets = action_space(step)
+    yaws = [pan_delta(start["yaw_deg"] + d, 0) for d in yaw_offsets]
+    pitches = [start["pitch_deg"] + d for d in pitch_offsets
                if -90 <= start["pitch_deg"] + d <= 90]
     yaws, pitches = (array.ravel() for array in np.meshgrid(yaws, pitches))
     yaw, pitch = np.radians(yaws), np.radians(pitches)
@@ -114,12 +134,14 @@ def reachable_pose(row):
     return None
 
 
-def catalog(dataset, output):
+def catalog(dataset, output, *, step=STEP):
+    action_space(step)
     source = dataset / "data/train.parquet"
     # Protocol identifier: keep stable when renaming the accumulating annotation directory.
-    signature = {"version": "APRS_SFT_SmallFOV_v1", "source": str(source),
+    version = "APRS_SFT_SmallFOV_v1" if step == STEP else f"APRS_SFT_SmallFOV_{step}deg_v1"
+    signature = {"version": version, "source": str(source),
                  "train_sha256": sha256(source.read_bytes()).hexdigest(), "camera": CAMERA,
-                 "action_step_deg": STEP, "stop_visible_fraction": STOP_THRESHOLD,
+                 "action_step_deg": step, "stop_visible_fraction": STOP_THRESHOLD,
                  "visibility": "256×256 ERP box sample centers", "scheduling_seed": 20261210}
     for directory in DIRECTORIES:
         (output / directory).mkdir(exist_ok=True)
@@ -127,8 +149,11 @@ def catalog(dataset, output):
     if manifest.exists():
         result = json.loads(manifest.read_text())
         if result["configuration"] != signature:
-            raise ValueError("Train 来源或相机配置已变更，请使用新的输出目录")
+            raise ValueError("Train 来源或标注协议已变更，请使用新的输出目录")
         return result
+    if step != STEP and ((output / "trajectories").exists()
+                         or any((output / "tasks").glob("train-*/trajectory.json"))):
+        raise ValueError("已有轨迹缺少标注协议，请为 5° 标注使用新目录")
 
     rows = pq.read_table(source).to_pylist()
     tasks = []
@@ -147,7 +172,7 @@ def catalog(dataset, output):
             if (Path(filename).name != filename or row["image_path"] != f"train/{filename}"
                     or not (dataset / row["image_path"]).is_file()):
                 raise ValueError("missing train panorama")
-            task["reachable_pose"] = reachable_pose(row)
+            task["reachable_pose"] = reachable_pose(row, step=step)
             task["eligibility"] = "candidate" if task["reachable_pose"] else "unreachable"
         except (ValueError, TypeError, AttributeError):
             task["eligibility"] = "invalid"

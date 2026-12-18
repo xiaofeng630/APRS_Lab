@@ -637,11 +637,13 @@ EXP004–EXP007 的原始研究材料、复现记录与离线回放保存在工�
 
 ## APRS 官方 Train 小 FOV 人工搜索标注
 
-小 FOV 标注工具读取 `/home/xiaofeng/datasets/APRS/APRS_dataset/data/train.parquet` 和 `train/`。
+小 FOV 标注工具读取 `/home/xiaofeng/datasets/APRS/ARPS_datasets/data/train.parquet` 和 `train/`。
 按官方加载器的字段定义，`Pt_Theta/Pt_Phi` 提供初始朝向，
 `Box_Theta/Box_Phi` 提供目标视角，`Box_X/Y/W/H` 提供 ERP 像素框。
-本地 Train 是下面统计的来源。界面中的编号记忆参考 PanoSeeker 的 EgoSphere。
+当前标注读取尺寸清洗后的 Train，默认旋转步长为 5°。界面中的编号记忆参考 PanoSeeker 的 EgoSphere。
 [APRS 官网](https://henghuiding.com/APRS/) · [官方加载器](https://github.com/FudanCVL/APRS/blob/main/aprs/dataset.py) · [PanoSeeker](https://github.com/FudanCVL/APRS#-method-panoseeker)
+
+历史 15° 原始 Train 标注基线如下。
 
 - 官方 Train 共 **8,540** 条、**3,480** 张全景图。ALLO 4,057、UNIQ 3,096、EGO 1,002、MULTIHOP 385。
 - **4,953** 条候选来自 **2,910** 张全景图。ALLO 2,839、UNIQ 1,569、EGO 338、MULTIHOP 207。
@@ -656,19 +658,19 @@ EXP004–EXP007 的原始研究材料、复现记录与离线回放保存在工�
 ```bash
 cd /home/xiaofeng/workspace/APRS_Lab
 conda activate qwen_vl
-OPENBLAS_NUM_THREADS=1 python -m tools.aprs_annotator.small_fov --prepare
-python -m tools.aprs_annotator.small_fov
+OPENBLAS_NUM_THREADS=1 python -m tools.aprs_annotator.small_fov --step-deg 5 --prepare
+python -m tools.aprs_annotator.small_fov --step-deg 5
 ```
 
 浏览器打开 [http://127.0.0.1:8877](http://127.0.0.1:8877)。首次启动会建立候选目录，之后复用相同 Train 指纹和相机配置的清单。
-`--prepare` 可独立打印统计。可用 `--dataset`、`--output` 和 `--port` 选择路径或端口，服务仅监听本机。
+`--prepare` 可独立打印统计。可用 `--dataset`、`--output` 和 `--port` 选择路径或端口，服务仅监听本机。打开旧版标注时指定 `--step-deg 15`。
 通过 SSH 使用时，可转发同一端口，例如 `ssh -L 8877:127.0.0.1:8877 <主机>`。
 
 目标描述并排显示英文原文和简体中文译文。小 FOV 数据集的译文存放在 `metadata/descriptions.zh-CN.json`，
 由本地 Qwen3-VL-4B-Instruct 重译。没有该文件时读取项目既有的 `.cache/aprs_annotator/descriptions.zh-CN.json`。
 可用 `--translations` 指定其他译文文件。译文供网页阅读，SFT 使用官方英文描述。
 
-1. 读目标描述，点击编号 EgoSphere 选择方向。初始 yaw 位于画布正中。yaw 取最短相对角，半圈统一记为 +180°；pitch 取 ±90° 内最近可达的 15° 相对步长。两轴可以同时移动多个单位。吸附到当前姿态的点击不计步。
+1. 读目标描述，点击编号 EgoSphere 选择方向。初始 yaw 位于画布正中。yaw 取最短相对角，半圈统一记为 +180°。pitch 在 ±90° 内按当前步长吸附。两轴可以同时移动多个单位。吸附到当前姿态的点击不计步。
 2. 通过「查看观测」回看已有姿态和相对动作。撤销可回到上一观察；如果刚按过 STOP，第一次撤销先撤回 STOP。每步自动保存，服务重启后恢复上次活跃任务。
 3. 找到目标后按 STOP 查看判定。达标后选择「保存并进入下一条」发布轨迹。未达标可撤销继续搜索，也可保存失败记录。跳过同样保存记录。默认待标注队列按固定种子打散，优先较少访问的场景，候选充足时避开刚打开的场景。
 4. 通过类型、全景文件名、状态筛选打开草稿和历史任务。「编辑轨迹」允许重新标注已保存轨迹。再次通过 STOP 并保存后发布新版，历史版本保留以便复核和访问既有导出。打开或重新开始任务时自动展示辅助全景、目标框和官方目标视角，并记录 `assisted`。可点击「返回第一人称」收起辅助画面，任务会保留已使用辅助的记录。
@@ -677,7 +679,7 @@ python -m tools.aprs_annotator.small_fov
 ### 方向辅助与搜索意图
 
 - 俯视方向盘以全景绝对 yaw 为刻度，`F/B/L/R` 对应相机的前、后、左、右。EgoSphere 上的 `FRONT/BACK/LEFT/RIGHT` 随视角更新，纵向引导线对应各方向的经度。回看时显示所选观测的方向。
-- 在 EgoSphere 上悬停时查看吸附后的绝对 yaw、pitch、相对旋转量以及下一步 FOV 轮廓。点击应用预览中的旋转。按 `A`、`D` 或 `B`，也可用方向盘旁的按钮，分别左转 90°、右转 90° 或掉头 180°。快捷旋转保持 pitch。
+- 在 EgoSphere 上悬停时查看吸附后的绝对 yaw、pitch、相对旋转量以及下一步 FOV 轮廓。点击应用预览中的旋转。按 `A`、`D` 或 `B`，也可用方向盘旁的按钮，分别左转 90°、右转 90° 或掉头 180°。快捷旋转保持 pitch。方向盘旁的四个微调按钮每次沿单轴移动一个标注步长。
 - 可在旋转或 STOP 前选择 `spatial`、`semantic`、`explore`、`refine` 或 `stop`，也可留空。所选值写入对应帧的 `search_intent`，回看列表会显示该值。已有轨迹中缺少这个字段时按留空显示。
 - 方向和预览由相机姿态、FOV 及初始对齐方向计算。引导标记绘制在网页画布上，保存的 RGB、EgoSphere 和 ShareGPT 动作标签沿用原格式。
 
@@ -686,14 +688,16 @@ python -m tools.aprs_annotator.small_fov
 同一个服务提供 [沉浸式标注](http://127.0.0.1:8877/vr) 和 [原二维标注](http://127.0.0.1:8877/)。
 两个入口共用任务、草稿、撤销、STOP 判定和 ShareGPT 导出。
 
-- 正式标注时在当前相机画面上拖动，松开后查看吸附到 15° 的候选方向，点击「确认旋转」才新增一步并更新 RGB 和记忆。按 `B` 可以直接选中掉头 180°。确认前继续显示上一次拍摄的画面。画面比例为 16:9，横纵 FOV 分别固定为 52.76° 和 31.18°。
+- 正式标注时在当前相机画面上拖动，松开后查看按当前步长吸附的候选方向，点击「确认旋转」才新增一步并更新 RGB 和记忆。按 `B` 可以直接选中掉头 180°。确认前继续显示上一次拍摄的画面。画面比例为 16:9，横纵 FOV 分别固定为 52.76° 和 31.18°。
 - 「自由浏览」把完整 ERP 映射到 Three.js 球体内表面，相机固定在球心。拖动可连续转动，滚轮保持原 FOV。进入该模式会记录 `assisted`。自由浏览期间停止动作记录，返回正式标注后从上一次确认的姿态继续。
 - 「切换 3D」以纯视觉 EgoSphere 作为记忆球纹理，可拖动回看黑底上的已观测区域和访问序号。同一位置的序号合并显示。可随时切回原编号 2D EgoSphere。
 - Three.js 0.183.2 及 MIT 许可证随工具保存在本地，网页启动和使用期间无需从 CDN 加载。三维浏览需要 WebGL 2，正式标注和二维记忆仍可使用服务端图像。SFT 继续使用服务端 RGB 和原编号 2D EgoSphere。[Three.js 等距柱状全景示例](https://threejs.org/examples/#webgl_panorama_equirectangular)
 
 ### 本地产物
 
-默认输出根目录为 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV`。
+5° 标注默认保存到 `/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_5deg`，导出注册名为
+`aprs_small_fov_5deg_blind` 和 `aprs_small_fov_5deg_assisted`。15° 标注默认目录为
+`/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV`。
 
 ```text
 panoramas/                         同一场景共用一份原图

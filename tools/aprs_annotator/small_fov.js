@@ -17,7 +17,7 @@ let previewTimer;
 let previewRequest;
 let immersive;
 const immersiveRoute = /^\/vr\/?$/.test(location.pathname);
-const turnButtons = [...document.querySelectorAll("[data-turn]")];
+const movementButtons = [...document.querySelectorAll("[data-turn], [data-nudge]")];
 const previewHint = $("candidate").textContent;
 
 const signed = (angle) => angle > 0 ? `+${angle}°` : `${angle}°`;
@@ -59,7 +59,11 @@ function controls() {
   const movementDisabled = busy || !imagesReady || reviewing || browsing || status !== "draft";
   $("egosphere").setAttribute("aria-disabled", String(movementDisabled));
   $("search-intent").disabled = movementDisabled;
-  for (const button of turnButtons) button.disabled = movementDisabled;
+  for (const button of movementButtons) {
+    const tilt = {up: 1, down: -1}[button.dataset.nudge] ?? 0;
+    const pitch = active?.pose.pitch_deg + tilt * state?.action_step_deg;
+    button.disabled = movementDisabled || Math.abs(pitch) > 90;
+  }
   immersive?.setControls(busy, reviewing);
 }
 
@@ -91,7 +95,7 @@ async function render(next) {
   state = next;
   const {active, filters, progress} = state;
   $("progress").textContent =
-    `完成 ${progress.completed ?? 0} / ${state.total} · 草稿 ${(progress.draft ?? 0) + (progress.ready ?? 0)}`
+    `步长 ${state.action_step_deg}° · 完成 ${progress.completed ?? 0} / ${state.total} · 草稿 ${(progress.draft ?? 0) + (progress.ready ?? 0)}`
     + ` · 失败 ${progress.failed ?? 0} · 跳过 ${progress.skipped ?? 0}`;
   options($("category"), [["", "全部"], ...state.categories.map((name) => [name, name])], filters.category);
   $("scene").value = filters.scene;
@@ -268,10 +272,10 @@ $("stop").onclick = () => request("stop", {search_intent: $("search-intent").val
 $("egosphere").onclick = (event) => move(egoPoint(event));
 $("egosphere").onpointermove = (event) => queuePreview(egoPoint(event));
 $("egosphere").onpointerleave = clearPreview;
-for (const button of turnButtons) {
-  const turn = Number(button.dataset.turn);
-  button.onclick = () => move({turn});
-  button.onpointerenter = () => queuePreview({turn});
+for (const button of movementButtons) {
+  const params = button.dataset.nudge ? {nudge: button.dataset.nudge} : {turn: Number(button.dataset.turn)};
+  button.onclick = () => move(params);
+  button.onpointerenter = () => { if (!button.disabled) queuePreview(params); };
   button.onpointerleave = clearPreview;
 }
 document.addEventListener("keydown", (event) => {
