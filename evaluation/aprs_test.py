@@ -71,6 +71,7 @@ MAC_FORMAL = OUTPUT / "EXP011_mac_mps_peft_test200"
 EXP008_TEST200 = OUTPUT / "EXP008_smallfov_test200"
 FULL_OUTPUT = OUTPUT / "EXP008_smallfov_full1448"
 FULL_COUNTS = dict(zip(CATEGORIES, (120, 787, 461, 80), strict=True))
+TEST265_CLEAN = "APRS_Test_SmallFOV_265_Clean"
 API_ATTEMPTS = 3
 SEARCH_METRICS = {
     "sr_search": "SR_search", "as_search": "AS_search", "spl_search": "SPL_search",
@@ -178,8 +179,10 @@ def load_full_selection(dataset):
     """Read the released SmallFOV split and verify its frozen task and panorama inventory."""
     path = dataset / "tasks/test.json"
     metadata = read_json(dataset / "metadata.json")
-    expected = {"dataset": ("APRS_Test_SmallFOV_400" if metadata.get("dataset") == "APRS_Test_SmallFOV_400"
-                            else "APRS_Test_SmallFOV"), "schema_version": 1, "official_split": "test",
+    release = metadata.get("dataset")
+    fixed_counts = {"APRS_Test_SmallFOV_400": 400, TEST265_CLEAN: 265}
+    expected = {"dataset": release if release in fixed_counts else "APRS_Test_SmallFOV",
+                "schema_version": 1, "official_split": "test",
                 "camera": CAMERA_METADATA, "step_deg": STEP, "minimum_visibility": STOP_THRESHOLD,
                 "samples_per_erp_box_axis": SAMPLES}
     if any(metadata[key] != value for key, value in expected.items()):
@@ -212,17 +215,24 @@ def load_full_selection(dataset):
             raise ValueError(f"SmallFOV 全景尺寸与官方记录不一致：{name}")
         tasks[name] = {"official": row, "small_fov_reachable": True}
     counts = Counter(task["official"]["Category"] for task in tasks.values())
-    if metadata["dataset"] == "APRS_Test_SmallFOV_400":
+    if release in fixed_counts:
         sampling = read_json(dataset / "sampling.json")
-        if (len(tasks) != 400 or sampling["task_ids"] != list(tasks)
-                or sampling["sample_size"] != 400 or sampling["seed"] != 42):
-            raise ValueError("Test400 任务数或冻结抽样清单不一致")
-        fingerprint = {name: file_hash(dataset / name)
-                       for name in ("tasks/test.json", "tasks/excluded.json", "sampling.json")}
+        count = fixed_counts[release]
+        if (len(tasks) != count or sampling["task_ids"] != list(tasks)
+                or sampling["sample_size"] != count or sampling["seed"] != SEED):
+            raise ValueError(f"{release} 任务数或冻结抽样清单不一致")
+        fingerprint_files = ["tasks/test.json", "tasks/excluded.json", "sampling.json"]
+        if release == TEST265_CLEAN:
+            subset = "subsets/all_265.json"
+            if (read_json(dataset / subset) != list(tasks)
+                    or set(metadata["panoramas"]) != {f"panoramas/{name}" for name in hashes}):
+                raise ValueError("Test265-Clean 冻结任务清单或全景索引不一致")
+            fingerprint_files.extend((subset, "task_sources.json"))
+        fingerprint = {name: file_hash(dataset / name) for name in fingerprint_files}
         fingerprint.update({f"panoramas/{name}": digest for name, digest in hashes.items()})
         digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         if digest != metadata["dataset_sha256"]:
-            raise ValueError("Test400 发布指纹不一致")
+            raise ValueError(f"{release} 发布指纹不一致")
     elif counts != FULL_COUNTS or len(sizes) != 1127:
         raise ValueError(f"预期 1,448 条入选任务和 1,127 张全景，实际 {dict(counts)}，{len(sizes)} 张全景")
     return {
