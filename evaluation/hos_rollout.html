@@ -33,7 +33,10 @@
   .target-center {position:absolute; transform:translate(-50%,-50%); color:#fff59c; pointer-events:none}
   .aprs-search figure:not(.ego) img {aspect-ratio:16/9}
   .aprs-search #tracks {grid-template-columns:1fr}
-  .aprs-search #task {max-width: min(72vw, 980px)}
+  .aprs-search #task {max-width:min(68vw, 720px)}
+  .frame-details {margin-top:10px}
+  .frame-details h3 {margin-top:8px}
+  .frame-details details {margin:8px 0 0}
   @media(max-width:700px) {.grid {grid-template-columns:1fr}}
 </style>
 <header>
@@ -57,9 +60,18 @@
 <section class="card">
   <div class="controls">
     <!-- CASE_FILTER -->
+    <label id="outcome-filter" hidden>结果 <select id="outcome">
+      <option value="">全部</option><option value="success">成功</option><option value="failure">失败</option>
+    </select></label>
+    <label id="category-filter" hidden>类别 <select id="category"><option value="">全部</option></select></label>
+    <output id="task-count" hidden aria-live="polite"></output>
+  </div>
+  <div class="controls">
     <label>搜索任务 <select id="task"></select></label>
     <label id="rollout-choice" hidden>组内轨迹 <select id="rollout-trajectory"></select></label>
     <!-- CASE_NAVIGATION -->
+    <button id="previous-task" hidden>上一任务</button>
+    <button id="next-task" hidden>下一任务</button>
   </div>
   <h2 id="instruction"></h2>
   <details>
@@ -91,12 +103,14 @@ const {tasks, tracks, report, cameras} = data;
 const annotations = data.annotations;
 const rl = report.protocol === "aprs_rl_rollout";
 const aprs = rl || report.protocol === "aprs_search";
+const searchReplay = aprs && !rl;
 const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:`${report.model_identity || "EXP008"} · 小 FOV`, exp011:"EXP011 · 小 FOV",
                cloud:report.served_model};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
 const num = value => value == null ? "待定" : value.toFixed(2);
+const pose = (pan, tilt) => `Pan ${pan.toFixed(2)}° · Tilt ${tilt.toFixed(2)}°`;
 const element = (tag, content, className) => {
   const node = document.createElement(tag);
   if (content != null) node.textContent = content;
@@ -128,35 +142,58 @@ function panel(model, id, index) {
   const doc = tracks[model][id];
   const label = rl ? `轨迹 ${Number(model.split("-").at(-1))}` : names[model];
   panel.append(element("h2", `${label} · ${h.toFixed(2)}° × ${v.toFixed(2)}°`),
-               element("p", status(doc)));
+               element("p", searchReplay && doc?.observations?.length
+                 ? `${doc.metrics.success ? "成功" : "失败"} · ${status(doc)} · ${doc.steps.length} 个决策 · ${doc.metrics.moves} 次移动`
+                 : status(doc)));
   if (!doc) return panel;
   if (doc.error) panel.append(element("p", doc.error));
   if (!doc.observations?.length) return panel;
   const step = doc.steps[index];
-  const frame = doc.observations[step?.observation_index ?? doc.observations.length - 1];
+  const frameIndex = step?.observation_index ?? doc.observations.length - 1;
+  const frame = doc.observations[frameIndex];
   const final = doc.observations.at(-1);
   const fit = doc.metrics.fits_fov == null ? "待定" : doc.metrics.fits_fov ? "可完整入框" : "无法完整入框";
-  panel.append(element("p", `Yaw ${frame.yaw.toFixed(1)}° · Pitch ${frame.pitch.toFixed(1)}° · 累计覆盖 ${pct(frame.coverage)}`));
+  panel.append(element("p", `${pose(frame.yaw, frame.pitch)} · 累计覆盖 ${pct(frame.coverage)}`));
   const views = aprs ? element("div", null, "grid") : panel;
   if (aprs) {
     const m = doc.metrics;
     panel.append(element("p", `本帧目标可见 ${pct(frame.target_visible_fraction)} · 球面误差 ${num(frame.target_angle_error_deg)}° · 累计路径 ${num(frame.path_so_far_deg)}°`, "muted"),
                  element("p", `最终可见 ${pct(m.final_visible_fraction)} · 最终误差 ${num(m.final_angle_error_deg)}° · 最短路径 ${num(m.shortest_path_deg)}° · 实际路径 ${num(m.actual_path_deg)}° · SPL_search ${num(m.spl_search)}`),
                  element("p", `80% 格点取景 ${m.small_fov_reachable ? "可达" : "不可达"} · 首次检测画面 ${m.first_detection_frame ?? "未检测"} · 重访 ${m.revisits} 次`, "muted"), views);
+    if (searchReplay) {
+      const previousMoves = doc.observations.slice(1, frameIndex + 1);
+      const revisitRate = previousMoves.length && previousMoves.every(view => typeof view.revisit === "boolean")
+        ? previousMoves.filter(view => view.revisit).length / previousMoves.length : null;
+      const repeat = frame.view_pixels > 0 && typeof frame.repeat_pixels === "number"
+        ? frame.repeat_pixels / frame.view_pixels : null;
+      const gain = typeof frame.coverage === "number" && (frameIndex === 0 || typeof doc.observations[frameIndex - 1].coverage === "number")
+        ? frame.coverage - (doc.observations[frameIndex - 1]?.coverage ?? 0) : null;
+      views.before(element("p", `本帧重访 ${frame.revisit == null ? "待定" : frame.revisit ? "是" : "否"} · 截至本帧重访率 ${revisitRate == null ? "—" : pct(revisitRate)} · 视野重复 ${pct(repeat)} · 视野新增 ${pct(repeat == null ? null : 1 - repeat)} · 球面覆盖新增 ${gain == null ? "待定" : (gain * 100).toFixed(2) + " 个百分点"}`, "muted"));
+    }
   } else {
     panel.append(element("p", `目标可见 ${pct(frame.target_visible_fraction)} · 本帧完整入框 ${frame.target_fully_in_frame == null ? "待定" : frame.target_fully_in_frame ? "是" : "否"} · 此 FOV ${fit}`, "muted"));
   }
-  views.append(picture(step ? "模型输入 RGB" : "轨迹终点 RGB", frame.rgb),
-               picture(aprs ? "编号 EgoSphere" : "EgoSphere · 网格、历史轨迹与当前准星", frame.egosphere, "ego"));
+  views.append(picture(step ? "当前高清 RGB · 模型决策前" : "轨迹终点 RGB", frame.rgb),
+               picture("历史 EgoSphere · 当前红色准星", frame.egosphere, "ego"));
   if (step) {
     const after = doc.observations[step.result_observation_index];
-    const action = step.action;
+    const action = Object.hasOwn(step, "executed_action") ? step.executed_action : step.action;
     const execution = action?.action === "move"
-      ? `MOVE Δyaw ${action.delta_theta}° / Δpitch ${action.delta_phi}° → (${after.yaw}°, ${after.pitch}°)`
+      ? `MOVE ΔPan ${action.delta_theta}° / ΔTilt ${action.delta_phi}°`
       : action?.action === "stop" ? "STOP" : "未执行";
-    panel.append(element("h3", "模型输出"), element("pre", step.raw_response),
-                 element("p", execution));
-    if (step.error) panel.append(element("p", step.error));
+    const details = element("div", null, "frame-details");
+    details.append(element("h3", "模型原始回复"), element("pre", step.raw_response ?? "—"),
+                   element("h3", "实际执行动作"), element("p", execution + (after
+                     ? ` → ${pose(after.yaw, after.pitch)}` : "")));
+    if (step.error) details.append(element("p", step.error));
+    if (searchReplay && step.model_raw_response != null) {
+      const response = element("details");
+      response.append(element("summary", "完整接口响应"),
+        element("pre", typeof step.model_raw_response === "string" ? step.model_raw_response
+          : JSON.stringify(step.model_raw_response, null, 2)));
+      details.append(response);
+    }
+    panel.append(details);
     if (rl) {
       const links = element("p", `${step.generated_token_ids.length} 个生成 token · `, "muted");
       const folder = frame.rgb.slice(0, frame.rgb.lastIndexOf("/") + 1);
@@ -217,23 +254,40 @@ function paintBox() {
   }
 }
 let timer = null;
-function pause() { clearTimeout(timer); timer = null; $("play").textContent = "播放"; }
-async function tick() {
+let playback = 0;
+function pause() { clearTimeout(timer); timer = null; playback++; $("play").textContent = "播放"; }
+async function tick(session) {
   if ($("step").selectedIndex >= $("step").options.length - 1) { pause(); return; }
   $("step").selectedIndex++; render();
   await Promise.all(Array.from($("tracks").querySelectorAll("img")).map(img => img.decode().catch(() => {})));
-  if (timer !== null) timer = setTimeout(tick, 1000);
+  if (session === playback) timer = setTimeout(() => tick(session), 1000);
 }
 $("play").onclick = () => {
   if (timer !== null) { pause(); return; }
   $("play").textContent = "暂停";
-  timer = setTimeout(tick, 1000);
+  const session = ++playback;
+  timer = setTimeout(() => tick(session), 1000);
 };
 let selection = 0;
 async function selectTask(keepTrajectory = false) {
   pause();
   const current = ++selection;
   const id = $("task").value;
+  $("play").disabled = true;
+  if (searchReplay) {
+    const taskIndex = $("task").selectedIndex;
+    $("previous-task").disabled = taskIndex <= 0;
+    $("next-task").disabled = taskIndex < 0 || taskIndex >= $("task").options.length - 1;
+    if (!id) {
+      $("instruction").textContent = "没有符合条件的任务";
+      $("step").replaceChildren();
+      $("previous").disabled = $("next").disabled = true;
+      $("tracks").replaceChildren();
+      $("pano-image").removeAttribute("src");
+      paintBox();
+      return;
+    }
+  }
   $("instruction").textContent = `${id} · ${aprs ? tasks[id].category + " · " : ""}${tasks[id].instruction}`;
   let model = Object.keys(tracks)[0];
   if (rl) {
@@ -272,6 +326,7 @@ async function selectTask(keepTrajectory = false) {
   const count = rl ? (tracks[model][id]?.steps?.length ?? 0)
     : Math.max(...Object.values(tracks).map(group => group[id]?.steps?.length ?? 0));
   $("step").replaceChildren(...Array.from({length:count}, (_, i) => new Option(`决策 ${i + 1}`)), new Option("轨迹终点"));
+  $("play").disabled = count === 0;
   render();
 }
 function renderRolloutOverview() {
@@ -365,9 +420,43 @@ function populateTasks(ids, label) {
   const selected = $("task").value;
   $("task").replaceChildren(...ids.map(id => new Option(label(id), id)));
   if (ids.includes(selected)) $("task").value = selected;
+  $("task").disabled = !ids.length;
 }
-populateTasks(Object.keys(tasks), id => rl ? `${id} · ${tasks[id].instruction}` :
-  `${id} · ${tasks[id].instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`);
+const taskIds = Object.keys(tasks);
+if (searchReplay) {
+  const [group] = Object.values(tracks);
+  const categories = ["EGO", "ALLO", "UNIQ", "MULTIHOP"];
+  $("category").append(...categories.filter(name => taskIds.some(id => tasks[id].category === name))
+    .map(name => new Option(name)));
+  for (const id of ["outcome-filter", "category-filter", "task-count", "previous-task", "next-task"]) {
+    $(id).hidden = false;
+  }
+  const label = metrics => typeof metrics?.success !== "boolean" ? "待运行" : metrics.success ? "成功" : "失败";
+  function filterTasks() {
+    const category = $("category").value, outcome = $("outcome").value;
+    const ids = taskIds.filter(id => {
+      const success = group[id]?.metrics?.success;
+      return (!category || tasks[id].category === category)
+        && (!outcome || success === (outcome === "success"));
+    });
+    populateTasks(ids, id => {
+      const m = group[id]?.metrics;
+      return `${id} · ${tasks[id].category} · ${label(m)} · ${m?.decisions ?? "—"} 步 · ${tasks[id].instruction}`;
+    });
+    $("task-count").textContent = `${ids.length} / ${taskIds.length} 条`;
+  }
+  filterTasks();
+  $("outcome").onchange = $("category").onchange = () => { filterTasks(); selectTask(); };
+  $("previous-task").onclick = () => { $("task").selectedIndex--; selectTask(); };
+  $("next-task").onclick = () => { $("task").selectedIndex++; selectTask(); };
+  const overview = $("rollout-overview");
+  const details = element("details");
+  overview.before(details);
+  details.append(element("summary", "总体评测指标"), overview);
+} else {
+  populateTasks(taskIds, id => rl ? `${id} · ${tasks[id].instruction}` :
+    `${id} · ${tasks[id].instruction} · ${Object.values(tracks).map(group => status(group[id])).join(" / ")}`);
+}
 $("task").onchange = () => selectTask();
 $("rollout-trajectory").onchange = () => selectTask(true);
 $("step").onchange = () => { pause(); render(); };
