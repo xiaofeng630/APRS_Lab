@@ -15,6 +15,8 @@
     <section id="viewer" hidden>
       <div class="toolbar">
         <div class="navigation">
+          <label for="shard">分片</label>
+          <select id="shard"></select>
           <button id="prev">上一张</button>
           <select id="scene" aria-label="选择全景图"></select>
           <button id="next">下一张</button>
@@ -31,6 +33,7 @@
           </div>
           <p id="scene-status" role="status"></p>
           <p class="outdoor-caption"><span id="annotation-sizes"></span> <a id="annotations">完整原始标注 JSON</a></p>
+          <p id="scene-source" class="outdoor-caption"></p>
         </figure>
         <figure>
           <figcaption><strong>当前视角</strong><span id="fov"></span></figcaption>

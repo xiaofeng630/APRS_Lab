@@ -5,6 +5,7 @@ import json
 import math
 import random
 import tarfile
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from memory.projection import erp_to_perspective
 from .prepare_train import BFOV_KEYS, HFOV, VFOV, erp_trig, mask_pixels
 
 SAMPLE_SIZE = 100
+OUTDOOR_SHARDS = {"000020": "000000", "000250": "000005"}
 
 
 class OutdoorSample:
@@ -26,6 +28,7 @@ class OutdoorSample:
         self.members = []
         self.scenes = []
         self.targets = []
+        self.sources = Counter()
         with tarfile.open(images, "r:") as archive:
             members = {}
             for member in archive:
@@ -41,22 +44,26 @@ class OutdoorSample:
                 for line in stream:
                     row = json.loads(line)
                     name = Path(row.get("released_image_path") or "").name
-                    if name in members:
-                        if name in rows:
-                            raise ValueError(f"Duplicate released_image_path basename: {name}")
-                        rows[name] = row
+                    if name not in members:
+                        continue
+                    if name in rows:
+                        raise ValueError(f"Duplicate released_image_path basename: {name}")
+                    source = source_details(name, row)
+                    rows[name] = row, source
+                    self.sources[source["source"]] += 1
 
             self.matched = len(rows)
             if self.matched < SAMPLE_SIZE:
                 raise ValueError(f"Expected at least {SAMPLE_SIZE} matched panoramas, found {self.matched}")
             for name in random.Random(seed).sample(sorted(rows), SAMPLE_SIZE):
-                member, row = members[name], rows[name]
+                member = members[name]
+                row, source = rows[name]
                 with archive.extractfile(member) as stream, Image.open(stream) as image:
                     width, height = image.size
                     if image.format != "JPEG" or width != 2 * height:
                         raise ValueError(f"Expected a 2:1 ERP JPEG: {name}")
                 self.scenes.append({"name": name, "width": width, "height": height,
-                                    "count": len(row["entities"])})
+                                    "count": len(row["entities"]), **source})
                 self.rows.append(row)
                 self.members.append(member)
                 self.targets.append([target_summary(entity) for entity in row["entities"]])
@@ -99,6 +106,35 @@ class OutdoorSample:
         if not ok:
             raise ValueError("Could not encode perspective preview")
         return jpeg.tobytes(), fraction
+
+
+def source_details(name, row):
+    """Cross-check release identity and read provenance from the annotated source paths."""
+    release_id, _, filename = name.partition("__")
+    original = Path(row.get("image_path") or "")
+    fixed = Path(row.get("fixed_source_image_path") or "")
+    metadata = Path(row.get("_source_json") or "")
+
+    def outdoor_path(path):
+        if "outdoor" in path.parts:
+            return path.parts[path.parts.index("outdoor") + 1:]
+        return ()
+
+    original_parts, fixed_parts = outdoor_path(original), outdoor_path(fixed)
+    if ((metadata.name and metadata.stem != release_id)
+            or any(path.name and path.name != filename for path in (original, fixed))
+            or (original_parts and fixed_parts and original_parts != fixed_parts)):
+        raise ValueError(f"Conflicting source metadata for {name}")
+    parts = fixed_parts or original_parts
+    if len(parts) >= 3:
+        # Outdoor video frames use outdoor/images/<source>/<clip>/<frame>.
+        # PanoX uses outdoor/panox/images/<image>.
+        source = parts[1] if parts[0] == "images" else parts[0]
+    else:
+        source = row.get("data source") or "未标注"
+    source_path = fixed if fixed.name else original
+    return {"source": source, "data_source": row.get("data source"),
+            "source_path": source_path.as_posix() if source_path.name else None}
 
 
 def target_summary(entity):

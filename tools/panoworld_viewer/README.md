@@ -10,7 +10,12 @@ python -m tools.panoworld_viewer --outdoor-sample --port 8780
 
 访问 [http://127.0.0.1:8780](http://127.0.0.1:8780)。若服务运行在远程 Ubuntu，将远端的 8780 端口转发到本机的同一端口。
 
-默认从 `~/datasets/PanoWorld` 只读打开 `images/outdoor-000250.tar` 和 `metadata/outdoor-000005.jsonl.gz`。按 `released_image_path` 的文件名精确匹配，从匹配结果中无放回抽 100 张，默认种子为 42。可用 `--dataset` 改变数据根目录，`--seed` 改变抽样。每张图保留完整标注，网页可打开对应的原始 JSON。
+默认从 `~/datasets/PanoWorld` 只读打开两个分片，网页顶部可切换。
+
+- `000020` 使用 `images/outdoor-000020.tar` 和 `metadata/outdoor-000000.jsonl.gz`。匹配项的 `data source` 为 `results_outdoor`，源图路径记录了 `Sphere360` 和 `panowan`。
+- `000250` 使用 `images/outdoor-000250.tar` 和 `metadata/outdoor-000005.jsonl.gz`。匹配项的 `data source` 为 `results_panox`，源图路径位于 `outdoor/panox/images`。
+
+每个分片按 `released_image_path` 的文件名精确匹配，核对发布编号和原图路径后独立无放回抽取 100 张。默认种子为 42，可用 `--dataset` 改变数据根目录，`--seed` 改变抽样。网页显示当前图像的来源，并可打开完整原始标注 JSON。加 `--stats` 可查看分片配对、匹配数和来源计数。
 
 全景图上的目标框和下方列表都可点击。点击后，右侧按目标 BFoV 中心渲染 52.76° × 31.18° 透视图。滑块和数值框均可调整 Pan、Tilt，网页同时更新所选目标在视锥中的掩码可见比例。比例在原标注网格上检查掩码像素中心，再按纬度余弦加权。
 

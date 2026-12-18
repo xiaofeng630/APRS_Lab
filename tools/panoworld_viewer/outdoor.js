@@ -1,9 +1,14 @@
 const el = id => document.getElementById(id);
 const degrees = value => `${value.toFixed(2)}°`;
 const metric = value => value == null ? "缺失" : value.toFixed(3);
-let catalog, sceneIndex, targetIndex, targets;
+let catalog, shard, scenes, sceneIndex, targetIndex, targets;
 let pan = 0, tilt = 0;
 let sceneRequest, viewRequest, timer, imageUrl;
+
+function sceneUrl(action, params) {
+  const query = new URLSearchParams({ shard, ...params });
+  return `/scene/${sceneIndex}/${action}?${query}`;
+}
 
 async function get(path, signal) {
   const response = await fetch(path, { signal });
@@ -24,10 +29,10 @@ function queueView() {
 async function renderView() {
   const request = new AbortController();
   viewRequest = request;
-  const query = new URLSearchParams({ pan, tilt });
-  if (targetIndex != null) query.set("target", targetIndex);
+  const pose = { pan, tilt };
+  if (targetIndex != null) pose.target = targetIndex;
   try {
-    const response = await get(`/scene/${sceneIndex}/view?${query}`, request.signal);
+    const response = await get(sceneUrl("view", pose), request.signal);
     const url = URL.createObjectURL(await response.blob());
     if (request.signal.aborted) {
       URL.revokeObjectURL(url);
@@ -133,16 +138,20 @@ async function showScene(index) {
   sceneRequest = request;
   sceneIndex = index;
   targetIndex = null;
-  const scene = catalog.scenes[index];
+  const scene = scenes[index];
   el("scene").value = index;
   el("prev").disabled = index === 0;
-  el("next").disabled = index === catalog.scenes.length - 1;
-  el("count").textContent = `${index + 1} / ${catalog.scenes.length} 张 · ${scene.count} 个目标`;
+  el("next").disabled = index === scenes.length - 1;
+  el("count").textContent = `${index + 1} / ${scenes.length} 张 · ${scene.count} 个目标`;
   el("resolution").textContent = `${scene.width} × ${scene.height}`;
-  el("erp-image").src = `/scene/${index}/erp`;
-  el("annotations").href = `/scene/${index}/annotations`;
+  el("erp-image").removeAttribute("src");
+  el("erp-image").src = sceneUrl("erp");
+  el("annotations").href = sceneUrl("annotations");
   el("annotations").target = "_blank";
   el("annotations").rel = "noopener";
+  const provenance = [...new Set([scene.source, scene.data_source].filter(Boolean))];
+  el("scene-source").textContent = `图像来源 ${provenance.join(" · ")}`;
+  el("scene-source").title = scene.source_path ?? "";
   for (const id of ["boxes", "targets", "visibility", "annotation-sizes", "view-status"]) {
     el(id).replaceChildren();
   }
@@ -152,7 +161,7 @@ async function showScene(index) {
   el("scene-status").textContent = "正在读取目标标注…";
   el("pose").inert = true;
   try {
-    const response = await get(`/scene/${index}/targets`, request.signal);
+    const response = await get(sceneUrl("targets"), request.signal);
     const sceneTargets = await response.json();
     if (request.signal.aborted) return;
     targets = sceneTargets;
@@ -167,10 +176,20 @@ async function showScene(index) {
   }
 }
 
+function showShard(id) {
+  shard = id;
+  scenes = catalog.shards[shard].scenes;
+  el("shard").value = shard;
+  el("scene").replaceChildren(...scenes.map((scene, i) => new Option(scene.name, i)));
+  showScene(0);
+}
+
 async function init() {
   try {
     catalog = await (await get("/api/data")).json();
-    catalog.scenes.forEach((scene, i) => el("scene").add(new Option(scene.name, i)));
+    const shards = Object.keys(catalog.shards);
+    shards.forEach(id => el("shard").add(new Option(id, id)));
+    el("shard").onchange = () => showShard(el("shard").value);
     el("fov").textContent = catalog.fov.map(degrees).join(" × ");
     el("scene").onchange = () => showScene(Number(el("scene").value));
     el("prev").onclick = () => showScene(sceneIndex - 1);
@@ -187,7 +206,7 @@ async function init() {
     el("tilt-slider").oninput = () => setPose(pan, el("tilt-slider").valueAsNumber);
     el("startup").hidden = true;
     el("viewer").hidden = false;
-    showScene(0);
+    showShard(shards[0]);
   } catch (error) {
     el("startup").textContent = `读取样本失败（${error.message}）`;
   }

@@ -1,5 +1,6 @@
 .views { margin-top: 16px; }
 #scene { max-width: min(540px, 100%); }
+#shard { width: auto; }
 .outdoor-stage { position: relative; background: #080b0c; overflow: hidden; }
 .erp-stage { aspect-ratio: 2; }
 .preview-stage { aspect-ratio: 16 / 9; }

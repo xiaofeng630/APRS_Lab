@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from memory.projection import erp_to_perspective
-from .archive import OutdoorSample
+from .archive import OUTDOOR_SHARDS, OutdoorSample
 from .prepare_train import HFOV, TRAIN_FILES, VFOV
 
 DEFAULT_DATASET = Path("/home/xiaofeng/datasets/PanoWorld_sample")
@@ -194,8 +194,8 @@ class TrainViewer(ThreadingHTTPServer):
 
 
 class OutdoorViewer(ThreadingHTTPServer):
-    def __init__(self, port, sample, catalog):
-        self.sample = sample
+    def __init__(self, port, samples, catalog):
+        self.samples = samples
         self.catalog = catalog
         super().__init__(("127.0.0.1", port), Handler)
 
@@ -270,9 +270,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, f"{mime}; charset=utf-8", Path(__file__).with_name(name).read_bytes())
         if route == "/api/data":
             return self.reply_json(self.server.catalog)
-        sample = self.server.sample
+        params = parse_qs(query, keep_blank_values=True)
+        shard = params.get("shard", [self.server.catalog["default_shard"]])[0]
+        sample = self.server.samples.get(shard)
         parts = route.strip("/").split("/")
-        if (len(parts) == 3 and parts[0] == "scene"
+        if (sample is not None and len(parts) == 3 and parts[0] == "scene"
                 and parts[1].isascii() and parts[1].isdecimal() and len(parts[1]) <= 3):
             index, action = int(parts[1]), parts[2]
             if index < len(sample.scenes):
@@ -284,7 +286,6 @@ class Handler(BaseHTTPRequestHandler):
                     if action == "erp":
                         return self.reply(200, "image/jpeg", sample.jpeg(index))
                     if action == "view":
-                        params = parse_qs(query)
                         try:
                             pan, tilt = (float(params[key][0]) for key in ("pan", "tilt"))
                             target = int(params["target"][0]) if "target" in params else None
@@ -367,20 +368,34 @@ def main():
     parser.add_argument("--stats", action="store_true", help="Print stats and exit")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--train", action="store_true", help="Browse prepared training panoramas")
-    mode.add_argument("--outdoor-sample", action="store_true", help="Browse 100 matched outdoor release panoramas")
+    mode.add_argument("--outdoor-sample", action="store_true", help="Browse 100 matched outdoor panoramas per shard")
     parser.add_argument("--seed", type=int, default=42, help="Random seed for --outdoor-sample")
     args = parser.parse_args()
     default = Path.home() / "datasets/PanoWorld" if args.outdoor_sample else DEFAULT_DATASET
     dataset = (args.dataset or default).expanduser().resolve()
     if args.outdoor_sample:
-        sample = OutdoorSample(dataset / "images/outdoor-000250.tar",
-                               dataset / "metadata/outdoor-000005.jsonl.gz", args.seed)
-        catalog = {"scenes": sample.scenes, "matched": sample.matched, "seed": args.seed, "fov": FOVS["camera"]}
+        samples = {}
+        shards = {}
+        for shard, metadata in OUTDOOR_SHARDS.items():
+            images = dataset / f"images/outdoor-{shard}.tar"
+            labels = dataset / f"metadata/outdoor-{metadata}.jsonl.gz"
+            if not images.exists() and not labels.exists():
+                continue
+            sample = OutdoorSample(images, labels, args.seed)
+            samples[shard] = sample
+            shards[shard] = {"scenes": sample.scenes, "matched": sample.matched, "sources": sample.sources,
+                             "image_archive": images.name, "metadata_archive": labels.name}
+        if not shards:
+            parser.error(f"No supported outdoor shards found under {dataset}")
+        default_shard = "000250" if "000250" in shards else next(iter(shards))
+        catalog = {"shards": shards, "default_shard": default_shard, "seed": args.seed, "fov": FOVS["camera"],
+                   "scenes": shards[default_shard]["scenes"], "matched": shards[default_shard]["matched"]}
         if args.stats:
             print(json.dumps(catalog, indent=2, ensure_ascii=False))
             return
-        with OutdoorViewer(args.port, sample, catalog) as server:
-            serve(server, f"{len(sample.scenes)}/{sample.matched} matched panoramas · seed {args.seed}")
+        with OutdoorViewer(args.port, samples, catalog) as server:
+            summary = " · ".join(f"{shard}: {len(sample.scenes)}/{sample.matched}" for shard, sample in samples.items())
+            serve(server, f"{summary} matched panoramas · seed {args.seed}")
         return
     if args.train:
         if args.stats:
