@@ -63,7 +63,7 @@ class TrainingChecks(TrainerCallback):
         self.losses = []
         self.experiment_id = experiment_id
         self.detailed = experiment_id == "EXP003" or experiment_id in DOG_LORA_EXPERIMENTS.values()
-        self.measure_steps = self.detailed or self.spatial_choices
+        self.measure_steps = self.detailed or self.spatial_choices or (smoke and experiment_id == "EXP016")
         self.gpu_memory = None
         self.phase_memory = {}
         self.config = config
@@ -269,6 +269,10 @@ class TrainingChecks(TrainerCallback):
             report.update(self.gpu_metrics())
             for key in ("peak_allocated_bytes", "peak_reserved_bytes"):
                 report[key] = max(values[key] for values in self.phase_memory.values())
+        if self.experiment_id == "EXP016":
+            report["optimizer_step_timings"] = self.steps
+            report["microbatches_per_second"] = (
+                sum(step["microbatches"] for step in self.steps) / sum(step["seconds"] for step in self.steps))
         train_losses = [log["loss"] for log in self.losses if "loss" in log]
         eval_losses = [log["eval_loss"] for log in self.losses if "eval_loss" in log]
         grads = [log.get("grad_norm", 0) for log in self.losses if "loss" in log]

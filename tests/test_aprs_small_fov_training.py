@@ -17,6 +17,7 @@ from training.runtime import (
     APRS_SMALL_FOV_V2_CONFIG,
     APRS_SMALL_FOV_V3_CONFIG,
     APRS_SMALL_FOV_V4_CONFIG,
+    APRS_SMALL_FOV_V5_CONFIG,
     EXP003_CONFIG,
     LORA_EXPERIMENTS,
     load_config,
@@ -84,6 +85,7 @@ class SmallFOVTrainingTests(unittest.TestCase):
             v2 = load_config(APRS_SMALL_FOV_V2_CONFIG)
             v3 = load_config(APRS_SMALL_FOV_V3_CONFIG)
             v4 = load_config(APRS_SMALL_FOV_V4_CONFIG)
+            v5 = load_config(APRS_SMALL_FOV_V5_CONFIG)
             hos = load_config(EXP003_CONFIG)
         self.assertEqual(v2, {
             **v1,
@@ -96,6 +98,11 @@ class SmallFOVTrainingTests(unittest.TestCase):
         self.assertEqual(v4, {**v3,
             "dataset_dir": "/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v4",
             "output_dir": str(Path(v3["output_dir"]).with_name("EXP013_qwen3vl4b_aprs_small_fov_v4_lora_r64"))})
+        self.assertEqual(v5, {**v4,
+            "dataset_dir": "/home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v5",
+            "dataset": "aprs_small_fov_v5",
+            "output_dir": str(Path(v4["output_dir"]).with_name("EXP016_qwen3vl4b_aprs_small_fov_v5_lora_r64"))})
+        self.assertFalse(v5.get("adapter_name_or_path"))
         self.assertEqual(v2["dataset"], "aprs_small_fov_v1")
         self.assertFalse(v2.get("adapter_name_or_path"))
         model = "/root/sj-fs/models/Qwen3-VL-4B-Instruct"

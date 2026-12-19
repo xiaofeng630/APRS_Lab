@@ -88,9 +88,11 @@ def aprs_small_fov_manifest(directory, *, dataset_version="v1"):
     metadata = directory / "metadata.json"
     train = directory / "train.jsonl"
     report = json.loads(metadata.read_text())
-    registration = json.loads(registry.read_text())["aprs_small_fov_v1"]
+    registration_name = "aprs_small_fov_v5" if dataset_version == "v5" else "aprs_small_fov_v1"
+    registration = json.loads(registry.read_text())[registration_name]
     train_hash = sha256(train)
     if (report["version"] != dataset_version or report["official_split"] != "train"
+            or dataset_version == "v5" and report.get("action_step_deg") != 5
             or report["train_jsonl_sha256"] != train_hash
             or registration != {"file_name": train.name, "formatting": "sharegpt",
                                  "columns": {"messages": "conversations", "system": "system", "images": "images"}}):

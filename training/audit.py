@@ -48,11 +48,9 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
     aprs = experiment_id in APRS_SMALL_FOV_EXPERIMENTS.values()
     expected_system = SYSTEM
     if aprs:
-        from tools.aprs_annotator.small_fov_session import (
-            SYSTEM as APRS_SMALL_FOV_SYSTEM,
-        )
+        from tools.aprs_annotator.small_fov_session import SYSTEM as APRS_SMALL_FOV_SYSTEM, system_prompt
 
-        expected_system = APRS_SMALL_FOV_SYSTEM
+        expected_system = system_prompt(5) if experiment_id == "EXP016" else APRS_SMALL_FOV_SYSTEM
     if dog:
         from .exp004 import dataset_manifest as dog_manifest
 

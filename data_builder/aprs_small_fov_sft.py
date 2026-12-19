@@ -20,9 +20,9 @@ from data_builder.aprs_small_fov_test import sha
 from tools.aprs_annotator.geometry import box_visibility
 from tools.aprs_annotator.session import write_json
 from tools.aprs_annotator.small_fov_catalog import (
-    ACTION_SPACE, CAMERA, DATASET, OUTPUT as ANNOTATIONS, STEP, STOP_THRESHOLD,
+    CAMERA, DATASET, OUTPUT as ANNOTATIONS, STEP, STOP_THRESHOLD, action_space,
 )
-from tools.aprs_annotator.small_fov_session import SYSTEM, read_json
+from tools.aprs_annotator.small_fov_session import SYSTEM, read_json, system_prompt
 
 BASELINE = DATASET.with_name("APRS_SFT_SmallFOV_Train_v2")
 OUTPUT = BASELINE.with_name("APRS_SFT_SmallFOV_Train_v3")
@@ -118,12 +118,14 @@ def task_signature(row):
     )))
 
 
-def annotation_rows(annotations, task_id, official, track):
+def annotation_rows(annotations, task_id, official, track, *, step_deg=STEP):
     require(track["status"] == "completed" and type(track["assisted"]) is bool, "Invalid publication")
     frames = track["frames"]
     require(frames and frames[0]["pose"] == {"yaw_deg": official["Pt_Theta"], "pitch_deg": official["Pt_Phi"]},
             "Initial pose differs from official Train")
     rows, images = [], {}
+    yaw_offsets, pitch_offsets = action_space(step_deg)
+    prompt = system_prompt(step_deg)
     for step, frame in enumerate(frames, 1):
         yaw, pitch = (frame["pose"][key] for key in ("yaw_deg", "pitch_deg"))
         require(-180 <= yaw <= 180 and -90 <= pitch <= 90, "Pose outside camera bounds")
@@ -132,11 +134,11 @@ def annotation_rows(annotations, task_id, official, track):
             visibility = box_visibility(official, yaw, pitch)
             require(action == {"action": "stop"} and frame["stop"]["passed"] is True
                     and visibility >= STOP_THRESHOLD and visibility == frame["stop"]["visible_fraction"],
-                    "STOP does not meet the EXP008 visibility criterion")
+                    "STOP does not meet the SmallFOV visibility criterion")
         else:
             dy, dp = action["delta_theta"], action["delta_phi"]
             require(action == {"action": "move", "delta_theta": dy, "delta_phi": dp}
-                    and type(dy) is type(dp) is int and dy in ACTION_SPACE[0] and dp in ACTION_SPACE[1]
+                    and type(dy) is type(dp) is int and dy in yaw_offsets and dp in pitch_offsets
                     and (dy, dp) != (0, 0), "Invalid MOVE")
             next_pose = frames[step]["pose"]
             require(abs(pan_delta(yaw + dy, next_pose["yaw_deg"])) < 1e-8
@@ -155,7 +157,7 @@ def annotation_rows(annotations, task_id, official, track):
             "sample_id": f"{task_id}-{step:04d}", "scene_id": official["Filename"],
             "trajectory_id": task_id, "step": step, "category": official["Category"],
             "orientation_deg": [yaw, pitch], "assisted": track["assisted"], "images": paths,
-            "system": SYSTEM, "conversations": [
+            "system": prompt, "conversations": [
                 {"from": "human", "value": USER_PREFIX + official["Description"]},
                 {"from": "gpt", "value": json.dumps(action, separators=(",", ":"))},
             ],

@@ -1,0 +1,4 @@
+# EXP016 inherits EXP013's optimizer, schedule, model and image budgets.
+dataset_dir: /home/xiaofeng/datasets/APRS/APRS_SFT_SmallFOV_Train_v5
+dataset: aprs_small_fov_v5
+output_dir: outputs/training/EXP016_qwen3vl4b_aprs_small_fov_v5_lora_r64
