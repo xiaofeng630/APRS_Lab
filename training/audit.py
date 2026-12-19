@@ -50,7 +50,10 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
     if aprs:
         from tools.aprs_annotator.small_fov_session import SYSTEM as APRS_SMALL_FOV_SYSTEM, system_prompt
 
-        expected_system = system_prompt(5) if experiment_id == "EXP016" else APRS_SMALL_FOV_SYSTEM
+        if experiment_id in ("EXP016", "EXP017"):
+            expected_system = system_prompt(5, numbered=experiment_id == "EXP016")
+        else:
+            expected_system = APRS_SMALL_FOV_SYSTEM
     if dog:
         from .exp004 import dataset_manifest as dog_manifest
 
@@ -79,6 +82,8 @@ def audit_config(config, *, dog=False, overlay=False, experiment_id=None):
                     require(trajectory.startswith("local_sample_"), f"Invalid Dog SFT trajectory: {context}")
                 images = [(directory / name).resolve(strict=True) for name in row["images"]]
                 ego_suffix = "_egosphere_numbered.png" if aprs else "_egosphere.png"
+                if experiment_id == "EXP017":
+                    ego_suffix = "_egosphere_unmarked.png"
                 require(len(images) == 2 and images[0].name.endswith("_rgb.png")
                         and images[1].name.endswith(ego_suffix), f"Wrong RGB/EgoSphere order: {context}")
             else:

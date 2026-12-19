@@ -27,10 +27,10 @@ from .small_fov_layout import frame_path, migrate_layout, record_path, record_tr
 SEARCH_INTENTS = ("spatial", "semantic", "explore", "refine", "stop")
 
 
-def system_prompt(step):
+def system_prompt(step, *, numbered=True):
     return (
         "You are a panoramic visual search agent using a small-FOV camera. "
-        "Given the current RGB and numbered EgoSphere, return one JSON action. "
+        f"Given the current RGB and {'numbered ' if numbered else ''}EgoSphere, return one JSON action. "
         'Use {"action":"move","delta_theta":<yaw>,"delta_phi":<pitch>} for relative '
         f'angles in degrees, both multiples of {step}, or '
         '{"action":"stop"} when the target is in view. '

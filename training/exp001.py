@@ -25,6 +25,7 @@ from data_builder.prepare import read_jsonl
 
 from .runtime import (
     APRS_SMALL_FOV_DATASET_VERSIONS,
+    UNMARKED_DATASET_VERSION,
     DOG_LORA_EXPERIMENTS,
     HOS_FOV_LORA_EXPERIMENTS,
 )
@@ -88,11 +89,12 @@ def aprs_small_fov_manifest(directory, *, dataset_version="v1"):
     metadata = directory / "metadata.json"
     train = directory / "train.jsonl"
     report = json.loads(metadata.read_text())
-    registration_name = "aprs_small_fov_v5" if dataset_version == "v5" else "aprs_small_fov_v1"
+    fine = dataset_version in ("v5", UNMARKED_DATASET_VERSION)
+    registration_name = f"aprs_small_fov_{dataset_version}" if fine else "aprs_small_fov_v1"
     registration = json.loads(registry.read_text())[registration_name]
     train_hash = sha256(train)
     if (report["version"] != dataset_version or report["official_split"] != "train"
-            or dataset_version == "v5" and report.get("action_step_deg") != 5
+            or fine and report.get("action_step_deg") != 5
             or report["train_jsonl_sha256"] != train_hash
             or registration != {"file_name": train.name, "formatting": "sharegpt",
                                  "columns": {"messages": "conversations", "system": "system", "images": "images"}}):

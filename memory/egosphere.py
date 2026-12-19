@@ -13,6 +13,7 @@ from .projection import perspective_to_erp
 
 _TRAIL_RGB = (255, 175, 48)
 _CROSSHAIR_RGB = (77, 226, 255)
+_POLICY_CROSSHAIR_RGB = (255, 67, 76)
 
 
 class EgoSphere:
@@ -127,6 +128,12 @@ class EgoSphere:
             for shift in ((-width, 0, width) if wrap_vertical else (0,)):
                 cv2.line(image, (x + shift, y - arm), (x + shift, y + arm), color, 2, cv2.LINE_AA)
 
+    def render_unmarked(self) -> np.ndarray:
+        """Render the history and grid with only the current red crosshair."""
+        image = self._grid_image()
+        self._draw_crosshair(image, _POLICY_CROSSHAIR_RGB, wrap_vertical=True)
+        return image
+
     def render_numbered(self) -> np.ndarray:
         """Render the numbered policy input; use rgb for the unadorned memory."""
         image = self._grid_image()
@@ -160,5 +167,5 @@ class EgoSphere:
                                 font, scale, (245, 247, 250, 255), 1, cv2.LINE_AA)
         marked = layer[:, :, 3] != 0
         image[marked] = layer[marked, :3]
-        self._draw_crosshair(image, (255, 67, 76), wrap_vertical=True)
+        self._draw_crosshair(image, _POLICY_CROSSHAIR_RGB, wrap_vertical=True)
         return image
