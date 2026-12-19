@@ -1610,3 +1610,22 @@ v1保留不变。v2含50个等幅四向动作状态及50对历史状态对照，
 ### 空间增强 SFT 数据 APRS_Spatial_SFT_v1
 
 `APRS_Spatial_SFT_v1` 含1000条训练及200条独立验证，覆盖单区域观测判断、双区域未观测比例比较、单动作五档探索收益预测和四候选探索决策。沿用实机FOV、EgoSphere坐标及球面面积标签；按原始全景隔离已有评测/搜索测试与训练/验证，采用历史对照平衡答案并审计无图捷径。提供现有Qwen3-VL SFT格式、全量几何/预处理验证和可筛选查看器，详见[构建与验证说明](tools/action_reasoning_smoke_viewer/README.md#空间增强训练数据-aprs_spatial_sft_v1)。本轮未训练、未评测模型，正式数据仅保存在本地。
+
+
+### Qwen4-Max · 清洗后 Train 五任务闭环搜索
+
+`evaluation.aprs_qwen4_search` 从清洗后的 `APRS_SFT_SmallFOV` 总目录中，按任务 ID 排序，
+使用随机种子 42 从有已发布人工轨迹的候选中抽取五条。模型与人工使用同一原始目标描述、目标框和起始姿态。
+Qwen4-Max 沿用 Token Plan 接口和 APRS 双图尺寸预算。每次只发送当前 RGB、累积观测的编号 EgoSphere
+和目标描述，要求依次给出场景、线索、位置推测和动作理由，再给出单一动作。
+模型最多决策 20 次，移动使用 5° 格点，主动 STOP 且终点目标框可见率至少 80% 才计成功。
+人工使用原始发布轨迹，保留原动作格点和辅助标注状态。
+
+```bash
+OPENBLAS_NUM_THREADS=1 ~/miniconda3/envs/qwen_vl/bin/python -B -m evaluation.aprs_qwen4_search
+```
+
+可先加 `--prepare-only` 生成抽样清单和人工基线。每条模型轨迹在同一输出目录中只启动一次，
+已启动的任务在后续调用时跳过。单步 API 请求也不重试。技术错误保留在轨迹中，汇总单列 API 异常。
+默认输出在 `outputs/evaluation/aprs-qwen4-search/train5-seed42`，其中 `summary.json` 含逐任务配对指标，
+`summary.csv` 含两组汇总。直接打开该目录的 `index.html` 可逐步对照两条轨迹。

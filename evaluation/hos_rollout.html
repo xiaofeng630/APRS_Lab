@@ -32,7 +32,7 @@
   .box {position:absolute; border:2px solid #ffe17b; background:#ffe17b24; pointer-events:none}
   .target-center {position:absolute; transform:translate(-50%,-50%); color:#fff59c; pointer-events:none}
   .aprs-search figure:not(.ego) img {aspect-ratio:16/9}
-  .aprs-search #tracks {grid-template-columns:1fr}
+  .aprs-search:not(.paired-search) #tracks {grid-template-columns:1fr}
   .aprs-search #task {max-width:min(68vw, 720px)}
   .frame-details {margin-top:10px}
   .frame-details h3 {margin-top:8px}
@@ -104,8 +104,9 @@ const annotations = data.annotations;
 const rl = report.protocol === "aprs_rl_rollout";
 const aprs = rl || report.protocol === "aprs_search";
 const searchReplay = aprs && !rl;
+const pairedSearch = searchReplay && Boolean(report.track_labels);
 const names = {exp006:"EXP006 · 小 FOV", exp007:"EXP007 · 大 FOV", exp008:`${report.model_identity || "EXP008"} · 小 FOV`, exp011:"EXP011 · 小 FOV",
-               cloud:report.served_model};
+               cloud:report.served_model, ...report.track_labels};
 const endings = {wrong_stop:"错误 STOP", step_limit:"达到决策步数上限", invalid_action:"动作无效",
                  api_error:"推理异常，待重试", task_error:"任务异常，待重试"};
 const pct = value => value == null ? "待定" : (value * 100).toFixed(1) + "%";
@@ -122,6 +123,7 @@ function status(track) {
   if (!track) return "待运行";
   const m = track.metrics;
   if (m.success) return "有效 STOP";
+  if (pairedSearch && m.failure_reason === "api_error") return "接口异常";
   return endings[m.failure_reason] ?? "已 STOP，待目标复核";
 }
 function picture(label, path, className) {
@@ -148,6 +150,7 @@ function panel(model, id, index) {
   if (!doc) return panel;
   if (doc.error) panel.append(element("p", doc.error));
   if (!doc.observations?.length) return panel;
+  if (doc.assisted != null) panel.append(element("p", doc.assisted ? "人工辅助标注" : "人工盲标", "muted"));
   const step = doc.steps[index];
   const frameIndex = step?.observation_index ?? doc.observations.length - 1;
   const frame = doc.observations[frameIndex];
@@ -173,7 +176,7 @@ function panel(model, id, index) {
   } else {
     panel.append(element("p", `目标可见 ${pct(frame.target_visible_fraction)} · 本帧完整入框 ${frame.target_fully_in_frame == null ? "待定" : frame.target_fully_in_frame ? "是" : "否"} · 此 FOV ${fit}`, "muted"));
   }
-  views.append(picture(step ? "当前高清 RGB · 模型决策前" : "轨迹终点 RGB", frame.rgb),
+  views.append(picture(step ? "当前高清 RGB · 决策前" : "轨迹终点 RGB", frame.rgb),
                picture("历史 EgoSphere · 当前红色准星", frame.egosphere, "ego"));
   if (step) {
     const after = doc.observations[step.result_observation_index];
@@ -182,8 +185,9 @@ function panel(model, id, index) {
       ? `MOVE ΔPan ${action.delta_theta}° / ΔTilt ${action.delta_phi}°`
       : action?.action === "stop" ? "STOP" : "未执行";
     const details = element("div", null, "frame-details");
-    details.append(element("h3", "模型原始回复"), element("pre", step.raw_response ?? "—"),
-                   element("h3", "实际执行动作"), element("p", execution + (after
+    if (model !== "human") details.append(element("h3", "模型原始回复"), element("pre", step.raw_response ?? "—"));
+    if (step.search_intent) details.append(element("p", `人工搜索意图 ${step.search_intent}`));
+    details.append(element("h3", "实际执行动作"), element("p", execution + (after
                      ? ` → ${pose(after.yaw, after.pitch)}` : "")));
     if (step.error) details.append(element("p", step.error));
     if (searchReplay && step.model_raw_response != null) {
@@ -218,7 +222,7 @@ function panel(model, id, index) {
   ending.target = "_blank";
   ending.rel = "noopener";
   panel.append(ending);
-  if (aprs) {
+  if (aprs && tasks[id].target_view) {
     const target = element("details");
     target.append(element("summary", "真实目标中心视角（事后参考）"), picture("从官方目标框中心渲染", tasks[id].target_view));
     panel.append(target);
@@ -342,26 +346,39 @@ function renderRolloutOverview() {
   }
   if (aprs) {
     document.body.classList.add("aprs-search");
+    if (pairedSearch) document.body.classList.add("paired-search");
     const [m] = Object.values(report.summaries);
     $("cr-rule").textContent = `已评分 ${m.completed}/${m.planned} · CR ${pct(m.cr)} · 主动 STOP ${m.stops}`;
     $("success-heading").textContent = "搜索判定与官方指标";
     $("success-rule").textContent = "SR_search 要求主动 STOP 且终点可见率达到 80%。TDR 要求任一观测达到 80%。";
     $("paired").textContent = Object.entries(report.official_metrics)
       .map(([key, metric]) => `${key}：${metric.reason}`).join("。");
-    const card = element("article", null, "card");
-    card.append(element("h2", "搜索阶段"),
+    for (const [track, m] of Object.entries(report.summaries)) {
+      const card = element("article", null, "card");
+      card.append(element("h2", pairedSearch ? names[track] : "搜索阶段"),
       element("p", `TDR ${pct(m.tdr)} · SR_search ${pct(m.sr_search)} · AS_search ${num(m.as_search)} · SPL_search ${num(m.spl_search)}`),
       element("p", `最终可见 ${pct(m.mean_final_visible_fraction)} · 最终球面误差 ${num(m.mean_final_angle_error_deg)}°`),
       element("p", `重访 ${pct(m.revisit_rate)} · 覆盖 ${pct(m.mean_final_coverage)} · 无效动作 ${pct(m.invalid_action_rate)}`));
-    const reachable = report.by_reachability.reachable;
-    card.append(element("p", `80% 格点可达子组 · 已评分 ${reachable.completed}/${reachable.planned} · SR_search ${pct(reachable.sr_search)}`, "muted"));
-    if ("complete" in report) {
-      card.append(element("p", `待重试 ${m.failed} · 未运行 ${m.pending}`));
-      const csv = element("a", "下载整体与分类指标 CSV");
-      csv.href = "summary.csv";
-      card.append(csv);
+      if (pairedSearch) {
+        card.append(element("p", `已评分 ${m.completed}/${m.planned} · CR ${pct(m.cr)} · 平均决策 ${num(m.mean_steps)} · 视野重复 ${pct(m.repeat_area_rate)}`));
+        if (track === "qwen4-max") {
+          card.append(element("p", `接口异常 ${report.api_errors.length}`));
+          const csv = element("a", "下载模型与人工指标 CSV");
+          csv.href = "summary.csv";
+          card.append(csv);
+        }
+      } else {
+        const reachable = report.by_reachability.reachable;
+        card.append(element("p", `80% 格点可达子组 · 已评分 ${reachable.completed}/${reachable.planned} · SR_search ${pct(reachable.sr_search)}`, "muted"));
+        if ("complete" in report) {
+          card.append(element("p", `待重试 ${m.failed} · 未运行 ${m.pending}`));
+          const csv = element("a", "下载整体与分类指标 CSV");
+          csv.href = "summary.csv";
+          card.append(csv);
+        }
+      }
+      $("summaries").append(card);
     }
-    $("summaries").append(card);
     $("pano-heading").textContent = "原始全景与官方真实目标（事后可视化）";
     $("annotation-controls").hidden = true;
     $("annotation-guide").hidden = true;

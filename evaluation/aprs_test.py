@@ -356,7 +356,7 @@ def summarize(tracks, planned):
         "repeat_area_rate": ratio(sum(m["repeat_pixels"] for m in metrics), sum(m["move_view_pixels"] for m in metrics)),
         "invalid_action_rate": ratio(sum(m["invalid_actions"] for m in metrics), sum(m["decisions"] for m in metrics)),
         "mean_steps": average(m["decisions"] for m in metrics),
-        "mean_inference_seconds": average(m["inference_seconds"] for m in metrics),
+        "mean_inference_seconds": average(m["inference_seconds"] for m in metrics if m["inference_seconds"] is not None),
         "end_reasons": dict(Counter(doc["end_reason"] for doc in tracks.values())),
         "failure_reasons": dict(Counter(m["failure_reason"] for m in metrics if not m["success"])),
         "step_distribution": dict(Counter(m["decisions"] for m in metrics)),
