@@ -26,10 +26,12 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def rendering_config():
+def rendering_config(step=15):
     import PIL
 
-    from tools.aprs_annotator.small_fov_catalog import ACTION_SPACE
+    from tools.aprs_annotator.small_fov_catalog import action_space
+
+    yaw_offsets, pitch_offsets = action_space(step)
 
     return {
         "schema_version": 1,
@@ -54,7 +56,7 @@ def rendering_config():
         "projection": "ERP pixel centers; cv2.INTER_LINEAR; horizontal BORDER_WRAP; clipped latitude",
         "egosphere": "black RGB and empty mask; center_on_initial_pan=True; latest valid pixels overwrite; numbered",
         "observation_order": "capture initial, then capture after every executed MOVE; STOP/error adds no observation",
-        "action_space": {"yaw": list(ACTION_SPACE[0]), "pitch": list(ACTION_SPACE[1])},
+        "action_space": {"yaw": list(yaw_offsets), "pitch": list(pitch_offsets)},
         "image_encoding": "original in-memory uint8 RGB; existing inference resize/PNG unchanged",
     }
 
@@ -276,7 +278,10 @@ def subsets(directory, dataset):
     paths = list(directory.glob("*/*/trajectory.json"))
     tracks = {read(p)["task_id"]: read(p) for p in paths}
     result = {}
-    for subset in ("original_200", "additional_200", "all_400"):
+    subsets = ("from_test265", "additional_135", "all_400") if (
+        dataset / "subsets/from_test265.json"
+    ).is_file() else ("original_200", "additional_200", "all_400")
+    for subset in subsets:
         names = read(dataset / f"subsets/{subset}.json")
         docs = {n: tracks[n] for n in names if n in tracks}
         result[subset] = summarize(docs, len(names))

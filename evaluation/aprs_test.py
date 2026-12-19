@@ -44,14 +44,15 @@ from models.inference import (
 from tools.aprs_annotator.geometry import ERP_SIZE, HFOV, RGB_SIZE, VFOV, box_visibility
 from tools.aprs_annotator.session import atomic_write, png, write_json
 from tools.aprs_annotator.small_fov_catalog import (
-    ACTION_SPACE,
+    FINE_STEP,
+    action_space,
     CAMERA as CAMERA_METADATA,
     DATASET,
     STEP,
     STOP_THRESHOLD,
     reachable_pose,
 )
-from tools.aprs_annotator.small_fov_session import SYSTEM, read_json
+from tools.aprs_annotator.small_fov_session import SYSTEM, read_json, system_prompt
 
 from .aprs_exp011 import load_tracks, reuse_pilot, validate_sources, write_pairs
 from .hos_rollout import GENERATION, average, ratio, run_track, write_page
@@ -277,13 +278,14 @@ def angle_distance(first, second):
     return degrees(2 * atan2(sqrt(a), sqrt(1 - a)))
 
 
-def strict_move(request, rgb, ego, description, *, pan, tilt):
+def strict_move(request, rgb, ego, description, *, pan, tilt, step=STEP):
     result = request(rgb, ego, description, pan=pan, tilt=tilt)
     action = result.action
     if action is None or action.action == "stop":
         return result
-    if action.delta_theta not in ACTION_SPACE[0] or action.delta_phi not in ACTION_SPACE[1]:
-        return replace(result, action=None, validation_error="MOVE 的 yaw/pitch 必须在 15° 动作格点",
+    yaw_offsets, pitch_offsets = action_space(step)
+    if action.delta_theta not in yaw_offsets or action.delta_phi not in pitch_offsets:
+        return replace(result, action=None, validation_error=f"MOVE 的 yaw/pitch 必须在 {step}° 动作格点",
                        diagnostics={**result.diagnostics, "parsed_action": {
                            "action": action.action, "delta_theta": action.delta_theta, "delta_phi": action.delta_phi}})
     return replace(result, action=replace(action, target_pan=pan_delta(action.target_pan, 0)))
@@ -379,7 +381,13 @@ def verify_training(model):
                 or (manifest["hfov"], manifest["vfov"], manifest["image_size"]) != (HFOV, VFOV, list(ERP_SIZE))):
             raise ValueError("EXP014 空间训练来源、模板或相机参数不匹配")
         return config
-    camera = read_json(training / "metadata.json")["camera"]
+    metadata = read_json(training / "metadata.json")
+    camera = metadata["camera"]
+    prompt = SYSTEM
+    if config["dataset"] == "aprs_small_fov_v5":
+        if metadata["version"] != "v5" or metadata["action_step_deg"] != FINE_STEP:
+            raise ValueError("V5 评测要求冻结的 5° 训练数据")
+        prompt = system_prompt(FINE_STEP)
     if (config["template"] != "aprs_qwen3_vl"
             or (config["image_min_pixels"], config["image_max_pixels"]) != (IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS)
             or camera != {"hfov_deg": HFOV, "vfov_deg": VFOV, "rgb_size": list(RGB_SIZE),
@@ -388,7 +396,7 @@ def verify_training(model):
     with (training / "train.jsonl").open(encoding="utf-8") as stream:
         rows = [json.loads(line) for line in stream]
     prefix = "Current observation: <image>\nEgoSphere: <image>\nReferring instruction: "
-    if {row["system"] for row in rows} != {SYSTEM} or any(
+    if {row["system"] for row in rows} != {prompt} or any(
         not row["conversations"][0]["value"].startswith(prefix) or len(row["images"]) != 2 for row in rows
     ):
         raise ValueError("评测系统提示或双图输入格式与 EXP008 训练不一致")
@@ -428,6 +436,14 @@ def check_training_overlap(model, tasks, *, config=None, scene_sha256=None):
     leaked = sorted({task["official"]["Filename"] for task in tasks.values()} & trained_scenes)
     if leaked:
         raise ValueError(f"Test 与 EXP008 训练全景文件名重叠：{leaked[:5]}")
+    if config and config.get("dataset") == "aprs_small_fov_v5" and scene_sha256 is not None:
+        sources = read_json(Path(config["dataset_dir"]) / "metadata/panorama_manifest.json")
+        if set(sources) != trained_scenes:
+            raise ValueError("V5 训练全景清单不完整")
+        stems = {Path(name).stem.casefold() for name in sources}
+        if ({Path(name).stem.casefold() for name in scene_sha256} & stems
+                or {item["sha256"] for item in sources.values()} & set(scene_sha256.values())):
+            raise ValueError("Test 与 V5 训练全景重叠")
 
 
 def check_adapter(endpoint, model, config, served_model=SERVED_MODEL):
@@ -749,6 +765,8 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     if not (mac or cloud):
         config = verify_training(model)
         check_training_overlap(model, catalog["tasks"], config=config, scene_sha256=catalog.get("scene_sha256"))
+    step = FINE_STEP if config and config.get("dataset") == "aprs_small_fov_v5" else STEP
+    prompt = system_prompt(step)
     if full and not (mac or cloud):
         verify_model(model, config)
         for key in ("model_name_or_path", "dataset_dir"):
@@ -759,7 +777,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
         "version": 1, "selection": selection, "seed": SEED, "tasks": names, "endpoint": endpoint,
         "test_sha256": catalog["signature"]["test_sha256"], "camera": [HFOV, VFOV, list(RGB_SIZE)],
         "egosphere_size": list(ERP_SIZE), "max_steps": MAX_STEPS, "generation": GENERATION,
-        "system_prompt": SYSTEM, "image_pixels": [IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
+        "system_prompt": prompt, "image_pixels": [IMAGE_MIN_PIXELS, IMAGE_MAX_PIXELS],
         "scene_sha256": catalog["scene_sha256"] if full else {
             catalog["tasks"][name]["official"]["Filename"]:
             file_hash(dataset / catalog["tasks"][name]["official"]["image_path"]) for name in names},
@@ -769,7 +787,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     if existing is None or "storage_mode" in existing:
         from .aprs_replay import rendering_config
         plan["storage_mode"] = "full" if save_images else "lightweight"
-        plan["rendering"] = existing["rendering"] if existing else rendering_config()
+        plan["rendering"] = existing["rendering"] if existing else rendering_config(step)
         plan["dataset"] = str(dataset)
     if served_model and not (mac or cloud):
         plan["served_model"] = served_model
@@ -794,7 +812,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
         plan["training_config_sha256"] = file_hash(model / "config.yaml")
     if full:
         plan.update(dataset=str(dataset), selection_sha256=catalog["signature"]["selection_sha256"],
-                    action_step_deg=STEP, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
+                    action_step_deg=step, visibility_threshold=STOP_THRESHOLD, api_attempts=API_ATTEMPTS)
     if fail_fast:
         plan.update(fail_fast=True, api_attempts=1)
     if formal_mac:
@@ -815,8 +833,8 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
     request = partial(strict_move, partial(infer_action, served_model=served_model or SERVED_MODEL,
                                             backend=backend, seed=SEED if mac else None,
                                             base_url=endpoint,
-                                            timeout=timeout, strict_response=True, system_prompt=SYSTEM,
-                                            **GENERATION))
+                                            timeout=timeout, strict_response=True, system_prompt=prompt,
+                                            **GENERATION), step=step)
     if black_egosphere_baseline is not None:
         if (selection != BENCHMARK or output.is_relative_to(black_egosphere_baseline)
                 or black_egosphere_baseline.is_relative_to(output)):
@@ -916,7 +934,7 @@ def run(dataset, output, model, endpoint, selection, catalog, selected, timeout,
 
 
 def print_full_summary(report):
-    experiment = report.get("experiment_id", report.get("served_model", "EXP008"))
+    experiment = report.get("experiment_id") or report.get("model_identity") or report.get("served_model", "EXP008")
     print(f"\n{experiment} · APRS 小 FOV 搜索阶段指标（Seek 官方指标还包含分割）")
     for category, metrics in {"ALL": next(iter(report["summaries"].values())), **report["by_category"]}.items():
         print(f"\n{category}  已评分 {metrics['completed']}/{metrics['planned']}  "

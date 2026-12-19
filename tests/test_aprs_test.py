@@ -178,6 +178,13 @@ class APRSTestMetrics(unittest.TestCase):
         result = strict_move(request, None, None, "object", pan=0, tilt=0)
         self.assertIsNone(result.action)
         self.assertIn("15°", result.validation_error)
+        fine = strict_move(request, None, None, "object", pan=0, tilt=0, step=5)
+        self.assertEqual(fine.action.delta_theta, 10)
+        def off_grid(*args, **kwargs):
+            return Inference("test", 0, "", SFTAction("move", 3, 0, 3, 0), None, "test", None)
+        rejected = strict_move(off_grid, None, None, "object", pan=0, tilt=0, step=5)
+        self.assertIsNone(rejected.action)
+        self.assertIn("5°", rejected.validation_error)
 
     def test_full_pass_isolates_failures_and_resumes_only_unscored_tasks(self):
         row = {"Filename": "scene.jpg", "Box_Theta": 0, "Box_Phi": 0, "Img_W": 360, "Img_H": 180,
